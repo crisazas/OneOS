@@ -66,7 +66,8 @@ ensure_audioserver
 apply_volume
 start_audiod
 while grep -q " $R " /proc/mounts 2>/dev/null; do
-    sleep 2
+    # settled (audioserver up, volume applied to its pid, x400-audiod running): a pass costs several forks, so look every 10 s; otherwise every 2 s
+    if [ -n "$APPLIED" ] && [ "$(pidof audioserver)" = "$APPLIED" ] && pidof x400-audiod >/dev/null && [ "$(getprop init.svc.audioserver)" = running ]; then sleep 10; else sleep 2; fi
     ensure_audioserver
     apply_volume
     pidof x400-audiod >/dev/null || start_audiod

@@ -30,6 +30,8 @@ launch() { n=$1; shift; "$@" >> "$LOG/camera-$n.log" 2>&1 & say "$n started ($!)
 
 while :; do
     if [ -n "$(pidof system_server)" ]; then say "system_server appeared: stopping"; stop_all; exit 0; fi
+    # everything up: nothing to do but wait (each pass below forks service list and grep; a daemon that dies is noticed within 10 s)
+    if up fakesvc && up sensorservice && up sensormgr && up x400-camd; then sleep 10; continue; fi
     up fakesvc || launch fakesvc "$D/fakesvc" 0
     if registered package_native; then
         up sensorservice || launch sensorservice /system/bin/sensorservice
