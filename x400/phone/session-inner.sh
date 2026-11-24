@@ -102,7 +102,21 @@ export QT_LOGGING_RULES="kwin_screencast.debug=true;kwin_core.debug=true;kwin_sc
 # the file /tmp/x400-kwin-perf (put there by the stage, since the session starts with an empty environment) makes KWin write "kwin perf statistics <output>.csv" in /tmp:
 # per frame, the target and the real pageflip time and the render start and end
 [ -f /tmp/x400-kwin-perf ] && { export KWIN_LOG_PERFORMANCE_DATA=1; cd /tmp; }
-as_user sh -c "exec $KWIN --virtual --no-lockscreen --width 2112 --height 1320 --socket wayland-x400 > /tmp/kwin.log 2>&1" &
+# Plasma Mobile (plasma-mobile, plasma-nano, plasma-settings in x400/apps/PACKAGES) instead of the desktop shell, when /tmp/x400-plasma-mobile exists (guest_start.sh makes it if
+# $STAGE/x400/plasma-mobile exists or X400_PLASMA_MOBILE=1). Before KWin starts, so KWin reads its defaults too: the variables are what /usr/bin/startplasmamobile exports before
+# startplasma-wayland, which this script does not use (plasmashell reads PLASMA_DEFAULT_SHELL itself); plasma-mobile-envmanager writes the mobile defaults (KWin effects, input method)
+# under ~/.config/plasma-mobile, which XDG_CONFIG_DIRS puts first. KWin keeps the OpenGL backend of Qt Quick for its effects (the task switcher is one): no QT_QUICK_BACKEND=software for it.
+MOBILE=0
+if [ -e /tmp/x400-plasma-mobile ] && [ -d /usr/share/plasma/shells/org.kde.plasma.mobileshell ]; then
+  MOBILE=1
+  export QT_QUICK_CONTROLS_STYLE=org.kde.breeze QT_QUICK_CONTROLS_MOBILE=true QT_ENABLE_GLYPH_CACHE_WORKAROUND=1 PLASMA_INTEGRATION_USE_PORTAL=1 \
+         PLASMA_PLATFORM=phone:handset QT_QPA_PLATFORMTHEME=KDE PLASMA_DEFAULT_SHELL=org.kde.plasma.mobileshell XDG_CONFIG_DIRS=$UH/.config/plasma-mobile:/etc/xdg
+  mkdir -p $UH/.config/plasma-mobile && chown $U:$U $UH/.config/plasma-mobile
+  as_user env QT_QPA_PLATFORM=offscreen plasma-mobile-envmanager --apply-settings > /tmp/envmanager.log 2>&1
+  echo "x400: Plasma Mobile shell" >> /tmp/gpu-choice.txt
+fi
+[ "$MOBILE" = 1 ] && MOBILE_UNSET="unset QT_QUICK_BACKEND; "
+as_user sh -c "${MOBILE_UNSET}exec $KWIN --virtual --no-lockscreen --width 2112 --height 1320 --socket wayland-x400 > /tmp/kwin.log 2>&1" &
 sleep 6
 export WAYLAND_DISPLAY=wayland-x400 QT_QPA_PLATFORM=wayland
 # KWin's virtual output has one mode, 60 Hz. Add a 90 Hz mode (the panel's) and make it the current one before Plasma and the capture start (X400_HZ=120 or 60 for another).
@@ -128,16 +142,6 @@ as_user kded6 > /tmp/kded.log 2>&1 &
 sleep 3
 as_user $L/kactivitymanagerd > /tmp/kam.log 2>&1 &
 sleep 2
-# Plasma Mobile (plasma-mobile, plasma-nano, plasma-settings in x400/apps/PACKAGES) instead of the desktop shell, when /tmp/x400-plasma-mobile exists (guest_start.sh makes it if
-# $STAGE/x400/plasma-mobile exists or X400_PLASMA_MOBILE=1). The variables are what /usr/bin/startplasmamobile exports before startplasma-wayland, which this script does not use:
-# plasmashell reads PLASMA_DEFAULT_SHELL itself. The envmanager writes its defaults (KWin effects, input method) under ~/.config/plasma-mobile and tells the running KWin to reload.
-if [ -e /tmp/x400-plasma-mobile ] && [ -d /usr/share/plasma/shells/org.kde.plasma.mobileshell ]; then
-  export QT_QUICK_CONTROLS_STYLE=org.kde.breeze QT_QUICK_CONTROLS_MOBILE=true QT_ENABLE_GLYPH_CACHE_WORKAROUND=1 PLASMA_INTEGRATION_USE_PORTAL=1 \
-         PLASMA_PLATFORM=phone:handset QT_QPA_PLATFORMTHEME=KDE PLASMA_DEFAULT_SHELL=org.kde.plasma.mobileshell XDG_CONFIG_DIRS=$UH/.config/plasma-mobile:/etc/xdg
-  mkdir -p $UH/.config/plasma-mobile && chown $U:$U $UH/.config/plasma-mobile
-  as_user env QT_QPA_PLATFORM=offscreen plasma-mobile-envmanager --apply-settings > /tmp/envmanager.log 2>&1
-  echo "x400: Plasma Mobile shell" >> /tmp/gpu-choice.txt
-fi
 as_user kbuildsycoca6 --noincremental > /tmp/syc.log 2>&1
 as_user plasmashell > /tmp/plasma.log 2>&1 &
 sleep 4
