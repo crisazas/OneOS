@@ -47,6 +47,42 @@ static VKAPI_ATTR void VKAPI_CALL x_props2(VkPhysicalDevice pd, VkPhysicalDevice
 static VKAPI_ATTR void VKAPI_CALL x_props2_khr(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *p)
 { next_props2_khr(pd, p); fix(p); }
 
+/* X400_NO_EDS=1: hide VK_EXT_extended_dynamic_state, _2 and _3 (and their features) from the application. Zink then builds its pipelines with static
+ * vertex-binding strides instead of passing them to vkCmdBindVertexBuffers2 (pStrides): Qt Quick, which binds three vertex buffers of strides 12/12/4
+ * over one VkBuffer, draws garbage through Zink on this Venus/Mali stack while KWin does not; if the dynamic stride is what Venus or the Mali
+ * mishandle, this cures it. Off by default (it also turns off Zink's dynamic cull/front-face/depth state: a few more pipelines). */
+static int no_eds(void) { static int v = -1; if (v < 0) v = getenv("X400_NO_EDS") != NULL; return v; }
+static int eds_name(const char *n) { return !strcmp(n, "VK_EXT_extended_dynamic_state") || !strcmp(n, "VK_EXT_extended_dynamic_state2") || !strcmp(n, "VK_EXT_extended_dynamic_state3"); }
+static PFN_vkEnumerateDeviceExtensionProperties next_enum_ext;
+static VKAPI_ATTR VkResult VKAPI_CALL x_enum_ext(VkPhysicalDevice pd, const char *layer, uint32_t *count, VkExtensionProperties *props)
+{
+   uint32_t n = 0; VkResult r = next_enum_ext(pd, layer, &n, NULL);
+   if (r != VK_SUCCESS) return r;
+   VkExtensionProperties *all = malloc(n * sizeof *all);
+   if (!all) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   r = next_enum_ext(pd, layer, &n, all);
+   uint32_t k = 0;
+   for (uint32_t i = 0; i < n; i++) if (!eds_name(all[i].extensionName)) all[k++] = all[i];
+   if (!props) { *count = k; free(all); return r; }
+   uint32_t m = *count < k ? *count : k;
+   for (uint32_t i = 0; i < m; i++) props[i] = all[i];
+   *count = m; free(all);
+   return m < k ? VK_INCOMPLETE : r;
+}
+static void strip_eds_features(VkPhysicalDeviceFeatures2 *f)
+{
+   for (VkBaseOutStructure *s = f->pNext; s; s = s->pNext) {
+      if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT) ((VkPhysicalDeviceExtendedDynamicStateFeaturesEXT *)s)->extendedDynamicState = VK_FALSE;
+      if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT) {
+         VkPhysicalDeviceExtendedDynamicState2FeaturesEXT *e = (void *)s;
+         e->extendedDynamicState2 = e->extendedDynamicState2LogicOp = e->extendedDynamicState2PatchControlPoints = VK_FALSE;
+      }
+   }
+}
+static PFN_vkGetPhysicalDeviceFeatures2 next_feat2, next_feat2_khr;
+static VKAPI_ATTR void VKAPI_CALL x_feat2(VkPhysicalDevice pd, VkPhysicalDeviceFeatures2 *f) { next_feat2(pd, f); strip_eds_features(f); }
+static VKAPI_ATTR void VKAPI_CALL x_feat2_khr(VkPhysicalDevice pd, VkPhysicalDeviceFeatures2 *f) { next_feat2_khr(pd, f); strip_eds_features(f); }
+
 typedef uint64_t u64;
 typedef int32_t (*gen_ri)(u64, u64, u64, u64, u64, u64, u64, u64);
 typedef void (*gen_v)(u64, u64, u64, u64, u64, u64, u64, u64);
@@ -636,6 +672,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL x_create_instance(const VkInstanceCreateIn
       g_inst = *out;
       next_props2 = (PFN_vkGetPhysicalDeviceProperties2)next_gipa(*out, "vkGetPhysicalDeviceProperties2");
       next_props2_khr = (PFN_vkGetPhysicalDeviceProperties2)next_gipa(*out, "vkGetPhysicalDeviceProperties2KHR");
+      next_enum_ext = (PFN_vkEnumerateDeviceExtensionProperties)next_gipa(*out, "vkEnumerateDeviceExtensionProperties");
+      next_feat2 = (PFN_vkGetPhysicalDeviceFeatures2)next_gipa(*out, "vkGetPhysicalDeviceFeatures2");
+      next_feat2_khr = (PFN_vkGetPhysicalDeviceFeatures2)next_gipa(*out, "vkGetPhysicalDeviceFeatures2KHR");
    }
    return r;
 }
@@ -739,6 +778,11 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL x_gipa(VkInstance i, const char 
    if (i && !strcmp(n, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)x_gdpa;
    if (i && next_props2 && !strcmp(n, "vkGetPhysicalDeviceProperties2")) return (PFN_vkVoidFunction)x_props2;
    if (i && next_props2_khr && !strcmp(n, "vkGetPhysicalDeviceProperties2KHR")) return (PFN_vkVoidFunction)x_props2_khr;
+   if (i && no_eds()) {
+      if (next_enum_ext && !strcmp(n, "vkEnumerateDeviceExtensionProperties")) return (PFN_vkVoidFunction)x_enum_ext;
+      if (next_feat2 && !strcmp(n, "vkGetPhysicalDeviceFeatures2")) return (PFN_vkVoidFunction)x_feat2;
+      if (next_feat2_khr && !strcmp(n, "vkGetPhysicalDeviceFeatures2KHR")) return (PFN_vkVoidFunction)x_feat2_khr;
+   }
    return next_gipa ? next_gipa(i, n) : NULL;
 }
 
