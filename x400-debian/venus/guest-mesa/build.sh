@@ -26,6 +26,8 @@ sudo chroot "$W" /bin/bash -c "cd /root/mesa-$V && { [ -d /root/b ] || meson set
 # vtest-image-modifier.patch (vn_image.c): exportable OPTIMAL images are made with the LINEAR DRM modifier, the only way Samsung's Mali takes them. Applied to an
 # already unpacked tree too, once (the dry run with -R tells if it is in).
 sudo sh -c "cd $W/root/mesa-$V && { patch -p1 -R --dry-run -s < $PD/vtest-image-modifier.patch > /dev/null 2>&1 && echo 'vtest-image-modifier.patch: already applied' || patch -p1 < $PD/vtest-image-modifier.patch; }"
+# vtest-wsi-stride.patch (wsi_common_wayland.c): a zero stride in zwp_linux_buffer_params_v1.add (the 1x1 probe images) makes KWin 6.3 kill the client with "importing the supplied dmabufs failed"
+sudo sh -c "cd $W/root/mesa-$V && { patch -p1 -R --dry-run -s < $PD/vtest-wsi-stride.patch > /dev/null 2>&1 && echo 'vtest-wsi-stride.patch: already applied' || patch -p1 < $PD/vtest-wsi-stride.patch; }"
 sudo chroot "$W" /bin/bash -c 'ninja -C /root/b src/virtio/vulkan/libvulkan_virtio.so'
 mkdir -p "$ROOT/out/debian-mesa-guest"; sudo cp "$W/root/b/src/virtio/vulkan/libvulkan_virtio.so" "$ROOT/out/debian-mesa-guest/"; sudo chown "$(id -u):$(id -g)" "$ROOT/out/debian-mesa-guest/libvulkan_virtio.so"
 ls -l "$ROOT/out/debian-mesa-guest/libvulkan_virtio.so"

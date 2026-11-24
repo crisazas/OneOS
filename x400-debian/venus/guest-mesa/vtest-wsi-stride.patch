@@ -1,0 +1,14 @@
+--- a/src/vulkan/wsi/wsi_common_wayland.c	2026-11-24 06:23:37.681225129 -0600
++++ b/src/vulkan/wsi/wsi_common_wayland.c	2026-11-24 06:23:37.682157132 -0600
+@@ -2731,7 +2731,10 @@
+                                         image->base.dma_buf_fd,
+                                         i,
+                                         image->base.offsets[i],
+-                                        image->base.row_pitches[i],
++                                        /* linux-x400: Samsung's Mali answers rowPitch 0 for tiny linear images (the 1x1 probe images); KWin 6.3 kills the client
++                                         * ("importing the supplied dmabufs failed") on a zero stride, so a plausible one (64-byte aligned) is sent instead */
++                                        image->base.row_pitches[i] ? image->base.row_pitches[i] :
++                                           (uint32_t)ALIGN_POT(MAX2(chain->extent.width, 1) * 4, 64),
+                                         image->base.drm_modifier >> 32,
+                                         image->base.drm_modifier & 0xffffffff);
+       }
