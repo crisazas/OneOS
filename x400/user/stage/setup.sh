@@ -52,6 +52,8 @@ mkdir -p "$H/.local/share/applications"
 for f in org.kde.plasma-systemmonitor org.kde.kamoso org.kde.haruna; do
     [ -f "/usr/share/applications/$f.desktop" ] && sed 's|^Exec=|Exec=/usr/local/bin/x400-glapp |' "/usr/share/applications/$f.desktop" > "$H/.local/share/applications/$f.desktop"
 done
+# Plasma Mobile's first-start wizard ("Welcome to Plasma Mobile", Wi-Fi, time, cellular...) would stand in front of the desktop in every new home: mark it as run (the key plasma-mobile-initial-start reads)
+[ -f "$H/.config/plasmamobilerc" ] && grep -q '^\[InitialStart\]' "$H/.config/plasmamobilerc" || printf '\n[InitialStart]\nwizardRun=true\n' >> "$H/.config/plasmamobilerc"
 # the folders apps save into (Kamoso: "The file or folder /home/x400/Pictures does not exist"); the image has no xdg-user-dirs
 for d in Desktop Documents Downloads Music Pictures Videos; do mkdir -p "$H/$d"; done
 chown -R "$U:$U" "$H"
