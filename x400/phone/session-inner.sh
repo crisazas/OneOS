@@ -113,6 +113,9 @@ if [ -e /tmp/x400-plasma-mobile ] && [ -d /usr/share/plasma/shells/org.kde.plasm
          PLASMA_PLATFORM=phone:handset QT_QPA_PLATFORMTHEME=KDE PLASMA_DEFAULT_SHELL=org.kde.plasma.mobileshell XDG_CONFIG_DIRS=$UH/.config/plasma-mobile:/etc/xdg
   mkdir -p $UH/.config/plasma-mobile && chown $U:$U $UH/.config/plasma-mobile
   as_user env QT_QPA_PLATFORM=offscreen plasma-mobile-envmanager --apply-settings > /tmp/envmanager.log 2>&1
+  # the mobile task switcher is a Qt Quick scene inside KWin: on Zink's GL 3.1 (no compatibility profile) Qt does not make the VAO it then needs, KWin logs thousands of
+  # "glVertexAttribPointer(no array object bound)" and the screen stays black after the navigation bar's square button (measured; unloading the effect cured it). Off until that is fixed.
+  [ -f $UH/.config/plasma-mobile/kwinrc ] && sed -i 's/^mobiletaskswitcherEnabled.*/mobiletaskswitcherEnabled[$i]=false/' $UH/.config/plasma-mobile/kwinrc
   echo "x400: Plasma Mobile shell" >> /tmp/gpu-choice.txt
 fi
 [ "$MOBILE" = 1 ] && MOBILE_UNSET="unset QT_QUICK_BACKEND; "
