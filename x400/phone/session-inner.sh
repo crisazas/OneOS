@@ -102,8 +102,8 @@ export QT_LOGGING_RULES="kwin_screencast.debug=true;kwin_core.debug=true;kwin_sc
 # the file /tmp/x400-kwin-perf (put there by the stage, since the session starts with an empty environment) makes KWin write "kwin perf statistics <output>.csv" in /tmp:
 # per frame, the target and the real pageflip time and the render start and end
 [ -f /tmp/x400-kwin-perf ] && { export KWIN_LOG_PERFORMANCE_DATA=1; cd /tmp; }
-# Plasma Mobile (plasma-mobile, plasma-nano, plasma-settings in x400/apps/PACKAGES) instead of the desktop shell, when /tmp/x400-plasma-mobile exists (guest_start.sh makes it if
-# $STAGE/x400/plasma-mobile exists or X400_PLASMA_MOBILE=1). Before KWin starts, so KWin reads its defaults too: the variables are what /usr/bin/startplasmamobile exports before
+# Plasma Mobile (plasma-mobile, plasma-nano, plasma-settings in x400/apps/PACKAGES) instead of the desktop shell, when /tmp/x400-plasma-mobile exists (guest_start.sh makes it unless X400_PLASMA_MOBILE=0
+# or $STAGE/x400/no-plasma-mobile exists). Before KWin starts, so KWin reads its defaults too: the variables are what /usr/bin/startplasmamobile exports before
 # startplasma-wayland, which this script does not use (plasmashell reads PLASMA_DEFAULT_SHELL itself); plasma-mobile-envmanager writes the mobile defaults (KWin effects, input method)
 # under ~/.config/plasma-mobile, which XDG_CONFIG_DIRS puts first. KWin keeps the OpenGL backend of Qt Quick for its effects (the task switcher is one): no QT_QUICK_BACKEND=software for it.
 MOBILE=0
