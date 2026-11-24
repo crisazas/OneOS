@@ -50,7 +50,11 @@ if [ "$1" != --scripts-only ]; then
     echo "system.raw verified ($got)"
 fi
 INC=/data/local/tmp/x400_incoming
-KEYS=""; for k in keys pend x400_kwin_input.so; do [ -f "$ROOT/out/input/$k" ] && KEYS="$KEYS $k"; done
+KEYS=""; for k in keys pend; do [ -f "$ROOT/out/input/$k" ] && KEYS="$KEYS $k"; done
+# KWin 6.3.6's shims (x400-debian/input/build.sh), not out/input/x400_kwin_input.so: that one has Ubuntu's m_session offset (136) and would corrupt KWin 6.3.6 (144)
+[ -f "$ROOT/out/debian-shims/x400_kwin_input.so" ] && [ -f "$ROOT/out/debian-shims/x400_kwin_hz.so" ] || { echo "missing out/debian-shims (sh x400-debian/input/build.sh)" >&2; exit 1; }
+cp -f "$ROOT/out/debian-shims/x400_kwin_input.so" "$ROOT/out/debian-shims/x400_kwin_hz.so" "$ROOT/out/input/" 2>/dev/null || true
+KEYS="$KEYS x400_kwin_input.so x400_kwin_hz.so"
 adb_ shell "mkdir -p $INC"
 adb_ push "$DEB/oneos/guest_prepare.sh" "$DEB/oneos/guest_start.sh" "$DEB/oneos/persist-reset.sh" "$INC/" >/dev/null
 adb_ push "$ROOT/out/display/x400-display.dex" "$ROOT/out/display/libx400display.so" "$ROOT/x400/display/display.sh" \

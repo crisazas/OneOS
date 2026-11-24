@@ -97,6 +97,12 @@ if [ -x /tmp/pend ] && [ -f /tmp/x400_kwin_input.so ] && [ -e /tmp/x400-pen-tabl
   KWIN=$(echo "$KWIN" | sed "s|LD_PRELOAD [^']*|LD_PRELOAD $SHIM|; s|env LD_PRELOAD=[^ ]*|env LD_PRELOAD=$SHIM|")
   case "$KWIN" in *LD_PRELOAD*) ;; *) KWIN="env LD_PRELOAD=$SHIM $KWIN";; esac
 fi
+# KWin 6.3.6 has no way to give the virtual output a 90 Hz mode (no kscreen-doctor addCustomMode): x400_kwin_hz.so makes its only 60000 mHz mode X400_HZ (default 90) one
+if [ -f /tmp/x400_kwin_hz.so ] && [ "${X400_HZ:-90}" != 60 ]; then
+  if [ -n "$SHIM" ]; then SHIM="$SHIM:/tmp/x400_kwin_hz.so"; else SHIM=/tmp/x400_kwin_hz.so; fi
+  KWIN=$(echo "$KWIN" | sed "s|LD_PRELOAD [^']*|LD_PRELOAD $SHIM|; s|env LD_PRELOAD=[^ ]*|env LD_PRELOAD=$SHIM|")
+  case "$KWIN" in *LD_PRELOAD*) ;; *) KWIN="env LD_PRELOAD=$SHIM $KWIN";; esac
+fi
 export QT_LOGGING_RULES="kwin_screencast.debug=true;kwin_core.debug=true;kwin_scene_opengl.debug=true;kwin_wayland_backend.debug=true" PIPEWIRE_DEBUG=${PWDBG:-2}
 # the file /tmp/x400-kwin-perf (put there by the stage, since the session starts with an empty environment) makes KWin write "kwin perf statistics <output>.csv" in /tmp:
 # per frame, the target and the real pageflip time and the render start and end
