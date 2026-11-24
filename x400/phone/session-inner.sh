@@ -146,7 +146,9 @@ as_user $L/kactivitymanagerd > /tmp/kam.log 2>&1 &
 sleep 2
 as_user kbuildsycoca6 --noincremental > /tmp/syc.log 2>&1
 # System Monitor, Info Center and the monitor applets read their sensors from ksystemstats; its D-Bus service file names a systemd unit (SystemdService=), there is no systemd here, so nothing activates it
-as_user ksystemstats > /tmp/ksystemstats.log 2>&1 &
+# ksystemstats asks the bus for org.kde.plasmashell's version once, when it starts: started before plasmashell it got an error and System Monitor's header said "KDE Plasma Version: Unknown" for the whole session
+# (measured). So it waits (up to 60 s) for plasmashell to own its name, in the background, before it starts.
+( n=0; while [ $n -lt 60 ] && ! as_user qdbus6 org.kde.plasmashell > /dev/null 2>&1; do sleep 1; n=$((n + 1)); done; as_user ksystemstats > /tmp/ksystemstats.log 2>&1 ) &
 if [ "$MOBILE" = 1 ]; then
   # Plasma Mobile's launcher (Folio) draws its icons with effects that Qt's software backend does not render: the drawer opened with the search box and the blurred wallpaper and no app at all
   # (screenshot, 2026-11-24); with llvmpipe and Qt's OpenGL backend all the apps show (27 icons), and on Zink the same screen is garbage (triangles). Apps started from the shell inherit this.
