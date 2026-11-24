@@ -1,0 +1,4 @@
+# Merge into the guest's kwinrc (/etc/xdg/kwinrc in the image: the session's HOME is read-only).
+# Debian: trixie has no plasma-keyboard; Maliit (also input-method-v1) is the keyboard, KWin starts it itself from this key. build-rootfs.sh writes the .desktop it finds; session-inner.sh drops the key if the file is missing.
+[Wayland]
+InputMethod=/usr/share/applications/com.github.maliit.keyboard.desktop
