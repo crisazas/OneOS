@@ -86,6 +86,14 @@ if [ -n "$LG" ] && [ "$(python3 -c "import struct,sys; print(hex(struct.unpack_f
 else
     echo "NOTE: libgallium is not patched (sudo python3 x400-debian/patch-zink-linear.py <libgallium>): Zink will refuse INVALID-modifier dmabufs" >&2
 fi
+# KWin's screencast plugin without the max_framerate deferral (x400-debian/patch-kwin-screencast.py), bound by guest_start.sh
+SCP="$ROOT/out/debian-rootfs/usr/lib/aarch64-linux-gnu/qt6/plugins/kwin/plugins/screencast.so"
+if [ -f "$SCP" ]; then
+    python3 "$DEB/patch-kwin-screencast.py" "$SCP" "$ROOT/out/debian-shims/screencast.so" >/dev/null && {
+    adb_ push "$ROOT/out/debian-shims/screencast.so" /data/local/tmp/x400-sc.tmp >/dev/null
+    su_ "mkdir -p $STAGE/x400 && mv -f /data/local/tmp/x400-sc.tmp $STAGE/x400/screencast.so && chmod 644 $STAGE/x400/screencast.so && chcon u:object_r:apex_data_file:s0 $STAGE/x400/screencast.so 2>/dev/null; chown 0:0 $STAGE/x400/screencast.so"
+    echo "screencast.so patched staged"; }
+fi
 # what each hardware group ships (x400/HARDWARE.md): x400/<group>/stage/ (binaries) with x400-debian/<group>/stage/ (scripts) over it, to $STAGE/x400/groups/<group>/
 for gd in "$DEB"/*/stage; do
     [ -d "$gd" ] || continue; gn=$(basename "$(dirname "$gd")")

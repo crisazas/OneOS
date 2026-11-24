@@ -72,6 +72,11 @@ if [ -f "$STAGE/x400/libgallium.so" ]; then
     GL=$(ls "$R"/usr/lib/aarch64-linux-gnu/libgallium-25.0.7-*.so 2>/dev/null | head -1)
     [ -n "$GL" ] && $BB mount --bind "$STAGE/x400/libgallium.so" "$GL" && say "libgallium (Zink: INVALID modifier accepted) bound over $GL"
 fi
+# KWin 6.3.6's screencast plugin with the max_framerate deferral removed (x400-debian/patch-kwin-screencast.py): without it every frame is held back ~11 ms and the stream drops to ~70 fps
+if [ -f "$STAGE/x400/screencast.so" ]; then
+    SC=$R/usr/lib/aarch64-linux-gnu/qt6/plugins/kwin/plugins/screencast.so
+    [ -f "$SC" ] && $BB mount --bind "$STAGE/x400/screencast.so" "$SC" && say "screencast.so (no max_framerate deferral) bound over $SC"
+fi
 for f in capture inputd keys pend x400_kwin_input.so x400_kwin_hz.so session-inner.sh cpu-sample.sh; do
     [ -f "$STAGE/x400/$f" ] || continue
     : > "$R/tmp/$f"; $BB mount --bind "$STAGE/x400/$f" "$R/tmp/$f"
