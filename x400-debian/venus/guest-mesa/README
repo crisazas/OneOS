@@ -1,0 +1,21 @@
+linux-x400 (Debian 13): Mesa 25.0.7-2+deb13u1's Venus driver (src/virtio/vulkan, the guest's libvulkan_virtio.so) with the dma-buf import added.
+build.sh makes out/debian-mesabuild (debootstrap trixie arm64 under qemu), gets the source with apt-get source (orig tarball unpacked on the host: tar
+under qemu fails), applies the patches, meson-builds only src/virtio/vulkan/libvulkan_virtio.so and copies it to out/debian-mesa-guest/.
+Debian's own patches (debian/patches) touch nothing under src/virtio, so the plain orig tarball is the base.
+
+Patches, rebased from x400/venus/guest-mesa (Mesa 26.0.8) onto 25.0.7; apply in this order:
+ vtest-import-fd.patch      vn_renderer_vtest.c + vtest_protocol.h: create_from_dma_buf over VCMD_RESOURCE_IMPORT_FD = 64, has_dma_buf_import = true.
+                            Same as in 26 apart from offsets: 25.0.7's vtest_protocol.h stops at VCMD_SUBMIT_CMD2 = 24 (no 25..38 yet), so 64 is
+                            still clear of the stock ids and matches x400/venus/vtest-import.patch on the server.
+ vtest-sync-export.patch    NEW: the 26.0.8 build tree on this PC (out/mesabuild) carries this change but x400/venus/guest-mesa has no patch file
+                            for it. 25.0.7 has export_syncobj = NULL / has_external_sync = false, as 26 stock; the patch announces
+                            has_external_sync = true with an already-signaled eventfd (vtest_sync_export_syncobj; Zink calls
+                            VK_KHR_external_semaphore_fd unchecked). Rebuilt from the 26.0.8 tree's diff; check it against x400's tablet build.
+ vtest-sync-pool.patch      vn_device.[ch], vn_queue.c: one shared sync in vn_create_sync_file. vn_device.h hunk redone by hand (25.0.7 has no
+                            has_sync2 / simple_mtx there); the others applied with offsets and fuzz.
+ vtest-image-modifier.patch vn_image.c: exportable OPTIMAL images get the LINEAR DRM modifier. Applied with offsets only.
+The four apply cleanly in sequence to the pristine 25.0.7 tree (checked: the result is identical to the tree the build used).
+
+Not verified: nothing was run on the tablet (no adb). Only that it builds, exports vk_icdGetInstanceProcAddr and holds vtest_bo_create_from_dma_buf and
+vtest_sync_export_syncobj. 25.0.7's Venus may differ from 26.0.8 in behaviours the patches assume (e.g. the vn_image.c paths for exportable images,
+the semaphore/fence sync-file paths that Zink uses), so the image modifier and sync behaviour need a test with Zink/KWin on the device.
