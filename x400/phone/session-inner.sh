@@ -10,7 +10,7 @@ fi
 # the Venus server's sockets are the root's; connecting to a socket needs write permission (the GPU probe below runs as the user)
 [ "$U" != root ] && chmod 666 /tmp/.virgl_test* 2>/dev/null
 as_user() { if [ "$U" = root ]; then "$@"; else setpriv --reuid=$U --regid=$U --init-groups "$@"; fi; }
-export HOME=$UH USER=$U LOGNAME=$U XDG_RUNTIME_DIR=/run/user/$UIDN LANG=C.UTF-8 XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE KDE_FULL_SESSION=true
+export SHELL=/bin/bash HOME=$UH USER=$U LOGNAME=$U XDG_RUNTIME_DIR=/run/user/$UIDN LANG=C.UTF-8 XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE KDE_FULL_SESSION=true
 # Plasma's menu file in the image is plasma-applications.menu (no plain applications.menu): startplasma sets the prefix, this script starts the pieces by hand and
 # must too, or kbuildsycoca6 finds no menu, indexes no application, and the launcher lists none
 export XDG_MENU_PREFIX=plasma-
@@ -128,6 +128,16 @@ as_user kded6 > /tmp/kded.log 2>&1 &
 sleep 3
 as_user $L/kactivitymanagerd > /tmp/kam.log 2>&1 &
 sleep 2
+# Plasma Mobile (plasma-mobile, plasma-nano, plasma-settings in x400/apps/PACKAGES) instead of the desktop shell, when /tmp/x400-plasma-mobile exists (guest_start.sh makes it if
+# $STAGE/x400/plasma-mobile exists or X400_PLASMA_MOBILE=1). The variables are what /usr/bin/startplasmamobile exports before startplasma-wayland, which this script does not use:
+# plasmashell reads PLASMA_DEFAULT_SHELL itself. The envmanager writes its defaults (KWin effects, input method) under ~/.config/plasma-mobile and tells the running KWin to reload.
+if [ -e /tmp/x400-plasma-mobile ] && [ -d /usr/share/plasma/shells/org.kde.plasma.mobileshell ]; then
+  export QT_QUICK_CONTROLS_STYLE=org.kde.breeze QT_QUICK_CONTROLS_MOBILE=true QT_ENABLE_GLYPH_CACHE_WORKAROUND=1 PLASMA_INTEGRATION_USE_PORTAL=1 \
+         PLASMA_PLATFORM=phone:handset QT_QPA_PLATFORMTHEME=KDE PLASMA_DEFAULT_SHELL=org.kde.plasma.mobileshell XDG_CONFIG_DIRS=$UH/.config/plasma-mobile:/etc/xdg
+  mkdir -p $UH/.config/plasma-mobile && chown $U:$U $UH/.config/plasma-mobile
+  as_user env QT_QPA_PLATFORM=offscreen plasma-mobile-envmanager --apply-settings > /tmp/envmanager.log 2>&1
+  echo "x400: Plasma Mobile shell" >> /tmp/gpu-choice.txt
+fi
 as_user kbuildsycoca6 --noincremental > /tmp/syc.log 2>&1
 as_user plasmashell > /tmp/plasma.log 2>&1 &
 sleep 4

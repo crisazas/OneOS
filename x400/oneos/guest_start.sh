@@ -54,6 +54,8 @@ mkdir -p "$R/tmp/fb"; $BB mount --bind "$D/fb" "$R/tmp/fb"
 [ -e "$STAGE/x400/kwin-perf" ] && : > "$R/tmp/x400-kwin-perf"
 # The S Pen goes in as a tablet (pressure, tilt) unless X400_PEN_TABLET=0 or $STAGE/x400/no-pen-tablet exists: session-inner.sh looks for /tmp/x400-pen-tablet (the session starts with an empty environment, so the variable cannot reach it)
 [ "${X400_PEN_TABLET:-1}" != 0 ] && [ ! -e "$STAGE/x400/no-pen-tablet" ] && : > "$R/tmp/x400-pen-tablet"
+# $STAGE/x400/plasma-mobile present, or X400_PLASMA_MOBILE=1: Plasma Mobile's shell instead of the desktop's (session-inner.sh looks for /tmp/x400-plasma-mobile)
+[ -e "$STAGE/x400/plasma-mobile" ] || [ "${X400_PLASMA_MOBILE:-0}" = 1 ] && : > "$R/tmp/x400-plasma-mobile"
 if [ -d "$STAGE/x400/mesa25" ]; then
     mkdir -p "$R/tmp/mesa25"; $BB mount --bind "$STAGE/x400/mesa25" "$R/tmp/mesa25" && say "Mesa 25.0.7 for Zink bound at /tmp/mesa25"
 fi
