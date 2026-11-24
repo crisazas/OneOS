@@ -20,7 +20,8 @@
 #include <spa/pod/builder.h>
 #include <spa/param/props.h>
 
-static const struct { uint32_t w, h; } SIZES[] = { { 1280, 720 }, { 640, 480 } };
+// 640x480 first: a consumer takes the first fixated size (gstpipewiresrc does), and Kamoso's viewfinder under llvmpipe (x400-glapp) converts and draws every pixel on the CPU; 1280x720 stays offered
+static const struct { uint32_t w, h; } SIZES[] = { { 640, 480 }, { 1280, 720 } };
 #define NSIZES 2
 #define FPS 30
 
@@ -158,7 +159,9 @@ static void on_process(void *data)
 		d->chunk->size = c->lastsize;
 		d->chunk->stride = c->w;
 		if ((h = spa_buffer_find_meta_data(b->buffer, SPA_META_Header, sizeof *h))) {
-			h->pts = c->ts;
+			// camd stamps frames with CLOCK_MONOTONIC since boot, which has nothing to do with the running time of the consumer's clock (gstpipewiresrc takes this as the PTS of a live,
+			// clock-providing source): -1 means no PTS, so the sink shows the frame when it arrives instead of holding it back or dropping it as late
+			h->pts = (uint64_t)-1;
 			h->seq = c->seq;
 			h->flags = 0;
 			h->dts_offset = 0;
