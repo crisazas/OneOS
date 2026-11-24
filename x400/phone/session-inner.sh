@@ -143,6 +143,8 @@ sleep 3
 as_user $L/kactivitymanagerd > /tmp/kam.log 2>&1 &
 sleep 2
 as_user kbuildsycoca6 --noincremental > /tmp/syc.log 2>&1
+# System Monitor, Info Center and the monitor applets read their sensors from ksystemstats; its D-Bus service file names a systemd unit (SystemdService=), there is no systemd here, so nothing activates it
+as_user ksystemstats > /tmp/ksystemstats.log 2>&1 &
 as_user plasmashell > /tmp/plasma.log 2>&1 &
 sleep 4
 /tmp/inputd --touch /dev/input/event8 --pen $([ "$PEND" = 1 ] && echo none || echo /dev/input/event10) --grab > /tmp/inputd.log 2>&1 &
