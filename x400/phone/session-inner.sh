@@ -113,9 +113,6 @@ if [ -e /tmp/x400-plasma-mobile ] && [ -d /usr/share/plasma/shells/org.kde.plasm
          PLASMA_PLATFORM=phone:handset QT_QPA_PLATFORMTHEME=KDE PLASMA_DEFAULT_SHELL=org.kde.plasma.mobileshell XDG_CONFIG_DIRS=$UH/.config/plasma-mobile:/etc/xdg
   mkdir -p $UH/.config/plasma-mobile && chown $U:$U $UH/.config/plasma-mobile
   as_user env QT_QPA_PLATFORM=offscreen plasma-mobile-envmanager --apply-settings > /tmp/envmanager.log 2>&1
-  # the mobile task switcher is a Qt Quick scene inside KWin: on Zink's GL 3.1 (no compatibility profile) Qt does not make the VAO it then needs, KWin logs thousands of
-  # "glVertexAttribPointer(no array object bound)" and the screen stays black after the navigation bar's square button (measured; unloading the effect cured it). Off until that is fixed.
-  [ -f $UH/.config/plasma-mobile/kwinrc ] && sed -i 's/^mobiletaskswitcherEnabled.*/mobiletaskswitcherEnabled[$i]=false/' $UH/.config/plasma-mobile/kwinrc
   echo "x400: Plasma Mobile shell" >> /tmp/gpu-choice.txt
 fi
 [ "$MOBILE" = 1 ] && MOBILE_UNSET="unset QT_QUICK_BACKEND; "
@@ -148,7 +145,20 @@ sleep 2
 as_user kbuildsycoca6 --noincremental > /tmp/syc.log 2>&1
 # System Monitor, Info Center and the monitor applets read their sensors from ksystemstats; its D-Bus service file names a systemd unit (SystemdService=), there is no systemd here, so nothing activates it
 as_user ksystemstats > /tmp/ksystemstats.log 2>&1 &
-as_user plasmashell > /tmp/plasma.log 2>&1 &
+if [ "$MOBILE" = 1 ]; then
+  # Plasma Mobile's launcher (Folio) draws its icons with effects that Qt's software backend does not render: the drawer opened with the search box and the blurred wallpaper and no app at all
+  # (screenshot, 2026-11-24); with llvmpipe and Qt's OpenGL backend all the apps show (27 icons), and on Zink the same screen is garbage (triangles). Apps started from the shell inherit this.
+  as_user env -u QT_QUICK_BACKEND -u VK_LAYER_PATH -u VK_INSTANCE_LAYERS -u LD_LIBRARY_PATH -u LIBGL_DRIVERS_PATH -u __EGL_VENDOR_LIBRARY_FILENAMES -u GBM_BACKENDS_PATH -u __GLX_VENDOR_LIBRARY_NAME \
+    LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=llvmpipe GALLIUM_DRIVER=llvmpipe QSG_RHI_BACKEND=opengl LP_NUM_THREADS=3 plasmashell > /tmp/plasma.log 2>&1 &
+else
+  as_user plasmashell > /tmp/plasma.log 2>&1 &
+fi
+# Plasma Mobile's task switcher is a Qt Quick scene inside KWin: on Zink's GL 3.1 (no compatibility profile) Qt does not make the VAO it needs, KWin logs thousands of
+# "glVertexAttribPointer(no array object bound)" and the screen stays black after the navigation bar's square button (measured; unloading the effect cured it). Editing kwinrc does not
+# hold: its keys are immutable ([$i]) and kded's plasma_mobile_start runs the envmanager again ~8 s after KWin starts, so the effect is unloaded over D-Bus, a few times, after that.
+if [ "$MOBILE" = 1 ]; then
+  ( n=0; while [ $n -lt 10 ]; do sleep 6; n=$((n + 1)); as_user qdbus6 org.kde.KWin /Effects org.kde.kwin.Effects.unloadEffect mobiletaskswitcher > /dev/null 2>&1; done ) &
+fi
 sleep 4
 /tmp/inputd --touch /dev/input/event8 --pen $([ "$PEND" = 1 ] && echo none || echo /dev/input/event10) --grab > /tmp/inputd.log 2>&1 &
 grp input
