@@ -19,3 +19,5 @@ v4l-utils                 # v4l2-ctl (with pw-v4l2: `pw-v4l2 v4l2-ctl --list-dev
 # Sizes (apt-get -s on out/rootfs-plasma): portal + portal-kde = 27 new packages (includes plugins-base/-good, kio-fuse, fuse3, librsvg2-common); + pipewire-v4l2 + gstreamer1.0-pipewire = 29; + gstreamer1.0-tools + v4l-utils = 32.
 # The portal packages were NOT installed in the live guest, so the Camera portal itself is untested (see RESULT.md).
 # NOT needed: v4l2loopback-dkms/-utils (the kernel is not ours to rebuild: MODULE_SIG=y), libcamera*, pipewire-libcamera (no libcamera pipeline for the Exynos IS).
+# Kamoso's viewfinder (glupload lives in libgstopengl.so; without it the pipeline cannot link and no camera picture shows)
+gstreamer1.0-gl

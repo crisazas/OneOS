@@ -38,5 +38,21 @@ fi
 # The user's password (sudo stays without one; the lock screen is off: KWin runs with --no-lockscreen). Only its hash travels, in an untracked file (x400/user/stage/password.hash, made by
 # `openssl passwd -6`); without the file the account stays locked for passwords, as before.
 [ -s /tmp/x400/user/password.hash ] && usermod -p "$(cat /tmp/x400/user/password.hash)" "$U" && echo "user: password set"
+# Apps that draw with OpenGL (the viewfinder of Kamoso, Haruna's video, System Monitor's charts) cannot under QT_QUICK_BACKEND=software, which the session sets for everything: Kamoso showed black,
+# System Monitor said "fallen back to software rendering". Zink on Venus gave garbage in System Monitor (measured), so these three run through x400-glapp: llvmpipe with Qt's OpenGL backend,
+# the same environment session-inner.sh uses for X400_GPU=sw but without the Qt software backend. Their launchers are overridden in the user's applications folder (same file names).
+cat > /usr/local/bin/x400-glapp <<'EOT'
+#!/bin/sh
+unset QT_QUICK_BACKEND VK_LAYER_PATH VK_INSTANCE_LAYERS LD_LIBRARY_PATH LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_FILENAMES GBM_BACKENDS_PATH __GLX_VENDOR_LIBRARY_NAME
+export LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=llvmpipe GALLIUM_DRIVER=llvmpipe QSG_RHI_BACKEND=opengl LP_NUM_THREADS=${LP_NUM_THREADS:-3}
+exec "$@"
+EOT
+chmod 755 /usr/local/bin/x400-glapp
+mkdir -p "$H/.local/share/applications"
+for f in org.kde.plasma-systemmonitor org.kde.kamoso org.kde.haruna; do
+    [ -f "/usr/share/applications/$f.desktop" ] && sed 's|^Exec=|Exec=/usr/local/bin/x400-glapp |' "/usr/share/applications/$f.desktop" > "$H/.local/share/applications/$f.desktop"
+done
+# the folders apps save into (Kamoso: "The file or folder /home/x400/Pictures does not exist"); the image has no xdg-user-dirs
+for d in Desktop Documents Downloads Music Pictures Videos; do mkdir -p "$H/$d"; done
 chown -R "$U:$U" "$H"
 echo "user: $U ($(id -u "$U")) ready, home $H"

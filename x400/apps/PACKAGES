@@ -37,3 +37,9 @@ plasma-disks
 # vlc is Qt5: its Wayland platform plugin, and PulseAudio's socket on top of PipeWire
 qtwayland5
 pipewire-pulse
+# pkexec: KSystemLog's launcher runs through it
+pkexec
+# Plasma Mobile's shell (opt-in: $STAGE/x400/plasma-mobile or X400_PLASMA_MOBILE=1)
+plasma-mobile
+plasma-nano
+plasma-settings
