@@ -54,8 +54,9 @@ mkdir -p "$R/tmp/fb"; $BB mount --bind "$D/fb" "$R/tmp/fb"
 [ -e "$STAGE/x400/kwin-perf" ] && : > "$R/tmp/x400-kwin-perf"
 # The S Pen goes in as a tablet (pressure, tilt) unless X400_PEN_TABLET=0 or $STAGE/x400/no-pen-tablet exists: session-inner.sh looks for /tmp/x400-pen-tablet (the session starts with an empty environment, so the variable cannot reach it)
 [ "${X400_PEN_TABLET:-1}" != 0 ] && [ ! -e "$STAGE/x400/no-pen-tablet" ] && : > "$R/tmp/x400-pen-tablet"
-# Plasma Mobile's shell is the default interface; X400_PLASMA_MOBILE=0 or $STAGE/x400/no-plasma-mobile gives the desktop shell back (session-inner.sh looks for /tmp/x400-plasma-mobile)
-[ "${X400_PLASMA_MOBILE:-1}" != 0 ] && [ ! -e "$STAGE/x400/no-plasma-mobile" ] && : > "$R/tmp/x400-plasma-mobile"
+# The desktop shell is the default (GPU compositing, 90 fps); Plasma Mobile's is opt-in with X400_PLASMA_MOBILE=1 or $STAGE/x400/plasma-mobile: Qt Quick draws garbage on Zink here, so the mobile shell
+# has to run on llvmpipe, which was measured unusable (13-34 fps, a whole core while animating). session-inner.sh looks for /tmp/x400-plasma-mobile
+[ -e "$STAGE/x400/plasma-mobile" ] || [ "${X400_PLASMA_MOBILE:-0}" = 1 ] && : > "$R/tmp/x400-plasma-mobile"
 if [ -d "$STAGE/x400/mesa25" ]; then
     mkdir -p "$R/tmp/mesa25"; $BB mount --bind "$STAGE/x400/mesa25" "$R/tmp/mesa25" && say "Mesa 25.0.7 for Zink bound at /tmp/mesa25"
 fi
