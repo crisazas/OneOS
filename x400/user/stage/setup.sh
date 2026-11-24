@@ -63,6 +63,10 @@ if [ -f /usr/share/plasma-systemmonitor/overview.page ] && { [ ! -f "$SMD/overvi
           -e 's#"disk/(?!all).\*/used"#"disk/all/used"#' -e 's#^chartFace=org.kde.ksysguard.applicationstable#chartFace=org.kde.ksysguard.processtable#' \
           /usr/share/plasma-systemmonitor/overview.page; } > "$SMD/overview.page"
 fi
+# KDE Partition Manager shows no disk here (no /dev/sd*, no polkit) and would be able to format the phone's own partitions if one day it did: hidden from the menu. KSystemLog has no journal to read
+# (no systemd, no syslog): the apps that need a systemd journal or polkit are not listed by this setup, see the README.
+mkdir -p "$H/.local/share/applications"
+printf '[Desktop Entry]\nType=Application\nName=KDE Partition Manager\nNoDisplay=true\n' > "$H/.local/share/applications/org.kde.partitionmanager.desktop"
 # the folders apps save into (Kamoso: "The file or folder /home/x400/Pictures does not exist"); the image has no xdg-user-dirs
 for d in Desktop Documents Downloads Music Pictures Videos; do mkdir -p "$H/$d"; done
 chown -R "$U:$U" "$H"
