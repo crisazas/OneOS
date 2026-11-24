@@ -47,7 +47,7 @@ fi
 # Their launchers are overridden in the user's applications folder (same file names).
 cat > /usr/local/bin/x400-glapp <<'EOT'
 #!/bin/sh
-unset QT_QUICK_BACKEND
+unset QT_QUICK_BACKEND TMPDIR TMP TEMP
 if [ "${X400_GLAPP:-gpu}" = sw ]; then
   unset VK_LAYER_PATH VK_INSTANCE_LAYERS LD_LIBRARY_PATH LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_FILENAMES GBM_BACKENDS_PATH __GLX_VENDOR_LIBRARY_NAME
   export LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=llvmpipe GALLIUM_DRIVER=llvmpipe QSG_RHI_BACKEND=opengl LP_NUM_THREADS=${LP_NUM_THREADS:-3}

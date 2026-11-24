@@ -28,6 +28,8 @@ zink_env() {
   export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink __GLX_VENDOR_LIBRARY_NAME=mesa
   # Zink 25.0 matches the Vulkan device by the DRM render node ids; this layer (x400/venus/layer) supplies 226:128
   export VK_LAYER_PATH=/tmp/mesa25/x400layer VK_INSTANCE_LAYERS=VK_LAYER_x400_drmid
+  # hides VK_EXT_extended_dynamic_state/2/3 from Zink: with them Qt Quick scenes (System Monitor, Kamoso's viewfinder) drew garbage or black on Venus/Mali; without them they draw correctly (measured on Ubuntu, 2026-11-24). The layer reads only whether the variable exists: X400_NO_EDS_OFF=1 leaves it unset
+  [ "${X400_NO_EDS_OFF:-0}" = 1 ] || export X400_NO_EDS=1
   unset LIBGL_ALWAYS_SOFTWARE EGL_PLATFORM
 }
 sw_env() {
