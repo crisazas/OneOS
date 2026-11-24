@@ -54,6 +54,15 @@ for f in org.kde.plasma-systemmonitor org.kde.kamoso org.kde.haruna; do
 done
 # Plasma Mobile's first-start wizard ("Welcome to Plasma Mobile", Wi-Fi, time, cellular...) would stand in front of the desktop in every new home: mark it as run (the key plasma-mobile-initial-start reads)
 [ -f "$H/.config/plasmamobilerc" ] && grep -q '^\[InitialStart\]' "$H/.config/plasmamobilerc" || printf '\n[InitialStart]\nwizardRun=true\n' >> "$H/.config/plasmamobilerc"
+# System Monitor's Overview page asks for sensors this guest cannot give (gpu/all/usage: the GPU is not on PCI, disk/<device>/used: no udisks) and for the Applications table, which needs systemd's
+# scopes: a red "missing sensors" banner and an empty table. A copy in the user's folder (it wins over /usr/share; replaced while it is ours or still asks for the GPU sensor, which is what the app's own saved copy of the stock page does; a page the user edited is left alone) uses
+# what exists: the battery in the GPU's place, the whole disk's use, the process table.
+SMD="$H/.local/share/plasma-systemmonitor"; mkdir -p "$SMD"
+if [ -f /usr/share/plasma-systemmonitor/overview.page ] && { [ ! -f "$SMD/overview.page" ] || grep -q '^# x400$' "$SMD/overview.page" || grep -q '"gpu/all/usage"' "$SMD/overview.page"; }; then
+    { echo "# x400"; sed -e 's#^Title=GPU$#Title=Battery#' -e 's#"gpu/all/usage"#"power/battery_battery/chargePercentage"#g' \
+          -e 's#"disk/(?!all).\*/used"#"disk/all/used"#' -e 's#^chartFace=org.kde.ksysguard.applicationstable#chartFace=org.kde.ksysguard.processtable#' \
+          /usr/share/plasma-systemmonitor/overview.page; } > "$SMD/overview.page"
+fi
 # the folders apps save into (Kamoso: "The file or folder /home/x400/Pictures does not exist"); the image has no xdg-user-dirs
 for d in Desktop Documents Downloads Music Pictures Videos; do mkdir -p "$H/$d"; done
 chown -R "$U:$U" "$H"
