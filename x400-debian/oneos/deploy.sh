@@ -13,7 +13,7 @@ SERIAL="${ANDROID_SERIAL:-$(adb get-serialno 2>/dev/null)}"
 export ANDROID_SERIAL="$SERIAL"
 adb_() { adb -s "$SERIAL" "$@"; }
 su_() { adb_ shell "su -c '$*'"; }
-for f in "$ROOT/out/display/x400-display.dex" "$ROOT/out/display/libx400display.so" "$ROOT/x400/display/bin/capture" \
+for f in "$ROOT/out/display/x400-display.dex" "$ROOT/out/display/libx400display.so" "$ROOT/out/debian-display/capture" \
          "$ROOT/x400/display/bin/inputd" "$ROOT/out/venus-build/virgl_test_server" "$ROOT/out/mesa25/root/x400layer/libx400_syncfd.so" \
          "$ROOT/out/mesa25/root/x400layer/libVkLayer_x400_drmid.so" "$ROOT/out/mesa25/root/x400layer/VkLayer_x400_drmid.json"; do
     [ -f "$f" ] || { echo "missing $f (build it first: x400/README.md)" >&2; exit 1; }
@@ -58,7 +58,7 @@ KEYS="$KEYS x400_kwin_input.so x400_kwin_hz.so"
 adb_ shell "mkdir -p $INC"
 adb_ push "$DEB/oneos/guest_prepare.sh" "$DEB/oneos/guest_start.sh" "$DEB/oneos/persist-reset.sh" "$INC/" >/dev/null
 adb_ push "$ROOT/out/display/x400-display.dex" "$ROOT/out/display/libx400display.so" "$ROOT/x400/display/display.sh" \
-         "$ROOT/x400/display/bin/capture" "$ROOT/x400/display/bin/inputd" $(for k in $KEYS; do echo "$ROOT/out/input/$k"; done) "$DEB/phone/session-inner.sh" \
+         "$ROOT/out/debian-display/capture" "$ROOT/x400/display/bin/inputd" $(for k in $KEYS; do echo "$ROOT/out/input/$k"; done) "$DEB/phone/session-inner.sh" \
          "$DEB/phone/cpu-sample.sh" "$INC/" >/dev/null
 # the server with VCMD_RESOURCE_IMPORT_FD (x400/venus/vtest-import.patch) when it was built, else the plain one
 VT=$ROOT/out/venus-build-import/virgl_test_server; [ -f "$VT" ] || VT=$ROOT/out/venus-build/virgl_test_server
