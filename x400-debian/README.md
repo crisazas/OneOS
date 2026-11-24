@@ -26,4 +26,5 @@ Same knobs as Ubuntu (`X400_PLASMA_MOBILE=1`, `X400_GPU=sw|zink`, `X400_PEN_TABL
 - **Frame rate**: 78/67/71 fps at first, because 6.3's `ScreenCastStream::scheduleRecord` defers each frame by 1000/max_framerate ms; `patch-kwin-screencast.py` zeroes that interval (bound over the plugin). Now `wl-client` 87.3/88.1, helper 87.1/88.4 (Ubuntu: 89/90).
 - **Qt Quick garbage on Zink (System Monitor, Kamoso)**: gone with `X400_NO_EDS=1` (hides VK_EXT_extended_dynamic_state*), now the default in `phone/session-inner.sh` and `x400-glapp`. `X400_GLAPP=sw` brings back llvmpipe.
 - **Camera**: 640x480 NV12 at 30.0 fps, both lenses, 0 dropped (`gst-launch pipewiresrc ! fpsdisplaysink`); Kamoso shows the picture.
+- Plasma Mobile (`X400_PLASMA_MOBILE=1`) starts on Debian (home screen, status and navigation bars draw correctly with `X400_NO_EDS=1`), but the app drawer was NOT checked: a synthetic swipe (`x400/input/pentest touch`) did not open it, and it is unknown whether that is the test, Plasma Mobile 6.3's gesture, or the drawer itself.
 - Not tested by a person: touch/S Pen/keyboard/audio on Debian, plasma-mobile (opt-in, Qt Quick still slow there), a fresh `persist.img`.
