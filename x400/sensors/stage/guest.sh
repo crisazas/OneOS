@@ -1,7 +1,8 @@
 #!/bin/sh
 # Runs in the guest (G0's session-inner.sh: `sh /tmp/x400/sensors/guest.sh &` after KWin is up). Needs WAYLAND_DISPLAY and the session bus in the environment.
 G=/tmp/x400/sensors
-mkdir -p /run/dbus
+mkdir -p /run/dbus $G/activation
+cp /usr/share/dbus-1/system-services/org.freedesktop.PackageKit.service $G/activation/ 2>/dev/null
 if ! [ -S /run/dbus/system_bus_socket ]; then
   dbus-daemon --config-file=$G/system-bus.conf --nofork --nopidfile > /tmp/sysbus.log 2>&1 &
   sleep 1
