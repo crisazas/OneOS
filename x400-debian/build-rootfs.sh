@@ -39,6 +39,10 @@ if [ -f x400/input/kwinrc-keyboard ]; then
     echo "WARNING: no Maliit keyboard .desktop found, /etc/xdg/kwinrc not written"
   fi
 fi
+# Zink refuses dmabufs with the INVALID modifier on this driver; KWin 6.3.6's clients send them (see patch-zink-linear.py). The image keeps the patched library too: deploy.sh
+# also binds it over the image's own, so an image built before this step still works
+LG=$(ls "$R"/usr/lib/aarch64-linux-gnu/libgallium-25.0.7-*.so 2>/dev/null | head -n1 || true)
+[ -n "$LG" ] && sudo python3 "$(dirname "$0")/patch-zink-linear.py" "$LG" || echo "WARNING: libgallium 25.0.7 not found or not the expected build: not patched"
 sudo chroot "$R" apt-get clean; sudo rm -rf "$R/var/lib/apt/lists/"* "$R/var/cache/apt/"*.bin
 umnt
 sudo rm -f "$R/usr/bin/qemu-aarch64-static" "$R/etc/resolv.conf"

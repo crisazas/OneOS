@@ -66,6 +66,12 @@ if [ -f "$STAGE/x400/libvulkan_virtio.so" ]; then
     VL=$(ls "$R"/usr/lib/aarch64-linux-gnu/libvulkan_virtio.so 2>/dev/null)
     [ -n "$VL" ] && $BB mount --bind "$STAGE/x400/libvulkan_virtio.so" "$VL" && say "libvulkan_virtio with dma-buf import bound over $VL"
 fi
+# Debian's libgallium with Zink's INVALID<->LINEAR check removed (x400-debian/patch-zink-linear.py): KWin 6.3.6's clients send dmabufs with DRM_FORMAT_MOD_INVALID and Zink refuses them
+# unless the driver is Turnip, NVK or llvmpipe; bound over the image's own, like libvulkan_virtio (a 5 MB file instead of a new 6 GB image)
+if [ -f "$STAGE/x400/libgallium.so" ]; then
+    GL=$(ls "$R"/usr/lib/aarch64-linux-gnu/libgallium-25.0.7-*.so 2>/dev/null | head -1)
+    [ -n "$GL" ] && $BB mount --bind "$STAGE/x400/libgallium.so" "$GL" && say "libgallium (Zink: INVALID modifier accepted) bound over $GL"
+fi
 for f in capture inputd keys pend x400_kwin_input.so x400_kwin_hz.so session-inner.sh cpu-sample.sh; do
     [ -f "$STAGE/x400/$f" ] || continue
     : > "$R/tmp/$f"; $BB mount --bind "$STAGE/x400/$f" "$R/tmp/$f"

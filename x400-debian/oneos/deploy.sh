@@ -77,6 +77,15 @@ fi
 su_ "cp -f $INC/guest_prepare.sh $INC/guest_start.sh $INC/persist-reset.sh $STAGE/ && chmod 755 $STAGE/guest_prepare.sh $STAGE/guest_start.sh $STAGE/persist-reset.sh && \
      mkdir -p $STAGE/x400 && cd $INC && cp -f x400-display.dex libx400display.so display.sh capture inputd $KEYS session-inner.sh cpu-sample.sh x400vt $STAGE/x400/ && \
      chmod 755 $STAGE/x400/* && chown -R 0:0 $STAGE/x400 $STAGE/guest_prepare.sh $STAGE/guest_start.sh $STAGE/persist-reset.sh && rm -rf $INC"
+# the patched libgallium (x400-debian/patch-zink-linear.py applied to out/debian-rootfs's copy): bound by guest_start.sh over the image's own
+LG=$(ls "$ROOT"/out/debian-rootfs/usr/lib/aarch64-linux-gnu/libgallium-25.0.7-*.so 2>/dev/null | head -1)
+if [ -n "$LG" ] && [ "$(python3 -c "import struct,sys; print(hex(struct.unpack_from('<I', open(sys.argv[1],'rb').read(), 0xcf4188)[0]))" "$LG")" = 0xd503201f ]; then
+    adb_ push "$LG" /data/local/tmp/x400-libgallium.tmp >/dev/null
+    su_ "mkdir -p $STAGE/x400 && mv -f /data/local/tmp/x400-libgallium.tmp $STAGE/x400/libgallium.so && chmod 644 $STAGE/x400/libgallium.so && chcon u:object_r:apex_data_file:s0 $STAGE/x400/libgallium.so 2>/dev/null; chown 0:0 $STAGE/x400/libgallium.so"
+    echo "libgallium patched staged"
+else
+    echo "NOTE: libgallium is not patched (sudo python3 x400-debian/patch-zink-linear.py <libgallium>): Zink will refuse INVALID-modifier dmabufs" >&2
+fi
 # what each hardware group ships (x400/HARDWARE.md): x400/<group>/stage/ (binaries) with x400-debian/<group>/stage/ (scripts) over it, to $STAGE/x400/groups/<group>/
 for gd in "$DEB"/*/stage; do
     [ -d "$gd" ] || continue; gn=$(basename "$(dirname "$gd")")
