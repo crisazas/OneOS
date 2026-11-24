@@ -18,3 +18,12 @@ camera, audio, venus server) are built there and only the scripts live here. Pla
    then run step 1 again before the next launch.
 
 Same knobs as Ubuntu (`X400_PLASMA_MOBILE=1`, `X400_GPU=sw|zink`, `X400_PEN_TABLET=0`, `X400_HZ`, `X400_SHARE`...); the classic desktop is the default.
+
+## What it took (measured on the tablet, 2026-11-24)
+- **Zink refused KWin 6.3.6's dmabufs** ("display server doesn't support DRI3 modifiers and driver can't handle INVALID<->LINEAR"; plasmashell and `capture` died). `patch-zink-linear.py` nops the check in Debian's libgallium (checks the original bytes first); `deploy.sh` stages it, `guest_start.sh` binds it.
+- **plasmashell still died with "importing the supplied dmabufs failed"**: Mesa's Wayland WSI sent 1x1 probe images with stride 0 (Mali answers rowPitch 0); `venus/guest-mesa/vtest-wsi-stride.patch`, built by `venus/guest-mesa/build.sh`.
+- **`capture` got "no more input formats"**: KWin 6.3 offers maxFramerate as a range {max, 1/1, max}; `display/capture.c` (built by `display/build.sh`) offers a range instead of the fixed 0/1.
+- **Frame rate**: 78/67/71 fps at first, because 6.3's `ScreenCastStream::scheduleRecord` defers each frame by 1000/max_framerate ms; `patch-kwin-screencast.py` zeroes that interval (bound over the plugin). Now `wl-client` 87.3/88.1, helper 87.1/88.4 (Ubuntu: 89/90).
+- **Qt Quick garbage on Zink (System Monitor, Kamoso)**: gone with `X400_NO_EDS=1` (hides VK_EXT_extended_dynamic_state*), now the default in `phone/session-inner.sh` and `x400-glapp`. `X400_GLAPP=sw` brings back llvmpipe.
+- **Camera**: 640x480 NV12 at 30.0 fps, both lenses, 0 dropped (`gst-launch pipewiresrc ! fpsdisplaysink`); Kamoso shows the picture.
+- Not tested by a person: touch/S Pen/keyboard/audio on Debian, plasma-mobile (opt-in, Qt Quick still slow there), a fresh `persist.img`.
