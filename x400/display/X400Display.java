@@ -36,6 +36,7 @@ public final class X400Display {
         // stays dark though the layer is composed.
         if (power) powerOn();
         setProjection(w, h);
+        if (!System.getenv().containsKey("X400_HZ_AUTO")) lockRefresh(Float.parseFloat(System.getenv().getOrDefault("X400_HZ", "90")));
         Object layer = null, queue = null, surface = null;
         int result;
         try {
@@ -117,6 +118,38 @@ public final class X400Display {
             log("display projection ROTATION_90 " + w + "x" + h + " (via " + m.getDeclaringClass().getSimpleName() + ")");
         } catch (Throwable refused) {
             log("the display projection could not be set (" + refused + ")");
+        }
+    }
+
+    // Without One UI's framework nobody votes for a refresh rate, and surfaceflinger's own idle/touch timers drop the panel to its 60 Hz mode every few seconds
+    // (measured: 90 -> 60 -> 90 several times a minute while the desktop pushed 90 fps). Pin the panel's mode of this rate: defaultMode, both ranges [hz, hz], idle timer off.
+    // Same call DisplayManagerService makes (SurfaceControl.setDesiredDisplayModeSpecs, by reflection). X400_HZ=<rate>, X400_HZ_AUTO=1 leaves the policy alone.
+    private static void lockRefresh(float hz) {
+        try {
+            Class<?> RR = Class.forName("android.view.SurfaceControl$RefreshRateRange");
+            Class<?> RRS = Class.forName("android.view.SurfaceControl$RefreshRateRanges");
+            Class<?> IDL = Class.forName("android.view.SurfaceControl$IdleScreenRefreshRateConfig");
+            Class<?> SPEC = Class.forName("android.view.SurfaceControl$DesiredDisplayModeSpecs");
+            Object range = RR.getConstructor(float.class, float.class).newInstance(hz, hz);
+            Object ranges = RRS.getConstructor(RR, RR).newInstance(range, range);
+            Object idle = IDL.getConstructor(int.class).newInstance(0);
+            Object token = displayToken();
+            Object work = Class.forName("android.view.SurfaceControl$WorkDuration").getConstructor(long.class, long.class, long.class).newInstance(0L, 0L, 0L);
+            Object spec = null;
+            for (java.lang.reflect.Constructor<?> c : SPEC.getConstructors()) {
+                Class<?>[] t = c.getParameterTypes();
+                if (t.length == 7 && t[0].getName().equals("android.os.IBinder")) {
+                    spec = c.newInstance(token, 0, false, ranges, ranges, idle, work);
+                    break;
+                }
+            }
+            if (spec == null) { log("refresh lock: no DesiredDisplayModeSpecs constructor of the expected shape"); return; }
+            Object arr = java.lang.reflect.Array.newInstance(SPEC, 1);
+            java.lang.reflect.Array.set(arr, 0, spec);
+            Object ok = SC.getMethod("setDesiredDisplayModeSpecs", Class.forName("android.os.IBinder"), arr.getClass()).invoke(null, token, arr);
+            log("refresh rate pinned to " + hz + " Hz (setDesiredDisplayModeSpecs: " + ok + ")");
+        } catch (Throwable refused) {
+            log("the refresh rate could not be pinned (" + refused + ")");
         }
     }
 

@@ -59,7 +59,10 @@ if [ "$GPU_USED" = zink ]; then
 fi
 cat /tmp/eglprobe.log >> /tmp/gpu-choice.txt 2>/dev/null
 export KWIN_COMPOSE=${KWIN_COMPOSE:-O2}
-export QT_QUICK_BACKEND=software KDE_SESSION_VERSION=6 KDE_APPLICATIONS_AS_SCOPE=0
+# Qt Quick draws with the session's GPU (Zink on Venus, X400_NO_EDS=1 keeps it from drawing garbage): plasmashell and every app were on the CPU with QT_QUICK_BACKEND=software and the desktop felt slow.
+# X400_QUICK=software brings the old CPU path back; it is also used when the GPU probe failed and the desktop fell back to llvmpipe (no GPU to draw on).
+if [ "${X400_QUICK:-gpu}" = software ] || [ "$GPU_USED" = sw ]; then export QT_QUICK_BACKEND=software; else unset QT_QUICK_BACKEND; fi
+export KDE_SESSION_VERSION=6 KDE_APPLICATIONS_AS_SCOPE=0
 L=/usr/lib/aarch64-linux-gnu/libexec
 mkdir -p $XDG_RUNTIME_DIR && chown $U:$U $XDG_RUNTIME_DIR && chmod 700 $XDG_RUNTIME_DIR
 rm -f $XDG_RUNTIME_DIR/wayland-x400* /tmp/fb/fb.bin
