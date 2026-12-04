@@ -1,0 +1,267 @@
+--- a/hybris/platforms/wayland/wayland_window_common.h
++++ b/hybris/platforms/wayland/wayland_window_common.h
+@@ -35,6 +35,7 @@ extern "C" {
+ #include <wayland-client.h>
+ #include <wayland-egl.h>
+ #include "wayland-android-client-protocol.h"
++struct zwp_linux_dmabuf_v1;
+ }
+ 
+ class WaylandNativeWindowBuffer : public BaseNativeWindowBuffer
+@@ -72,6 +73,10 @@ public:
+                                      struct wl_display *display,
+                                      struct wl_event_queue *queue);
+ 
++    void wlbuffer_from_dmabuf(struct zwp_linux_dmabuf_v1 *dmabuf,
++                              struct wl_display *display,
++                              struct wl_event_queue *queue);
++
+     virtual void init(struct android_wlegl *android_wlegl,
+                       struct wl_display *display,
+                       struct wl_event_queue *queue) {}
+--- a/hybris/egl/platforms/wayland/wayland_window.h
++++ b/hybris/egl/platforms/wayland/wayland_window.h
+@@ -44,7 +44,8 @@ extern "C" {
+ 
+ class WaylandNativeWindow : public EGLBaseNativeWindow {
+ public:
+-    WaylandNativeWindow(struct wl_egl_window *win, struct wl_display *display, android_wlegl *wlegl);
++    WaylandNativeWindow(struct wl_egl_window *win, struct wl_display *display,
++                        android_wlegl *wlegl, struct zwp_linux_dmabuf_v1 *dmabuf = NULL);
+     ~WaylandNativeWindow();
+ 
+     void lock();
+@@ -103,6 +104,7 @@ private:
+     unsigned int m_defaultHeight;
+     uint64_t m_usage;
+     struct android_wlegl *m_android_wlegl;
++    struct zwp_linux_dmabuf_v1 *m_dmabuf;
+     pthread_mutex_t mutex;
+     pthread_cond_t cond;
+     int m_queueReads;
+--- a/hybris/vulkan/platforms/wayland/wayland_window.h
++++ b/hybris/vulkan/platforms/wayland/wayland_window.h
+@@ -41,7 +41,8 @@ extern "C" {
+ 
+ class WaylandNativeWindow : public BaseNativeWindow {
+ public:
+-    WaylandNativeWindow(struct wl_egl_window *window, struct wl_display *display, android_wlegl *wlegl);
++    WaylandNativeWindow(struct wl_egl_window *window, struct wl_display *display,
++                        android_wlegl *wlegl, struct zwp_linux_dmabuf_v1 *dmabuf = NULL);
+     ~WaylandNativeWindow();
+     void destroyWlEGLWindow();
+ 
+@@ -99,6 +100,7 @@ private:
+     unsigned int m_defaultHeight;
+     uint64_t m_usage;
+     struct android_wlegl *m_android_wlegl;
++    struct zwp_linux_dmabuf_v1 *m_dmabuf;
+     pthread_mutex_t mutex;
+     pthread_cond_t cond;
+     int m_queueReads;
+--- a/hybris/egl/platforms/wayland/eglplatform_wayland.cpp
++++ b/hybris/egl/platforms/wayland/eglplatform_wayland.cpp
+@@ -52,6 +52,7 @@ extern "C" {
+ #include <hybris/gralloc/gralloc.h>
+ #include "wayland_window.h"
+ #include "logging.h"
++#include "linux-dmabuf-unstable-v1-client-protocol.h"
+ #include "wayland-android-client-protocol.h"
+ 
+ static const char *  (*_eglQueryString)(EGLDisplay dpy, EGLint name) = NULL;
+@@ -65,6 +66,8 @@ struct WaylandDisplay {
+ 	wl_event_queue *queue;
+ 	wl_registry *registry;
+ 	android_wlegl *wlegl;
++	zwp_linux_dmabuf_v1 *dmabuf;
++	bool registry_done;
+ 	wl_display *wl_dpy_wrapper;
+ 	bool owns_connection;
+ };
+@@ -81,6 +84,8 @@ static void registry_handle_global(void *data, wl_registry *registry, uint32_t n
+ 
+ 	if (strcmp(interface, "android_wlegl") == 0) {
+ 		dpy->wlegl = static_cast<struct android_wlegl *>(wl_registry_bind(registry, name, &android_wlegl_interface, std::min(2u, version)));
++	} else if (strcmp(interface, "zwp_linux_dmabuf_v1") == 0) {
++		dpy->dmabuf = static_cast<struct zwp_linux_dmabuf_v1 *>(wl_registry_bind(registry, name, &zwp_linux_dmabuf_v1_interface, std::min(3u, version)));
+ 	}
+ }
+ 
+@@ -93,8 +98,9 @@ static void callback_done(void *data, wl_callback *cb, uint32_t d)
+     WaylandDisplay *dpy = (WaylandDisplay *)data;
+ 
+     wl_callback_destroy(cb);
+-    if (!dpy->wlegl) {
+-        fprintf(stderr, "Fatal: the server doesn't advertise the android_wlegl global!");
++    dpy->registry_done = true;
++    if (!dpy->wlegl && !dpy->dmabuf) {
++        fprintf(stderr, "Fatal: the server advertises neither android_wlegl nor zwp_linux_dmabuf_v1!\n");
+         abort();
+     }
+ }
+@@ -107,6 +113,8 @@ extern "C" _EGLDisplay *waylandws_GetDisplay(EGLNativeDisplayType display)
+ {
+ 	WaylandDisplay *wdpy = new WaylandDisplay;
+ 	wdpy->wlegl = NULL;
++	wdpy->dmabuf = NULL;
++	wdpy->registry_done = false;
+ 	wdpy->registry = NULL;
+ 	wdpy->queue = NULL;
+ 	wdpy->wl_dpy_wrapper = NULL;
+@@ -116,8 +124,8 @@ extern "C" _EGLDisplay *waylandws_GetDisplay(EGLNativeDisplayType display)
+ 	if (!wdpy->wl_dpy) {
+ 		wdpy->wl_dpy = wl_display_connect(NULL);
+ 		if (!wdpy->wl_dpy) {
+-			fprintf(stderr, "Fatal: failed to connect to the server!");
+-			abort();
++			delete wdpy;
++			return NULL;
+ 		}
+ 		wdpy->owns_connection = true;
+ 	}
+@@ -159,15 +167,20 @@ extern "C" void waylandws_Terminate(_EGLDisplay *dpy)
+ 		if (wdpy->init_count == 0) {
+ 			int ret = 0;
+ 			// We still have the sync callback on flight, wait for it to arrive
+-			while (ret == 0 && !wdpy->wlegl) {
++			while (ret >= 0 && !wdpy->registry_done) {
+ 				ret = wl_display_dispatch_queue(wdpy->wl_dpy, wdpy->queue);
+ 			}
+ 			assert(ret >= 0);
+-			android_wlegl_destroy(wdpy->wlegl);
++			if (wdpy->wlegl)
++				android_wlegl_destroy(wdpy->wlegl);
++			if (wdpy->dmabuf)
++				zwp_linux_dmabuf_v1_destroy(wdpy->dmabuf);
+ 			wl_registry_destroy(wdpy->registry);
+ 			wl_proxy_wrapper_destroy(wdpy->wl_dpy_wrapper);
+ 			wl_event_queue_destroy(wdpy->queue);
+ 			wdpy->wlegl = NULL;
++			wdpy->dmabuf = NULL;
++			wdpy->registry_done = false;
+ 			wdpy->registry = NULL;
+ 			wdpy->wl_dpy_wrapper = NULL;
+ 			wdpy->queue = NULL;
+@@ -191,12 +203,12 @@ extern "C" EGLNativeWindowType waylandws_CreateWindow(EGLNativeWindowType win, _
+ 	WaylandDisplay *wdpy = (WaylandDisplay *)display;
+ 
+ 	int ret = 0;
+-	while (ret == 0 && !wdpy->wlegl) {
++	while (ret >= 0 && !wdpy->registry_done) {
+ 		ret = wl_display_dispatch_queue(wdpy->wl_dpy, wdpy->queue);
+ 	}
+ 	assert(ret >= 0);
+ 
+-	WaylandNativeWindow *window = new WaylandNativeWindow((struct wl_egl_window *) win, wdpy->wl_dpy, wdpy->wlegl);
++	WaylandNativeWindow *window = new WaylandNativeWindow((struct wl_egl_window *) win, wdpy->wl_dpy, wdpy->wlegl, wdpy->dmabuf);
+ 	window->common.incRef(&window->common);
+ 	return (EGLNativeWindowType) static_cast<struct ANativeWindow *>(window);
+ }
+@@ -221,7 +233,10 @@ extern "C" wl_buffer *waylandws_createWlBuffer(EGLDisplay dpy, EGLImageKHR image
+ 		WaylandNativeWindowBuffer wnb(buf);
+ 		// The buffer will be managed by the app, so pass NULL as the queue so that
+ 		// it will be assigned to the default queue
+-		wnb.wlbuffer_from_native_handle(wdpy->wlegl, wdpy->wl_dpy, NULL);
++		if (wdpy->wlegl)
++			wnb.wlbuffer_from_native_handle(wdpy->wlegl, wdpy->wl_dpy, NULL);
++		else if (wdpy->dmabuf)
++			wnb.wlbuffer_from_dmabuf(wdpy->dmabuf, wdpy->wl_dpy, NULL);
+ 		return wnb.wlbuffer;
+ 	}
+ 	// EGL_BAD_MATCH
+--- a/hybris/egl/platforms/wayland/wayland_window.cpp
++++ b/hybris/egl/platforms/wayland/wayland_window.cpp
+@@ -185,7 +185,10 @@ void WaylandNativeWindow::finishSwap()
+         assert(wnb->busy == 1);
+ 
+         if (!wnb->wlbuffer) {
+-            wnb->init(m_android_wlegl, m_display, wl_queue);
++            if (m_android_wlegl)
++                wnb->init(m_android_wlegl, m_display, wl_queue);
++            else if (m_dmabuf)
++                wnb->wlbuffer_from_dmabuf(m_dmabuf, m_display, wl_queue);
+             TRACE("%p add listener with %p inside", wnb, wnb->wlbuffer);
+             wl_buffer_add_listener(wnb->wlbuffer, &wl_buffer_listener, this);
+         }
+--- a/hybris/platforms/wayland/wayland_window_common.cpp
++++ b/hybris/platforms/wayland/wayland_window_common.cpp
+@@ -36,6 +36,7 @@
+ #include <errno.h>
+ 
+ #include "logging.h"
++#include "linux-dmabuf-unstable-v1-client-protocol.h"
+ 
+ #if ANDROID_VERSION_MAJOR>=4 && ANDROID_VERSION_MINOR>=2 || ANDROID_VERSION_MAJOR>=5
+ extern "C" {
+@@ -96,6 +97,41 @@ void WaylandNativeWindowBuffer::wlbuffer_from_native_handle(struct android_wlegl
+     wl_proxy_wrapper_destroy(display_wrapper);
+ }
+ 
++void WaylandNativeWindowBuffer::wlbuffer_from_dmabuf(struct zwp_linux_dmabuf_v1 *dmabuf,
++                                                     struct wl_display *display,
++                                                     struct wl_event_queue *queue)
++{
++    uint32_t drm_format = 0x34324241; /* DRM_FORMAT_ABGR8888 ('AB24') = HAL_PIXEL_FORMAT_RGBA_8888 */
++    int bpp = 4;
++    switch (format) {
++    case 1: drm_format = 0x34324241; bpp = 4; break; /* HAL_PIXEL_FORMAT_RGBA_8888 -> AB24 */
++    case 2: drm_format = 0x34324258; bpp = 4; break; /* HAL_PIXEL_FORMAT_RGBX_8888 -> XB24 */
++    case 4: drm_format = 0x36314752; bpp = 2; break; /* HAL_PIXEL_FORMAT_RGB_565   -> RG16 */
++    case 5: drm_format = 0x34325241; bpp = 4; break; /* HAL_PIXEL_FORMAT_BGRA_8888 -> AR24 */
++    default: drm_format = 0x34324241; bpp = 4; break;
++    }
++
++    struct zwp_linux_dmabuf_v1 *dmabuf_wrapper =
++        (struct zwp_linux_dmabuf_v1 *)wl_proxy_create_wrapper(dmabuf);
++    wl_proxy_set_queue((struct wl_proxy *)dmabuf_wrapper, queue);
++
++    struct zwp_linux_buffer_params_v1 *params =
++        zwp_linux_dmabuf_v1_create_params(dmabuf_wrapper);
++    int w = width > 0 ? width : 1;
++    int h = height > 0 ? height : 1;
++    uint32_t pitch = (uint32_t)stride * (uint32_t)bpp;
++    zwp_linux_buffer_params_v1_add(params, handle->data[0], 0, 0, pitch, 0, 0);
++    wlbuffer = zwp_linux_buffer_params_v1_create_immed(params, w, h, drm_format, 0);
++    zwp_linux_buffer_params_v1_destroy(params);
++    wl_proxy_wrapper_destroy(dmabuf_wrapper);
++
++    struct wl_display *display_wrapper = (struct wl_display *)wl_proxy_create_wrapper(display);
++    wl_proxy_set_queue((struct wl_proxy *)display_wrapper, queue);
++    creation_callback = wl_display_sync(display_wrapper);
++    wl_callback_add_listener(creation_callback, &buffer_create_sync_listener, &creation_callback);
++    wl_proxy_wrapper_destroy(display_wrapper);
++}
++
+ void WaylandNativeWindow::resize(unsigned int width, unsigned int height)
+ {
+     lock();
+@@ -160,8 +196,10 @@ static void check_fatal_error(struct wl_display *display)
+ 
+ WaylandNativeWindow::WaylandNativeWindow(struct wl_egl_window *window,
+                                          struct wl_display *display,
+-                                         android_wlegl *wlegl)
++                                         android_wlegl *wlegl,
++                                         struct zwp_linux_dmabuf_v1 *dmabuf)
+     : m_android_wlegl(wlegl)
++    , m_dmabuf(dmabuf)
+ {
+     HYBRIS_TRACE_BEGIN("wayland-platform", "create_window", "");
+     this->m_window = window;
+@@ -187,6 +225,8 @@ WaylandNativeWindow::WaylandNativeWindow(struct wl_egl_window *window,
+     this->m_swap_interval = 1;
+ 
+     m_usage = GRALLOC_USAGE_HW_RENDER | GRALLOC_USAGE_HW_TEXTURE;
++    if (!m_android_wlegl && m_dmabuf)
++        m_usage |= GRALLOC_USAGE_SW_READ_OFTEN;
+     pthread_mutex_init(&mutex, NULL);
+     pthread_cond_init(&cond, NULL);
+     m_queueReads = 0;
+@@ -533,6 +573,8 @@ int WaylandNativeWindow::setBuffersDimensions(int width, int height) {
+ 
+ int WaylandNativeWindow::setUsage(uint64_t usage) {
+     usage |= GRALLOC_USAGE_HW_RENDER | GRALLOC_USAGE_HW_TEXTURE;
++    if (!m_android_wlegl && m_dmabuf)
++        usage |= GRALLOC_USAGE_SW_READ_OFTEN;
+ 
+     lock();
+     if (usage != m_usage)

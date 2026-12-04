@@ -1,0 +1,152 @@
+--- a/hybris/common/hooks.c	2026-12-03 22:50:55.990535018 -0600
++++ b/hybris/common/hooks.c	2026-12-04 01:33:23.530000277 -0600
+@@ -1425,13 +1425,13 @@
+     return tid;
+ }
+ 
+-static int _hybris_hook___set_errno(int oi_errno)
++static long _hybris_hook___set_errno(int oi_errno)
+ {
+     TRACE_HOOK("errno %d", oi_errno);
+ 
+-    errno = oi_errno;
++    errno = (oi_errno < 0) ? -oi_errno : oi_errno;
+ 
+-    return -1;
++    return -1L;
+ }
+ 
+ /*
+@@ -3236,6 +3236,8 @@
+     HOOK_INDIRECT(versionsort),
+     /* fcntl.h */
+     HOOK_INDIRECT(open),
++    HOOK_TO(__open_2, _hybris_hook_open),
++    HOOK_DIRECT_NO_DEBUG(openat),
+     HOOK_INDIRECT(__get_tls_hooks),
+     HOOK_DIRECT_NO_DEBUG(sscanf),
+     HOOK_DIRECT_NO_DEBUG(scanf),
+@@ -3263,6 +3265,7 @@
+     HOOK_DIRECT_NO_DEBUG(__cxa_atexit),
+     HOOK_DIRECT_NO_DEBUG(__cxa_finalize),
+     HOOK_INDIRECT(__cxa_thread_atexit),
++    HOOK_TO(__cxa_thread_atexit_impl, _hybris_hook___cxa_thread_atexit),
+     /* sys/prctl.h */
+     HOOK_INDIRECT(prctl),
+     /* stdio_ext.h */
+@@ -3314,6 +3317,7 @@
+     HOOK_DIRECT(uselocale),
+     HOOK_DIRECT(localeconv),
+     HOOK_DIRECT(setlocale),
++    HOOK_DIRECT_NO_DEBUG(__ctype_get_mb_cur_max),
+     /* sys/mman.h */
+ #if defined(LP64)
+     HOOK_DIRECT(mmap),
+--- a/hybris/common/q/linker.cpp	2026-12-03 22:50:56.004574355 -0600
++++ b/hybris/common/q/linker.cpp	2026-12-04 01:33:23.540210785 -0600
+@@ -1912,6 +1912,105 @@
+             !get_cfi_shadow()->AfterLoad(si, solist_get_head())) {
+           return false;
+         }
++#if defined(__aarch64__)
++        const char* rp = si->get_realpath();
++        if (rp != nullptr && (strcmp(rp, "libc.so") == 0 ||
++            (strlen(rp) >= 8 && strcmp(rp + strlen(rp) - 8, "/libc.so") == 0))) {
++          auto patch_addr = [](uintptr_t addr, void* target) {
++            if (!addr || !target) return;
++            uintptr_t page = addr & ~static_cast<uintptr_t>(4095);
++            size_t len = ((addr + 20 - page) + 4095) & ~static_cast<size_t>(4095);
++            if (mprotect(reinterpret_cast<void*>(page), len, PROT_READ | PROT_WRITE) == 0) {
++              uint32_t* p = reinterpret_cast<uint32_t*>(addr);
++              p[0] = 0xd503245fU; /* bti c */
++              p[1] = 0x58000050U; /* ldr x16, .+8 */
++              p[2] = 0xd61f0200U; /* br x16 */
++              uint64_t dst = reinterpret_cast<uint64_t>(target);
++              memcpy(&p[3], &dst, sizeof(dst));
++              __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + 20));
++              mprotect(reinterpret_cast<void*>(page), len, PROT_READ | PROT_EXEC);
++            }
++          };
++          auto lookup_addr = [&](const char* sym_name) -> uintptr_t {
++            const ElfW(Sym)* sym = nullptr;
++            SymbolName sname(sym_name);
++            if (!si->find_symbol_by_name(sname, nullptr, &sym) || !sym) return 0;
++            return si->resolve_symbol_address(sym);
++          };
++          /* 1. Patch exported __errno -> glibc __errno_location */
++          patch_addr(lookup_addr("__errno"), _get_hooked_symbol("__errno", rp));
++          /* 2. Patch hidden __set_errno_internal -> _hybris_hook___set_errno.
++           *    Find it dynamically by decoding b.hs target in exported read() syscall stub. */
++          uintptr_t set_errno_addr = lookup_addr("__set_errno_internal");
++          if (!set_errno_addr) {
++            uintptr_t read_addr = lookup_addr("read");
++            if (read_addr) {
++              const uint32_t* insns = reinterpret_cast<const uint32_t*>(read_addr);
++              for (int i = 0; i < 8; i++) {
++                uint32_t insn = insns[i];
++                if ((insn & 0xff00001fU) == 0x54000002U) { /* b.hs imm19 */
++                  int32_t imm19 = static_cast<int32_t>((insn >> 5) & 0x7ffffU);
++                  if (imm19 & 0x40000) imm19 -= 0x80000;
++                  set_errno_addr = read_addr + static_cast<uintptr_t>(i * 4) +
++                                   static_cast<intptr_t>(imm19) * 4;
++                  break;
++                }
++              }
++            }
++          }
++          patch_addr(set_errno_addr, _get_hooked_symbol("__hybris_set_errno_internal", rp));
++        } else if (rp != nullptr && strstr(rp, "libGLES_mali") != nullptr) {
++          /* Redirect Bionic TLS_SLOT_OPENGL_API ([tpidr_el0 + 24]) to glibc
++           * aarch64 tcbhead_t.__private ([tpidr_el0 + 8]), which is unused and
++           * zero-initialized per thread. Avoids colliding with static PT_TLS
++           * variables of Linux executables like Firefox (which start at +16). */
++          for (size_t pi = 0; pi < si->phnum; ++pi) {
++            const ElfW(Phdr)* ph = &si->phdr[pi];
++            if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
++            uintptr_t seg_start = static_cast<uintptr_t>(si->load_bias + ph->p_vaddr);
++            size_t n_insns = ph->p_filesz / 4;
++            uint32_t* code = reinterpret_cast<uint32_t*>(seg_start);
++            uintptr_t cur_page = 0;
++            for (size_t idx = 0; idx < n_insns; ++idx) {
++              uint32_t insn = code[idx];
++              if ((insn & 0xffffffe0U) != 0xd53bd040U) continue; /* mrs xR, tpidr_el0 */
++              uint32_t rn = insn & 0x1fU;
++              if (rn == 31) continue;
++              size_t lim = (idx + 9 < n_insns) ? (idx + 9) : n_insns;
++              for (size_t j = idx + 1; j < lim; ++j) {
++                uint32_t insn2 = code[j];
++                if ((insn2 & 0xffbfffe0U) == (0xf9000c00U | (rn << 5))) {
++                  uintptr_t addr = reinterpret_cast<uintptr_t>(&code[j]);
++                  uintptr_t page = addr & ~static_cast<uintptr_t>(4095);
++                  if (page != cur_page) {
++                    if (cur_page) {
++                      __builtin___clear_cache(reinterpret_cast<char*>(cur_page),
++                                              reinterpret_cast<char*>(cur_page + 4096));
++                      mprotect(reinterpret_cast<void*>(cur_page), 4096, PROT_READ | PROT_EXEC);
++                    }
++                    if (mprotect(reinterpret_cast<void*>(page), 4096, PROT_READ | PROT_WRITE) != 0) {
++                      cur_page = 0;
++                      break;
++                    }
++                    cur_page = page;
++                  }
++                  code[j] = (insn2 & ~0x003ffc00U) | (1U << 10);
++                  break;
++                }
++                if ((insn2 & 0xffffffe0U) == (0xf9401400U | (rn << 5))) {
++                  /* ldr xT, [xR, #40] (stack canary) - not TLS_SLOT_OPENGL_API */
++                  break;
++                }
++              }
++            }
++            if (cur_page) {
++              __builtin___clear_cache(reinterpret_cast<char*>(cur_page),
++                                      reinterpret_cast<char*>(cur_page + 4096));
++              mprotect(reinterpret_cast<void*>(cur_page), 4096, PROT_READ | PROT_EXEC);
++            }
++          }
++        }
++#endif
+       }
+ 
+       return true;
