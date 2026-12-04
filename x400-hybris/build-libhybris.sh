@@ -53,6 +53,7 @@ sudo cp "$ROOT/x400-hybris/android17-hooks.patch" "$WORK/"
 sudo cp "$ROOT/x400-hybris/egl-glvnd-surfaceless.patch" "$WORK/"
 sudo cp "$ROOT/x400-hybris/wayland-dmabuf.patch" "$WORK/"
 sudo cp "$ROOT/x400-hybris/hybris_gbm.c" "$ROOT/x400-hybris/gbm_backend_abi.h" "$WORK/"
+sudo cp "$ROOT/x400-hybris/hybris_vk_icd.c" "$WORK/"
 
 # Note: GCC 16 + halium-16.0 headers need _Nullable/_Nonnull/_Null_unspecified defined as empty (Clang annotations)
 # Note: Arch Vulkan 1.4.363+ gates VK_NV_cuda_kernel_launch behind VK_ENABLE_BETA_EXTENSIONS
@@ -89,6 +90,24 @@ sudo chroot "$R" /usr/bin/env LC_ALL=C sh -c '
     mkdir -p /tmp/hybris-dest/opt/hybris/lib/gbm
     gcc -O2 -Wall -fPIC -shared -I/tmp/hybris-build /tmp/hybris-build/hybris_gbm.c -lgbm \
         -o /tmp/hybris-dest/opt/hybris/lib/gbm/hybris_gbm.so
+    # Build Khronos Vulkan 1.3 ICD wrapping Mali-G68 HAL + zero-copy Wayland WSI (zwp_linux_dmabuf_v1)
+    mkdir -p /tmp/hybris-dest/opt/hybris/share/vulkan/icd.d
+    gcc -O2 -Wall -fPIC -shared -Wl,-z,nodelete \
+        -I/tmp/hybris-build/libhybris/hybris/egl/platforms/wayland \
+        /tmp/hybris-build/hybris_vk_icd.c \
+        /tmp/hybris-build/libhybris/hybris/egl/platforms/wayland/linux-dmabuf-unstable-v1-protocol.c \
+        -L/tmp/hybris-dest/opt/hybris/lib -Wl,-rpath,/opt/hybris/lib \
+        -lhybris-common -lwayland-client -lpthread -ldl \
+        -o /tmp/hybris-dest/opt/hybris/lib/libvulkan_hybris_icd.so
+    cat > /tmp/hybris-dest/opt/hybris/share/vulkan/icd.d/hybris_mali_icd.json << "VKEOF"
+{
+    "file_format_version": "1.0.0",
+    "ICD": {
+        "library_path": "/opt/hybris/lib/libvulkan_hybris_icd.so",
+        "api_version": "1.3.219"
+    }
+}
+VKEOF
     # Build PoC test binary linked against system GLVND EGL + GLESv2 (dispatches to libEGL_libhybris.so.0)
     mkdir -p /tmp/hybris-dest/opt/hybris/bin
     gcc -O2 -Wall /tmp/hybris-build/test_mali_egl.c \

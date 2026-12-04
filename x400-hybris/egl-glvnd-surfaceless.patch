@@ -1,6 +1,17 @@
 --- a/hybris/egl/egl.c	2026-12-03 22:50:56.007298119 -0600
-+++ b/hybris/egl/egl.c	2026-12-04 01:50:13.652195012 -0600
-@@ -229,6 +229,14 @@
++++ b/hybris/egl/egl.c	2026-12-04 02:52:18.542122535 -0600
+@@ -38,6 +38,10 @@
+ #include <hybris/common/binding.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <stdio.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <sys/stat.h>
+ 
+ #include <system/window.h>
+ #include "logging.h"
+@@ -229,6 +233,14 @@
  			hybris_ws = _defaultEglPlatform();
  			break;
  
@@ -15,7 +26,139 @@
  		case EGL_PLATFORM_ANDROID_KHR:
  			// "null" ws passthrough everything, which essentially means
  			// the Android platform. Not to be confused with NULL (0) value.
-@@ -328,7 +336,38 @@
+@@ -288,6 +300,123 @@
+ 	return __eglHybrisGetPlatformDisplayCommon(platform, display_id, attrib_list);
+ }
+ 
++/* Persistent disk shader cache via EGL_ANDROID_blob_cache for Mali-G68 */
++static char _mali_blob_dir[512] = "";
++static int _mali_blob_dir_init = 0;
++
++static const char *_get_mali_blob_dir(void)
++{
++	if (_mali_blob_dir_init) return _mali_blob_dir[0] ? _mali_blob_dir : NULL;
++	_mali_blob_dir_init = 1;
++	const char *dis = getenv("MALI_SHADER_CACHE");
++	if (dis && strcmp(dis, "0") == 0) return NULL;
++	const char *override = getenv("MALI_SHADER_CACHE_DIR");
++	const char *xdg = getenv("XDG_CACHE_HOME");
++	const char *home = getenv("HOME");
++	if (override && override[0]) {
++		snprintf(_mali_blob_dir, sizeof(_mali_blob_dir), "%s", override);
++	} else if (xdg && xdg[0]) {
++		mkdir(xdg, 0700);
++		snprintf(_mali_blob_dir, sizeof(_mali_blob_dir), "%s/mali_shader_cache", xdg);
++	} else if (home && home[0]) {
++		char base[460];
++		snprintf(base, sizeof(base), "%s/.cache", home);
++		mkdir(base, 0700);
++		snprintf(_mali_blob_dir, sizeof(_mali_blob_dir), "%s/mali_shader_cache", base);
++	} else {
++		return NULL;
++	}
++	mkdir(_mali_blob_dir, 0700);
++	return _mali_blob_dir;
++}
++
++static uint64_t _mali_fnv1a(const void *data, size_t len)
++{
++	const uint8_t *p = (const uint8_t *)data;
++	uint64_t h = 14695981039346656037ULL;
++	for (size_t i = 0; i < len; i++) { h ^= p[i]; h *= 1099511628211ULL; }
++	return h;
++}
++
++static int _mali_write_all(int fd, const void *buf, size_t n)
++{
++	const uint8_t *p = (const uint8_t *)buf;
++	while (n > 0) {
++		ssize_t w = write(fd, p, n);
++		if (w <= 0) return -1;
++		p += w; n -= (size_t)w;
++	}
++	return 0;
++}
++
++static int _mali_read_all(int fd, void *buf, size_t n)
++{
++	uint8_t *p = (uint8_t *)buf;
++	while (n > 0) {
++		ssize_t r = read(fd, p, n);
++		if (r <= 0) return -1;
++		p += r; n -= (size_t)r;
++	}
++	return 0;
++}
++
++static void _mali_blob_set(const void *key, EGLsizeiANDROID keySize,
++                           const void *value, EGLsizeiANDROID valueSize)
++{
++	const char *dir = _get_mali_blob_dir();
++	if (!dir || !key || !value || keySize <= 0 || valueSize <= 0 ||
++	    keySize > 65536 || valueSize > 4 * 1024 * 1024) return;
++	uint64_t h = _mali_fnv1a(key, (size_t)keySize);
++	char tmp[600], dst[600];
++	snprintf(tmp, sizeof(tmp), "%s/.t_%d_%016llx", dir, (int)getpid(), (unsigned long long)h);
++	snprintf(dst, sizeof(dst), "%s/b_%016llx.bin", dir, (unsigned long long)h);
++	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
++	if (fd < 0) return;
++	uint32_t hdr[2] = { (uint32_t)keySize, (uint32_t)valueSize };
++	int ok = (_mali_write_all(fd, hdr, sizeof(hdr)) == 0 &&
++	          _mali_write_all(fd, key, (size_t)keySize) == 0 &&
++	          _mali_write_all(fd, value, (size_t)valueSize) == 0);
++	close(fd);
++	if (ok) rename(tmp, dst);
++	else unlink(tmp);
++}
++
++static EGLsizeiANDROID _mali_blob_get(const void *key, EGLsizeiANDROID keySize,
++                                      void *value, EGLsizeiANDROID valueSize)
++{
++	const char *dir = _get_mali_blob_dir();
++	if (!dir || !key || keySize <= 0 || keySize > 65536) return 0;
++	uint64_t h = _mali_fnv1a(key, (size_t)keySize);
++	char dst[600];
++	snprintf(dst, sizeof(dst), "%s/b_%016llx.bin", dir, (unsigned long long)h);
++	int fd = open(dst, O_RDONLY | O_CLOEXEC);
++	if (fd < 0) return 0;
++	uint32_t hdr[2] = {0, 0};
++	if (_mali_read_all(fd, hdr, sizeof(hdr)) != 0 || hdr[0] != (uint32_t)keySize ||
++	    hdr[1] == 0 || hdr[1] > 4 * 1024 * 1024) { close(fd); return 0; }
++	uint8_t kbuf_stack[256];
++	uint8_t *kbuf = (hdr[0] <= sizeof(kbuf_stack)) ? kbuf_stack : (uint8_t *)malloc(hdr[0]);
++	if (!kbuf) { close(fd); return 0; }
++	int match = (_mali_read_all(fd, kbuf, hdr[0]) == 0 && memcmp(kbuf, key, hdr[0]) == 0);
++	if (kbuf != kbuf_stack) free(kbuf);
++	if (!match) { close(fd); return 0; }
++	if (value != NULL && valueSize >= (EGLsizeiANDROID)hdr[1]) {
++		if (_mali_read_all(fd, value, hdr[1]) != 0) { close(fd); return 0; }
++	}
++	close(fd);
++	return (EGLsizeiANDROID)hdr[1];
++}
++
++static void _mali_register_blob_cache(EGLDisplay dpy)
++{
++	if (!_get_mali_blob_dir()) return;
++	HYBRIS_DLSYSM(egl, &_eglGetProcAddress, "eglGetProcAddress");
++	if (!_eglGetProcAddress) return;
++	typedef void (*PFN_setBlob)(EGLDisplay, EGLSetBlobFuncANDROID, EGLGetBlobFuncANDROID);
++	PFN_setBlob setBlob = (PFN_setBlob)(*_eglGetProcAddress)("eglSetBlobCacheFuncsANDROID");
++	if (setBlob) setBlob(dpy, _mali_blob_set, _mali_blob_get);
++}
++
+ EGLBoolean eglInitialize(EGLDisplay dpy, EGLint *major, EGLint *minor)
+ {
+ 	HYBRIS_DLSYSM(egl, &_eglInitialize, "eglInitialize");
+@@ -295,6 +424,7 @@
+ 	if (ret) {
+ 		struct _EGLDisplay *display = hybris_egl_display_get_mapping(dpy);
+ 		ws_eglInitialized(display);
++		_mali_register_blob_cache(dpy);
+ 	}
+ 	return ret;
+ }
+@@ -328,7 +458,38 @@
  }
  
  HYBRIS_IMPLEMENT_FUNCTION4(egl, EGLBoolean, eglGetConfigs, EGLDisplay, EGLConfig *, EGLint, EGLint *);
@@ -55,7 +198,7 @@
  HYBRIS_IMPLEMENT_FUNCTION4(egl, EGLBoolean, eglGetConfigAttrib, EGLDisplay, EGLConfig, EGLint, EGLint *);
  
  EGLSurface eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config,
-@@ -359,7 +398,19 @@
+@@ -359,7 +520,19 @@
  EGLSurface eglCreatePlatformWindowSurface(EGLDisplay dpy, EGLConfig config,
  		void *native_window, const EGLAttrib *attrib_list)
  {
@@ -76,7 +219,7 @@
  }
  
  static EGLSurface _my_eglCreatePlatformWindowSurfaceEXT(EGLDisplay dpy, EGLConfig config,
-@@ -396,7 +447,20 @@
+@@ -396,7 +569,20 @@
  	return result;
  }
  
@@ -98,7 +241,7 @@
  HYBRIS_IMPLEMENT_FUNCTION1(egl, EGLBoolean, eglBindAPI, EGLenum);
  HYBRIS_IMPLEMENT_FUNCTION0(egl, EGLenum, eglQueryAPI);
  HYBRIS_IMPLEMENT_FUNCTION0(egl, EGLBoolean, eglWaitClient);
-@@ -551,6 +615,7 @@
+@@ -551,6 +737,7 @@
  static struct FuncNamePair _eglHybrisOverrideFunctions[] = {
  	OVERRIDE_MY(eglCreateImageKHR),
  	OVERRIDE_MY(eglSwapBuffersWithDamageEXT),
@@ -106,7 +249,7 @@
  	OVERRIDE_MY(glEGLImageTargetTexture2DOES),
  	OVERRIDE_MY(glEGLImageTargetRenderbufferStorageOES),
  	OVERRIDE_MY(eglDestroyImageKHR),
-@@ -559,9 +624,11 @@
+@@ -559,9 +746,11 @@
  	OVERRIDE_SAMENAME(eglGetPlatformDisplay),
  	OVERRIDE_SAMENAME(eglInitialize),
  	OVERRIDE_SAMENAME(eglTerminate),
@@ -118,7 +261,7 @@
  	OVERRIDE_SAMENAME(eglSwapInterval),
  	OVERRIDE_SAMENAME(eglCreateContext),
  	OVERRIDE_SAMENAME(eglSwapBuffers),
-@@ -646,6 +713,11 @@
+@@ -646,6 +835,11 @@
  				_hybris_libgles1 = (void *) dlopen(
  					getenv("HYBRIS_LIBGLESV1") ?: "libGLESv1_CM" GL_LIB_SUFFIX ".so.1",
  					RTLD_LOCAL | RTLD_LAZY);
@@ -130,7 +273,7 @@
  			}
  			ret = _hybris_libgles1 ? dlsym(_hybris_libgles1, procname) : NULL;
  			break;
-@@ -655,6 +727,11 @@
+@@ -655,6 +849,11 @@
  				_hybris_libgles2 = (void *) dlopen(
  					getenv("HYBRIS_LIBGLESV2") ?: "libGLESv2" GL_LIB_SUFFIX ".so.2",
  					RTLD_LOCAL | RTLD_LAZY);
@@ -143,7 +286,7 @@
  			ret = _hybris_libgles2 ? dlsym(_hybris_libgles2, procname) : NULL;
  			break;
 --- a/hybris/egl/glvnd/eglglvnd.cpp	2026-12-03 22:50:56.007473011 -0600
-+++ b/hybris/egl/glvnd/eglglvnd.cpp	2026-12-04 01:50:13.642672379 -0600
++++ b/hybris/egl/glvnd/eglglvnd.cpp	2026-12-04 02:52:18.541676764 -0600
 @@ -80,12 +80,15 @@
          // Rely on C++11's static initialization guarantee.
          static const std::string clientExts = clientExtensionNoPlatform();
