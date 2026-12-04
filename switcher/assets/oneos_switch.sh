@@ -1558,7 +1558,7 @@ rm -f "$STAGE/data/guest_audio.flag"
 # (zygote_secondary)". Checked once a second while "running" only, it was missed between crashes
 # (init's state is "restarting" there). Now every 0.2 s, "restarting" too, on phones that have it.
 ZS2=0; [ -n "$(getprop init.svc.zygote_secondary)" ] && ZS2=1
-nohup $BB sh -c "n=0; while true; do [ \"\$(getprop init.svc.zygote)\" = \"running\" ] && setprop ctl.stop zygote; if [ $ZS2 = 1 ]; then case \"\$(getprop init.svc.zygote_secondary)\" in running|restarting) setprop ctl.stop zygote_secondary ;; esac; fi; [ ! -f $STAGE/data/oneos_host_sf_frozen ] && [ \"\$(getprop init.svc.surfaceflinger)\" = \"running\" ] && setprop ctl.stop surfaceflinger; n=\$((n + 1)); if [ \$n -ge 5 ]; then n=0; [ \"\$(getprop init.svc.bootanim)\" = \"running\" ] && setprop ctl.stop bootanim; [ -f $STAGE/data/guest_audio.flag ] && [ \"\$(getprop init.svc.audioserver)\" = \"running\" ] && setprop ctl.stop audioserver; for s in dumpstate dumpstatez bugreport bugreportd; do [ \"\$(getprop init.svc.\$s)\" = \"running\" ] && setprop ctl.stop \$s; done; fi; sleep 0.2; done" </dev/null >/dev/null 2>&1 &
+nohup $BB sh -c "n=0; k=0; while true; do [ \"\$(getprop init.svc.zygote)\" = \"running\" ] && setprop ctl.stop zygote; if [ $ZS2 = 1 ]; then case \"\$(getprop init.svc.zygote_secondary)\" in running|restarting) setprop ctl.stop zygote_secondary ;; esac; fi; [ ! -f $STAGE/data/oneos_host_sf_frozen ] && [ \"\$(getprop init.svc.surfaceflinger)\" = \"running\" ] && setprop ctl.stop surfaceflinger; n=\$((n + 1)); if [ \$n -ge 5 ]; then n=0; [ \"\$(getprop init.svc.bootanim)\" = \"running\" ] && setprop ctl.stop bootanim; [ -f $STAGE/data/guest_audio.flag ] && [ \"\$(getprop init.svc.audioserver)\" = \"running\" ] && setprop ctl.stop audioserver; for s in dumpstate dumpstatez bugreport bugreportd; do [ \"\$(getprop init.svc.\$s)\" = \"running\" ] && setprop ctl.stop \$s; done; fi; if [ \$k -lt 75 ]; then k=\$((k + 1)); sleep 0.2; else sleep 2; fi; done" </dev/null >/dev/null 2>&1 &
 sleep 1
 # The session's own copy of One UI's property store, now that One UI's
 # framework is down (guest_props.sh store-on): the guest's persist settings
@@ -4365,13 +4365,10 @@ if [ "$RETURN_MAX" -gt 0 ]; then
         while [ \$t -lt $RETURN_MAX ]; do
             # 0.5.28: an app's kernel tool (libtimer.so, see the preflight) started during the session is
             # stopped too (S24 Ultra e4e21a83: the kernel panicked in such a thread 8 minutes in).
-            for ex in /proc/[0-9]*/exe; do
-                tt=\$(readlink \$ex 2>/dev/null) || continue
-                case \"\${tt% (deleted)}\" in */libtimer.so)
-                    tp=\${ex%/exe}; tp=\${tp##*/}
-                    kill -s KILL \$tp 2>/dev/null
-                    echo \"\$(date) stopped an app's kernel tool started during the session: pid \$tp (\$tt)\" ;;
-                esac
+            # Single ls pass instead of ~770 readlink forks every 10 s (~45x less idle CPU).
+            for tp in \$($BB ls -l /proc/[0-9]*/exe 2>/dev/null | $BB awk '/\/libtimer\.so( \(deleted\))?\$/ { for (i=1;i<=NF;i++) if (index(\$i,\"/proc/\")==1) { split(\$i,a,\"/\"); print a[3]; break } }'); do
+                kill -s KILL \$tp 2>/dev/null
+                echo \"\$(date) stopped an app's kernel tool started during the session: pid \$tp (libtimer.so)\"
             done
             # The 10 s wait ends early on a request. Run 34: Volume Up + Volume
             # Down were held 3 s from 16:43:56, but the request was handled only
@@ -4514,7 +4511,8 @@ if [ "$RETURN_MAX" -gt 0 ]; then
             # 0.5.18: the snapshot runs beside the watcher, not in its way (A36 fresh Nothing OS: Volume Up +
             # Volume Down held at 17:19:34, the 90 s snapshot's stack dumps took the watcher until 17:20:12 and
             # the owner, seeing nothing happen, held them again). A request is then taken within a second.
-            if [ -n \"\$dname\" ]; then (
+            # Skip Android-only dumpsys/debuggerd diag dumps on Linux desktop guests unless ONEOS_LINUX_DIAG=1
+            if [ -n \"\$dname\" ] && { [ ! -f $STAGE/x400/distro.env ] || [ \"${ONEOS_LINUX_DIAG:-0}\" = 1 ]; }; then (
                 SFP=\$(pidof surfaceflinger | awk '{print \$1}')
                 if [ -n \"\$SFP\" ]; then
                     D=$STAGE/diag_\$dname; mkdir -p \$D
@@ -4766,10 +4764,14 @@ if [ "$RETURN_MAX" -gt 0 ]; then
                     exec /system/bin/sh $STAGE/return_to_oneui.sh
                 fi
             fi
-            failed=\$(timeout 10 logcat -d -b main -s SurfaceFlinger 2>/dev/null | grep -c 'presentOrValidate failed\|executeCommands failed')
-            # Only failures since the last check: a burst early in the boot must
-            # not end a session that recovered.
-            new_failed=\$((failed - prev_failed)); [ \$new_failed -lt 0 ] && new_failed=\$failed; prev_failed=\$failed
+            if [ \$home = 1 ] && [ -f $STAGE/x400/distro.env ]; then
+                failed=0; new_failed=0
+            else
+                failed=\$(timeout 10 logcat -d -t 500 -b main -s SurfaceFlinger 2>/dev/null | grep -c 'presentOrValidate failed\|executeCommands failed')
+                # Only failures since the last check: a burst early in the boot must
+                # not end a session that recovered.
+                new_failed=\$((failed - prev_failed)); [ \$new_failed -lt 0 ] && new_failed=\$failed; prev_failed=\$failed
+            fi
             # HW overlays are on for every guest since 0.4.76 (guest_prepare.sh).
             # guest_start.sh forces GPU composition when the composer rejects
             # frames in the first 30 s; the same here for the rest of the session
