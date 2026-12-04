@@ -1,0 +1,242 @@
+#!/bin/sh
+# linux-x400 (unified multi-distro): runs inside the chroot (as root). Starts PipeWire, KWin (virtual), Plasma, inputd, and capture.
+# Supports Ubuntu 26.04, Debian 13, and Arch Linux ARM (aarch64) via auto-detection and optional /tmp/x400-distro.env.
+[ -f /tmp/x400-distro.env ] && . /tmp/x400-distro.env
+
+U=${X400_USER:-x400}
+if [ "$U" != root ] && [ -f /tmp/x400/user/setup.sh ] && PATH=/usr/bin:/usr/sbin:/bin:/sbin sh /tmp/x400/user/setup.sh > /tmp/x400-user.log 2>&1; then
+  UH=/home/$U; UIDN=$(id -u "$U")
+else
+  U=root; UH=/root; UIDN=0
+fi
+[ "$U" != root ] && chmod 666 /tmp/.virgl_test* 2>/dev/null
+as_user() { if [ "$U" = root ]; then "$@"; else setpriv --reuid="$U" --regid="$U" --init-groups "$@"; fi; }
+
+export SHELL=/bin/bash HOME=$UH USER=$U LOGNAME=$U XDG_RUNTIME_DIR=/run/user/$UIDN LANG=C.UTF-8 XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE KDE_FULL_SESSION=true
+export XDG_MENU_PREFIX=plasma-
+export XKB_DEFAULT_LAYOUT=${X400_KBD_LAYOUT:-es}
+export XDG_DATA_DIRS=/usr/share XDG_CONFIG_DIRS=/etc/xdg KWIN_WAYLAND_NO_PERMISSION_CHECKS=1
+
+# Auto-detect Virtio-GPU Venus Vulkan ICD (Arch uses virtio_icd.aarch64.json, Debian/Ubuntu use virtio_icd.json)
+VICD=${X400_VULKAN_ICD:-}
+if [ -z "$VICD" ]; then
+  for c in /usr/share/vulkan/icd.d/virtio_icd.aarch64.json /usr/share/vulkan/icd.d/virtio_icd.json; do
+    [ -f "$c" ] && { VICD=$c; break; }
+  done
+fi
+export VK_DRIVER_FILES=${VICD:-/usr/share/vulkan/icd.d/virtio_icd.json}
+export VN_DEBUG=vtest VN_PERF=no_fence_feedback,no_semaphore_feedback,no_query_feedback
+
+# Layer path: /tmp/x400/lib (Debian/Arch) or /tmp/mesa25/x400layer (Ubuntu sidecar)
+M=/tmp/x400/lib
+[ -d "$M" ] || M=/tmp/mesa25/x400layer
+
+hybris_env() {
+  unset VK_LAYER_PATH VK_INSTANCE_LAYERS LD_LIBRARY_PATH LIBGL_DRIVERS_PATH __GLX_VENDOR_LIBRARY_NAME
+  unset LIBGL_ALWAYS_SOFTWARE MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER EGL_PLATFORM
+  export __EGL_VENDOR_LIBRARY_FILENAMES=/opt/hybris/share/glvnd/egl_vendor.d/10_libhybris.json
+  export GBM_BACKEND=hybris
+  export GBM_BACKENDS_PATH=/opt/hybris/lib/gbm
+  export HYBRIS_LIBGLESV1=/opt/hybris/lib/libGLESv1_CM_libhybris.so.1
+  export HYBRIS_LIBGLESV2=/opt/hybris/lib/libGLESv2_libhybris.so.2
+  export LIBEGL=libGLES_mali.so
+  export LIBGLESV2=libGLES_mali.so
+  export HYBRIS_LD_LIBRARY_PATH=/vendor/lib64/egl:/vendor/lib64/hw:/vendor/lib64:/system/lib64:/apex/com.android.runtime/lib64/bionic:/opt/hybris/compat
+  export KWIN_PERSISTENT_VBO=0
+  export KWIN_NO_TIMER_QUERY=1
+  export KWIN_DISABLE_VULKAN=1
+  export QT_OPENGL=es2
+  export QSG_RHI_BACKEND=opengl
+  export MOZ_ENABLE_WAYLAND=1
+}
+
+zink_env() {
+  unset GBM_BACKEND HYBRIS_LIBGLESV1 HYBRIS_LIBGLESV2 LIBEGL LIBGLESV2 HYBRIS_LD_LIBRARY_PATH KWIN_PERSISTENT_VBO KWIN_NO_TIMER_QUERY KWIN_DISABLE_VULKAN QT_OPENGL
+  if [ -d /tmp/mesa25/usr/lib/aarch64-linux-gnu ]; then
+    # Ubuntu sidecar Mesa 25.0.7
+    export LD_LIBRARY_PATH=/tmp/mesa25/usr/lib/aarch64-linux-gnu
+    export LIBGL_DRIVERS_PATH=/tmp/mesa25/usr/lib/aarch64-linux-gnu/dri
+    export __EGL_VENDOR_LIBRARY_FILENAMES=/tmp/mesa25/usr/share/glvnd/egl_vendor.d/50_mesa.json
+    export GBM_BACKENDS_PATH=/tmp/mesa25/usr/lib/aarch64-linux-gnu/gbm
+  fi
+  export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink __GLX_VENDOR_LIBRARY_NAME=mesa
+  export VK_LAYER_PATH=$M VK_INSTANCE_LAYERS=VK_LAYER_x400_drmid
+  if [ -e /tmp/x400-eds ]; then export X400_NO_EDS=0; else export X400_NO_EDS=${X400_NO_EDS:-1}; fi
+  unset LIBGL_ALWAYS_SOFTWARE EGL_PLATFORM
+}
+
+sw_env() {
+  unset VK_LAYER_PATH VK_INSTANCE_LAYERS LD_LIBRARY_PATH LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_FILENAMES GBM_BACKEND GBM_BACKENDS_PATH __GLX_VENDOR_LIBRARY_NAME
+  unset HYBRIS_LIBGLESV1 HYBRIS_LIBGLESV2 LIBEGL LIBGLESV2 HYBRIS_LD_LIBRARY_PATH KWIN_PERSISTENT_VBO KWIN_NO_TIMER_QUERY KWIN_DISABLE_VULKAN QT_OPENGL
+  export LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=llvmpipe GALLIUM_DRIVER=llvmpipe
+}
+
+GPU_USED=sw
+case "${X400_GPU:-auto}" in
+  sw) sw_env ;;
+  hybris) hybris_env; GPU_USED=hybris ;;
+  zink) zink_env; GPU_USED=zink ;;
+  *)
+    if [ -e /tmp/x400-hybris ] && [ -f /opt/hybris/lib/libEGL_libhybris.so.0 ]; then
+      hybris_env
+      as_user env EGL_PLATFORM=null timeout 10 eglinfo -B > /tmp/eglprobe.log 2>&1
+      if grep -q -i 'Mali' /tmp/eglprobe.log; then
+        GPU_USED=hybris
+      fi
+    fi
+    if [ "$GPU_USED" = sw ] && [ -S /tmp/.virgl_test ]; then
+      zink_env
+      as_user timeout 40 eglinfo -B > /tmp/eglprobe.log 2>&1
+      if awk '/^GBM platform:/ {g=1; next} /platform:/ {g=0} g' /tmp/eglprobe.log | grep -q -i 'renderer.*zink'; then
+        GPU_USED=zink
+      else
+        sw_env
+      fi
+    elif [ "$GPU_USED" = sw ]; then
+      sw_env
+    fi ;;
+esac
+
+echo "x400: desktop GPU = $GPU_USED (distro=${X400_DISTRO:-unknown}, icd=$VK_DRIVER_FILES)" > /tmp/gpu-choice.txt
+if [ "$GPU_USED" = zink ]; then
+  as_user timeout 40 vulkaninfo > /tmp/vulkaninfo.log 2>&1
+  { echo "== vulkan dma-buf extensions"; grep -o -E 'VK_(KHR_external_memory_fd|EXT_external_memory_dma_buf|EXT_queue_family_foreign|EXT_image_drm_format_modifier|KHR_external_semaphore_fd)' /tmp/vulkaninfo.log | sort -u; echo "== end"; } >> /tmp/gpu-choice.txt
+fi
+cat /tmp/eglprobe.log >> /tmp/gpu-choice.txt 2>/dev/null
+
+export KWIN_COMPOSE=${KWIN_COMPOSE:-O2}
+if [ "${X400_QUICK:-gpu}" = software ] || [ "$GPU_USED" = sw ]; then export QT_QUICK_BACKEND=software; else unset QT_QUICK_BACKEND; fi
+export KDE_SESSION_VERSION=6 KDE_APPLICATIONS_AS_SCOPE=0
+
+# Auto-detect KDE libexec directory (Arch: /usr/lib, Debian/Ubuntu: /usr/lib/aarch64-linux-gnu/libexec or /usr/libexec)
+L=""
+for d in /usr/lib/aarch64-linux-gnu/libexec /usr/libexec /usr/lib; do
+  [ -x "$d/kglobalacceld" ] && { L=$d; break; }
+done
+[ -n "$L" ] || L=/usr/lib
+
+mkdir -p "$XDG_RUNTIME_DIR" && chown "$U:$U" "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+rm -f "$XDG_RUNTIME_DIR"/wayland-x400* /tmp/fb/fb.bin
+if [ "$U" != root ]; then
+  as_user dbus-daemon --session --address=unix:path="$XDG_RUNTIME_DIR/bus" --fork --nopidfile
+  export DBUS_SESSION_BUS_ADDRESS=unix:path="$XDG_RUNTIME_DIR/bus"
+fi
+
+as_user pipewire > /tmp/pw.log 2>&1 &
+n=0; while [ $n -lt 25 ] && [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ]; do sleep 0.2; n=$((n + 1)); done
+command -v pipewire-pulse > /dev/null && { as_user pipewire-pulse > /tmp/pw-pulse.log 2>&1 & }
+as_user wireplumber > /tmp/wp.log 2>&1 &
+sleep 0.5
+
+grp() { [ -f /tmp/x400/$1/guest.sh ] && { HOME=/root USER=root LOGNAME=root X400_HOME=$UH PATH=/usr/bin:/usr/sbin:/bin:/sbin sh /tmp/x400/$1/guest.sh > /tmp/x400-$1.log 2>&1 & }; }
+grp audio
+grp camera
+
+# Build KWin command line + LD_PRELOAD list cleanly
+KWIN=kwin_wayland
+SHIM=""
+# Only load syncfd-leak shim when needed (Debian/Ubuntu Mesa 25.0.7 stock; Arch source-patched mesa-x400 fixes it natively)
+if [ "$GPU_USED" = zink ] && [ "${X400_NEED_SYNCFD_SHIM:-1}" != 0 ] && [ -z "$X400_NOSHIM" ] && [ -f "$M/libx400_syncfd.so" ]; then
+  SHIM="$M/libx400_syncfd.so"
+fi
+
+PEND=0
+if [ -x /tmp/pend ] && [ -f /tmp/x400_kwin_input.so ] && [ -e /tmp/x400-pen-tablet ]; then
+  mkdir -p /run/udev/data; /tmp/pend --pen /dev/input/event10 > /tmp/pend.log 2>&1 &
+  sleep 1; PEND=1
+  chmod 666 /dev/uinput 2>/dev/null
+  export KWIN_WAYLAND_EMULATE_TABLET=1
+  SHIM="${SHIM:+$SHIM:}/tmp/x400_kwin_input.so"
+fi
+
+if [ -f /tmp/x400_kwin_hz.so ] && [ "${X400_HZ:-90}" != 60 ]; then
+  SHIM="${SHIM:+$SHIM:}/tmp/x400_kwin_hz.so"
+fi
+
+if [ "$GPU_USED" = zink ] && [ -e /tmp/x400-kwin-gdb ] && command -v gdb >/dev/null; then
+  KWIN="gdb -q -batch -ex 'handle SIGPIPE SIGUSR1 SIGUSR2 SIG34 SIG35 nostop noprint' ${SHIM:+-ex 'set environment LD_PRELOAD $SHIM'} -ex run -ex 'info registers pc' -ex 'thread apply all bt 25' --args kwin_wayland"
+elif [ -n "$SHIM" ]; then
+  KWIN="env LD_PRELOAD=$SHIM kwin_wayland"
+fi
+
+if [ -e /tmp/x400-debug ]; then
+  export QT_LOGGING_RULES="kwin_screencast.debug=true;kwin_core.debug=true;kwin_scene_opengl.debug=true;kwin_wayland_backend.debug=true" PIPEWIRE_DEBUG=${PWDBG:-2}
+else
+  export QT_LOGGING_RULES="kwin_*.debug=false" PIPEWIRE_DEBUG=${PWDBG:-1}
+fi
+[ -f /tmp/x400-kwin-perf ] && { export KWIN_LOG_PERFORMANCE_DATA=1; cd /tmp; }
+
+MOBILE=0
+if [ -e /tmp/x400-plasma-mobile ] && [ -d /usr/share/plasma/shells/org.kde.plasma.mobileshell ]; then
+  MOBILE=1
+  export QT_QUICK_CONTROLS_STYLE=org.kde.breeze QT_QUICK_CONTROLS_MOBILE=true QT_ENABLE_GLYPH_CACHE_WORKAROUND=1 PLASMA_INTEGRATION_USE_PORTAL=1 \
+         PLASMA_PLATFORM=phone:handset QT_QPA_PLATFORMTHEME=KDE PLASMA_DEFAULT_SHELL=org.kde.plasma.mobileshell XDG_CONFIG_DIRS=$UH/.config/plasma-mobile:/etc/xdg
+  mkdir -p "$UH/.config/plasma-mobile" && chown "$U:$U" "$UH/.config/plasma-mobile"
+  as_user env QT_QPA_PLATFORM=offscreen plasma-mobile-envmanager --apply-settings > /tmp/envmanager.log 2>&1
+  echo "x400: Plasma Mobile shell" >> /tmp/gpu-choice.txt
+fi
+[ "$MOBILE" = 1 ] && MOBILE_UNSET="unset QT_QUICK_BACKEND; "
+as_user sh -c "${MOBILE_UNSET}exec $KWIN --virtual --no-lockscreen --width 2112 --height 1320 --socket wayland-x400 > /tmp/kwin.log 2>&1" &
+n=0; while [ $n -lt 50 ] && [ ! -S "$XDG_RUNTIME_DIR/wayland-x400" ]; do sleep 0.2; n=$((n + 1)); done
+export WAYLAND_DISPLAY=wayland-x400 QT_QPA_PLATFORM=wayland
+
+HZ=${X400_HZ:-90}
+if [ "$HZ" != 60 ] && command -v kscreen-doctor >/dev/null; then
+  HZ_LO=$((HZ - 1))
+  n=0; while [ $n -lt 10 ]; do
+    as_user kscreen-doctor -o 2>/dev/null | grep -a -q -E "2112x1320@($HZ|${HZ_LO}\.9)" || as_user kscreen-doctor output.1.addCustomMode.2112.1320.${HZ}000.full > /dev/null 2>&1
+    as_user kscreen-doctor output.1.mode.2112x1320@$HZ > /tmp/hz.log 2>&1
+    as_user kscreen-doctor -o 2>/dev/null | grep -a -E 'Modes' | grep -a -q -E "2112x1320@($HZ|${HZ_LO}\.9)[.0-9]*[^ ]*\*" && break
+    n=$((n + 1)); sleep 0.5
+  done
+  echo "x400: output mode $(as_user kscreen-doctor -o 2>/dev/null | grep -a Modes | grep -a -o '[0-9x]*@[0-9.]*[^ ]*[*]' | head -1) after $n retries" >> /tmp/gpu-choice.txt
+fi
+
+grp sensors
+grp radio
+grp shortcuts
+
+IM=$(sed -n 's/^InputMethod=//p' /etc/xdg/kwinrc 2>/dev/null | head -n 1)
+if [ -n "$IM" ] && [ ! -f "$IM" ]; then
+  sed -i '/^InputMethod=/d' /etc/xdg/kwinrc 2>/dev/null; echo "x400: no on-screen keyboard ($IM is not installed)" >> /tmp/gpu-choice.txt
+fi
+
+as_user "$L/kglobalacceld" > /tmp/kga.log 2>&1 &
+as_user kded6 > /tmp/kded.log 2>&1 &
+[ -x "$L/kactivitymanagerd" ] && { as_user "$L/kactivitymanagerd" > /tmp/kam.log 2>&1 & }
+sleep 0.5
+if ls "$UH/.cache"/ksycoca6_* >/dev/null 2>&1; then
+  as_user kbuildsycoca6 > /tmp/syc.log 2>&1 &
+else
+  as_user kbuildsycoca6 --noincremental > /tmp/syc.log 2>&1
+fi
+
+QDBUS=$(command -v qdbus6 || command -v qdbus || true)
+( n=0; while [ $n -lt 60 ] && [ -n "$QDBUS" ] && ! as_user "$QDBUS" org.kde.plasmashell > /dev/null 2>&1; do sleep 1; n=$((n + 1)); done; as_user ksystemstats > /tmp/ksystemstats.log 2>&1 ) &
+
+if [ "$MOBILE" = 1 ]; then
+  if [ "$GPU_USED" = sw ]; then
+    as_user env -u QT_QUICK_BACKEND -u VK_LAYER_PATH -u VK_INSTANCE_LAYERS -u LD_LIBRARY_PATH -u LIBGL_DRIVERS_PATH -u __EGL_VENDOR_LIBRARY_FILENAMES -u GBM_BACKENDS_PATH -u __GLX_VENDOR_LIBRARY_NAME \
+      LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=llvmpipe GALLIUM_DRIVER=llvmpipe QSG_RHI_BACKEND=opengl LP_NUM_THREADS=3 plasmashell > /tmp/plasma.log 2>&1 &
+  else
+    as_user env QSG_RHI_BACKEND=opengl LP_NUM_THREADS=3 plasmashell > /tmp/plasma.log 2>&1 &
+  fi
+  if [ -n "$QDBUS" ]; then
+    ( n=0; while [ $n -lt 10 ]; do sleep 6; n=$((n + 1)); as_user "$QDBUS" org.kde.KWin /Effects org.kde.kwin.Effects.unloadEffect mobiletaskswitcher > /dev/null 2>&1; done ) &
+  fi
+else
+  as_user env QSG_RHI_BACKEND=opengl plasmashell > /tmp/plasma.log 2>&1 &
+fi
+
+sleep 1
+/tmp/inputd --touch /dev/input/event8 --pen $([ "$PEND" = 1 ] && echo none || echo /dev/input/event10) --grab > /tmp/inputd.log 2>&1 &
+grp input
+sleep 1
+X400_MAXFR=${X400_MAXFR:-zero} PIPEWIRE_DEBUG=${PWDBG:-1} /tmp/capture /tmp/fb/fb.bin > /tmp/capture.log 2>&1 &
+
+if [ "${RUNSECS:-60}" = 0 ]; then
+  while kill -0 $(pidof kwin_wayland | cut -d' ' -f1) 2>/dev/null; do sleep 5; done
+  echo "== kwin_wayland ended: the session ends"; tail -n 20 /tmp/kwin.log
+  exit 1
+fi
+sleep "${RUNSECS:-60}"

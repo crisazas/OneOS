@@ -1,0 +1,97 @@
+# linux-x400 (Arch Linux ARM aarch64): curated package list for KDE Plasma 6 + hardware groups.
+# Explicitly uses `dbus` (dbus-daemon) instead of `dbus-broker` because there is no systemd PID 1.
+
+# Core system, D-Bus, permissions, networking, diagnostics
+dbus
+dbus-daemon-units
+polkit
+sudo
+util-linux
+procps-ng
+iproute2
+iputils
+ca-certificates
+python
+libcap
+usbutils
+evtest
+iw
+rfkill
+wireless-regdb
+networkmanager
+wpa_supplicant
+bluez
+bluez-utils
+
+# KDE Plasma 6 Desktop + KWin Wayland + XWayland + Screen config
+plasma-desktop
+kwin
+xorg-xwayland
+kscreen
+kdialog
+systemsettings
+kinfocenter
+plasma-pa
+plasma-nm
+bluedevil
+plasma-systemmonitor
+plasma-workspace-wallpapers
+breeze-gtk
+kde-gtk-config
+xdg-desktop-portal
+xdg-desktop-portal-kde
+qt6-wayland
+qt5-wayland
+qt6-tools
+
+# Graphics utilities & Wayland/PipeWire headers (for x400-common/build-guest-bins.sh)
+libglvnd
+vulkan-icd-loader
+vulkan-tools
+vulkan-headers
+mesa-utils
+libinput
+wayland-protocols
+plasma-wayland-protocols
+pipewire
+pipewire-pulse
+pipewire-alsa
+pipewire-v4l2
+wireplumber
+gstreamer
+gst-plugins-base
+gst-plugins-good
+gst-plugins-bad
+gst-plugin-pipewire
+v4l-utils
+
+# Power & sensors
+upower
+powerdevil
+
+# Fonts
+noto-fonts
+noto-fonts-emoji
+ttf-dejavu
+
+# Everyday desktop apps (native Firefox on aarch64 — no Snap!)
+firefox
+konsole
+dolphin
+kate
+okular
+gwenview
+spectacle
+ark
+vlc
+haruna
+elisa
+kamoso
+ffmpeg
+kcalc
+kclock
+filelight
+
+# On-screen keyboard (native Plasma 6 virtual keyboard)
+plasma-keyboard
+qt6-virtualkeyboard

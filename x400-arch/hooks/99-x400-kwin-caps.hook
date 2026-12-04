@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = kwin
+
+[Action]
+Description = [linux-x400] Stripping CAP_SYS_NICE from kwin_wayland so non-root LD_PRELOAD shims work
+When = PostTransaction
+Exec = /usr/bin/sh -c '/usr/bin/setcap -r /usr/bin/kwin_wayland 2>/dev/null || true'

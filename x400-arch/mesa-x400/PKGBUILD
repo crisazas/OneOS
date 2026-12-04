@@ -1,0 +1,121 @@
+# Maintainer: linux-x400
+# Native Arch Linux ARM Mesa 25.0.7 package for Galaxy Tab S10 Lite (SM-X400, Mali-G68 via Venus + Zink).
+# Why Mesa 25.0.7: Mesa >= 25.1/26 Zink requires VK_EXT_robustness2 (nullDescriptor) and VK_KHR_maintenance5,
+# which Samsung's Mali-G68 Vulkan driver (1.3.219) does not expose.
+# Building Mesa 25.0.7 natively as an Arch package with source-level Venus + Zink patches removes:
+#   - any sidecar /tmp/mesa25 tree and LD_LIBRARY_PATH hacks
+#   - libx400_syncfd.so LD_PRELOAD shim (fixed directly in zink_screen.c)
+#   - patch-zink-linear.py binary hex patches (fixed directly in zink_screen.c)
+
+pkgname=mesa-x400
+pkgver=25.0.7
+pkgrel=1
+pkgdesc="Mesa 25.0.7 (Zink + Venus vtest dma-buf patches) built natively for linux-x400 on SM-X400"
+arch=('aarch64')
+url="https://www.mesa3d.org/"
+license=('MIT')
+depends=(
+  'expat'
+  'gcc-libs'
+  'glibc'
+  'libdrm'
+  'libelf'
+  'libglvnd'
+  'libx11'
+  'libxcb'
+  'libxext'
+  'libxfixes'
+  'libxshmfence'
+  'libxxf86vm'
+  'wayland'
+  'zlib'
+  'zstd'
+)
+makedepends=(
+  'bison'
+  'flex'
+  'glslang'
+  'libxrandr'
+  'meson'
+  'ninja'
+  'python'
+  'python-mako'
+  'python-packaging'
+  'python-yaml'
+  'wayland-protocols'
+  'xorgproto'
+)
+provides=(
+  "mesa=${pkgver}"
+  "vulkan-virtio=${pkgver}"
+  'opengl-driver'
+  'vulkan-driver'
+)
+conflicts=('mesa' 'vulkan-virtio')
+replaces=('mesa' 'vulkan-virtio')
+options=('!debug' '!lto')
+
+source=(
+  "https://archive.mesa3d.org/mesa-${pkgver}.tar.xz"
+  "vtest-import-fd.patch"
+  "vtest-sync-export.patch"
+  "vtest-sync-pool.patch"
+  "vtest-image-modifier.patch"
+  "vtest-wsi-stride.patch"
+  "patch-zink-src.py"
+)
+sha256sums=(
+  '592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6'
+  'SKIP'
+  'SKIP'
+  'SKIP'
+  'SKIP'
+  'SKIP'
+  'SKIP'
+)
+
+prepare() {
+  cd "${srcdir}/mesa-${pkgver}"
+  for p in vtest-import-fd.patch vtest-sync-export.patch vtest-sync-pool.patch vtest-image-modifier.patch vtest-wsi-stride.patch; do
+    patch -Np1 -i "${srcdir}/${p}"
+  done
+  python3 "${srcdir}/patch-zink-src.py" "${srcdir}/mesa-${pkgver}"
+}
+
+build() {
+  local llvm_opt="${X400_MESA_LLVM:-disabled}"
+  local gallium="zink,softpipe"
+  if [ "${llvm_opt}" = "enabled" ]; then
+    gallium="zink,llvmpipe"
+  fi
+
+  meson setup "${srcdir}/build" "${srcdir}/mesa-${pkgver}" \
+    --prefix=/usr \
+    --libdir=lib \
+    --buildtype=release \
+    -Doptimization=3 \
+    -Db_ndebug=true \
+    -Dplatforms=wayland,x11 \
+    -Dgallium-drivers="${gallium}" \
+    -Dvulkan-drivers=virtio \
+    -Dglx=dri \
+    -Degl=enabled \
+    -Dgles1=disabled \
+    -Dgles2=enabled \
+    -Dgbm=enabled \
+    -Dglvnd=enabled \
+    -Dllvm="${llvm_opt}" \
+    -Dvalgrind=disabled \
+    -Dlibunwind=disabled \
+    -Dlmsensors=disabled \
+    -Dvideo-codecs= \
+    -Dvulkan-layers= \
+    -Dtools=
+
+  ninja -C "${srcdir}/build"
+}
+
+package() {
+  DESTDIR="${pkgdir}" ninja -C "${srcdir}/build" install
+  install -Dm644 "${srcdir}/mesa-${pkgver}/docs/license.rst" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}
