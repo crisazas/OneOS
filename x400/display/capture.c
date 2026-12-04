@@ -97,9 +97,11 @@ static int send_frame(struct pw_buffer *b)
 {
   struct spa_data *sd = &b->buffer->datas[0]; struct bufinfo *bi = b->user_data;
   struct fb_header *h = (struct fb_header *)map;
+  int is_rgba = vinfo.format == SPA_VIDEO_FORMAT_RGBA || vinfo.format == SPA_VIDEO_FORMAT_RGBx;
   struct fd_msg m = { .type = FDM_FRAME, .id = bi->id, .has_fd = !bi->sent, .width = vinfo.size.width, .height = vinfo.size.height,
                       .stride = sd->chunk->stride ? (uint32_t)sd->chunk->stride : vinfo.size.width * 4, .offset = sd->chunk->offset,
-                      .mapoffset = sd->mapoffset, .maxsize = sd->maxsize, .flags = (sd->type == SPA_DATA_DmaBuf ? FDF_DMABUF : 0) | (out_transform & FDF_ROT_MASK) << FDF_ROT_SHIFT, .seq = h ? h->seq : 0 };
+                      .mapoffset = sd->mapoffset, .maxsize = sd->maxsize,
+                      .flags = (sd->type == SPA_DATA_DmaBuf ? FDF_DMABUF : 0) | (is_rgba ? FDF_RGBA : 0) | (out_transform & FDF_ROT_MASK) << FDF_ROT_SHIFT, .seq = h ? h->seq : 0 };
   struct iovec iov = { &m, sizeof m };
   char cb[CMSG_SPACE(sizeof(int))] = {0};
   struct msghdr mh = { .msg_iov = &iov, .msg_iovlen = 1 };
@@ -292,27 +294,34 @@ int main(int argc, char **argv)
   uint8_t b[2048]; struct spa_pod_builder pb = SPA_POD_BUILDER_INIT(b, sizeof b);
   const struct spa_pod *params[2]; int np = 0;
   const char *fr = getenv("X400_FRAMES");
-  if (!fr || strcmp(fr, "copy")) {
-    // first choice: linear BGRA dma-bufs (the only modifier this driver has for BGRA; KWin renders into them with the GPU)
+  // X400_MAXFR=zero (default, KWin 6.6+: 0/1 disables scheduleRecord deferral) | range (KWin 6.3: 1/1..1000/1) | omit
+  const char *mf = getenv("X400_MAXFR");
+  int mfm = mf && !strcmp(mf, "range") ? 1 : mf && !strcmp(mf, "omit") ? 2 : 0;
+  for (int dm = 1; dm >= 0; dm--) {
+    if (dm && fr && !strcmp(fr, "copy")) continue;
     struct spa_pod_frame f[2];
     spa_pod_builder_push_object(&pb, &f[0], SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
-    spa_pod_builder_add(&pb, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video), SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-      SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(3, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA),
+    spa_pod_builder_add(&pb, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video), SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw), 0);
+    if (dm) {
+      // Offer RGBA/RGBx first so jni.c can use pure vkCmdCopyImage into the RGBA swapchain when KWin supports it; fall back to BGRA/BGRx seamlessly.
+      spa_pod_builder_add(&pb, SPA_FORMAT_VIDEO_format,
+        SPA_POD_CHOICE_ENUM_Id(5, SPA_VIDEO_FORMAT_RGBA, SPA_VIDEO_FORMAT_RGBA, SPA_VIDEO_FORMAT_RGBx, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_BGRx), 0);
+    } else {
+      spa_pod_builder_add(&pb, SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(3, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA), 0);
+    }
+    spa_pod_builder_add(&pb,
       SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&SPA_RECTANGLE(2112, 1320), &SPA_RECTANGLE(1, 1), &SPA_RECTANGLE(8192, 8192)),
-      SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&SPA_FRACTION(60, 1), &SPA_FRACTION(0, 1), &SPA_FRACTION(1000, 1)),
-      SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_Fraction(&SPA_FRACTION(0, 1)), 0);
-    spa_pod_builder_prop(&pb, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);
-    spa_pod_builder_push_choice(&pb, &f[1], SPA_CHOICE_Enum, 0);
-    spa_pod_builder_long(&pb, 0 /* DRM_FORMAT_MOD_LINEAR */); spa_pod_builder_long(&pb, 0);
-    spa_pod_builder_pop(&pb, &f[1]);
+      SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&SPA_FRACTION(60, 1), &SPA_FRACTION(0, 1), &SPA_FRACTION(1000, 1)), 0);
+    if (mfm == 0) spa_pod_builder_add(&pb, SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_Fraction(&SPA_FRACTION(0, 1)), 0);
+    else if (mfm == 1) spa_pod_builder_add(&pb, SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&SPA_FRACTION(1000, 1), &SPA_FRACTION(0, 1), &SPA_FRACTION(1000, 1)), 0);
+    if (dm) {
+      spa_pod_builder_prop(&pb, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);
+      spa_pod_builder_push_choice(&pb, &f[1], SPA_CHOICE_Enum, 0);
+      spa_pod_builder_long(&pb, 0 /* DRM_FORMAT_MOD_LINEAR */); spa_pod_builder_long(&pb, 0);
+      spa_pod_builder_pop(&pb, &f[1]);
+    }
     params[np++] = spa_pod_builder_pop(&pb, &f[0]);
   }
-  params[np++] = spa_pod_builder_add_object(&pb, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-    SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video), SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-    SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(3, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA),
-    SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&SPA_RECTANGLE(2112, 1320), &SPA_RECTANGLE(1, 1), &SPA_RECTANGLE(8192, 8192)),
-    SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&SPA_FRACTION(60, 1), &SPA_FRACTION(0, 1), &SPA_FRACTION(1000, 1)),
-    SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_Fraction(&SPA_FRACTION(0, 1)));
   if (pw_stream_connect(stream, PW_DIRECTION_INPUT, node, PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, params, np) < 0) { fprintf(stderr, "capture: pw_stream_connect failed\n"); return 1; }
   pw_main_loop_run(loop);
   pw_stream_destroy(stream); pw_main_loop_destroy(loop);

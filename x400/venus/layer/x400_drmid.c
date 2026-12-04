@@ -47,11 +47,17 @@ static VKAPI_ATTR void VKAPI_CALL x_props2(VkPhysicalDevice pd, VkPhysicalDevice
 static VKAPI_ATTR void VKAPI_CALL x_props2_khr(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *p)
 { next_props2_khr(pd, p); fix(p); }
 
+static int env_on(const char *name)
+{
+   const char *s = getenv(name);
+   return s != NULL && s[0] != '\0' && strcmp(s, "0") != 0;
+}
+
 /* X400_NO_EDS=1: hide VK_EXT_extended_dynamic_state, _2 and _3 (and their features) from the application. Zink then builds its pipelines with static
  * vertex-binding strides instead of passing them to vkCmdBindVertexBuffers2 (pStrides): Qt Quick, which binds three vertex buffers of strides 12/12/4
  * over one VkBuffer, draws garbage through Zink on this Venus/Mali stack while KWin does not; if the dynamic stride is what Venus or the Mali
  * mishandle, this cures it. Off by default (it also turns off Zink's dynamic cull/front-face/depth state: a few more pipelines). */
-static int no_eds(void) { static int v = -1; if (v < 0) v = getenv("X400_NO_EDS") != NULL; return v; }
+static int no_eds(void) { static int v = -1; if (v < 0) v = env_on("X400_NO_EDS"); return v; }
 static int eds_name(const char *n) { return !strcmp(n, "VK_EXT_extended_dynamic_state") || !strcmp(n, "VK_EXT_extended_dynamic_state2") || !strcmp(n, "VK_EXT_extended_dynamic_state3"); }
 static PFN_vkEnumerateDeviceExtensionProperties next_enum_ext;
 static VKAPI_ATTR VkResult VKAPI_CALL x_enum_ext(VkPhysicalDevice pd, const char *layer, uint32_t *count, VkExtensionProperties *props)
@@ -517,13 +523,14 @@ static VKAPI_ATTR void w_arg_vkCmdPipelineBarrier2(VkCommandBuffer cb, const VkD
 #define CB_N 256
 static struct { u64 cb; uint32_t test, op; int have_test, have_op; } cbst[CB_N];
 static pthread_mutex_t cb_mtx = PTHREAD_MUTEX_INITIALIZER;
-static unsigned cb_n;
-static int depthfix_on(void) { static int v = -1; if (v < 0) v = getenv("X400_NO_DEPTHFIX") == NULL; return v; }
+static unsigned cb_n, cb_evict;
+static int depthfix_on(void) { static int v = -1; if (v < 0) v = !env_on("X400_NO_DEPTHFIX"); return v; }
 static unsigned cb_slot(u64 cb)
 {
    for (unsigned i = 0; i < cb_n; i++) if (cbst[i].cb == cb) return i;
-   if (cb_n < CB_N) { cbst[cb_n].cb = cb; cbst[cb_n].test = 0; cbst[cb_n].op = 7; cbst[cb_n].have_test = cbst[cb_n].have_op = 0; return cb_n++; }
-   return CB_N - 1;
+   unsigned i = cb_n < CB_N ? cb_n++ : (cb_evict++ % CB_N);
+   cbst[i].cb = cb; cbst[i].test = 0; cbst[i].op = 7; cbst[i].have_test = cbst[i].have_op = 0;
+   return i;
 }
 static uint32_t eff_op(unsigned i) { return (cbst[i].have_test && !cbst[i].test) ? 7u : cbst[i].op; }
 static u64 depthfix_prints;
@@ -641,6 +648,17 @@ static PFN_vkVoidFunction trace_lookup(VkDevice d, const char *n)
    for (unsigned i = 0; i < sizeof alias / sizeof alias[0]; i++)
       if (!strcmp(n, alias[i][0]))
          key = alias[i][1];
+   /* Fast path: when tracing is disabled, only intercept the Mali depth-compare workaround (and pipeline bisection if requested).
+    * Returning NULL lets x_gdpa return the ICD's function pointer directly with zero per-call wrapper overhead. */
+   if (!trace_on) {
+      int need = 0;
+      if (depthfix_on() && (!strcmp(key, "vkCmdSetDepthTestEnable") || !strcmp(key, "vkCmdSetDepthCompareOp")))
+         need = 1;
+      else if ((env_on("X400_DYN_OFF") || env_on("X400_PIPE_OFF")) && !strcmp(key, "vkCreateGraphicsPipelines"))
+         need = 1;
+      if (!need)
+         return NULL;
+   }
    for (unsigned i = 0; i < TRACE_N; i++) {
       if (strcmp(key, trace_tbl[i].name))
          continue;
@@ -663,7 +681,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL x_create_instance(const VkInstanceCreateIn
    while (lci && !(lci->sType == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO && lci->function == VK_LAYER_LINK_INFO))
       lci = (void *)lci->pNext;
    if (!lci) return VK_ERROR_INITIALIZATION_FAILED;
-   trace_on = getenv("X400_VKTRACE") != NULL;
+   trace_on = env_on("X400_VKTRACE");
    next_gipa = lci->u.pLayerInfo->pfnNextGetInstanceProcAddr;
    lci->u.pLayerInfo = lci->u.pLayerInfo->pNext;
    PFN_vkCreateInstance next_create = (PFN_vkCreateInstance)next_gipa(VK_NULL_HANDLE, "vkCreateInstance");

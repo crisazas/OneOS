@@ -6,7 +6,7 @@
 #define X400_FDFRAME_H
 #include <stdint.h>
 enum { FDM_FRAME = 1, FDM_DROP = 2, FDM_DONE = 3 };
-enum { FDF_DMABUF = 1 };
+enum { FDF_DMABUF = 1, FDF_RGBA = 2 };
 // bits 8..10 of flags: the output's rotation as kscreen-doctor names it (capture reads x400-orientation.env): 0 none, 1 left, 2 inverted, 3 right
 #define FDF_ROT_SHIFT 8
 #define FDF_ROT_MASK 7u

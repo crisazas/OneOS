@@ -8,14 +8,22 @@
  
  #include "virgl_hw.h"
  #include "virglrenderer.h"
-@@ -241,13 +242,20 @@
+@@ -241,13 +242,28 @@
     list_add(&res->head, &renderer.free_resources);
  }
  
-+/* linux-x400: with --venus the server's queue threads call vtest_write_context_fence -> vtest_signal_timeline -> vtest_unref_sync while the
-+ * main thread creates and refs syncs. free_syncs and the refcounts had no lock: two clients on Zink corrupted the list (both threads wrote
-+ * to address 0, tombstone of 2026-11-22) and killed the server. One mutex covers the free list, next_sync_id and the refcounts. */
-+static pthread_mutex_t sync_lock = PTHREAD_MUTEX_INITIALIZER;
++/* linux-x400: with --venus the server's queue threads call vtest_write_context_fence -> vtest_signal_timeline -> vtest_signal_sync
++ * while the main thread creates/destroys contexts, waits on syncs, submits timelines, and refs/unrefs syncs. A recursive mutex
++ * covers free_syncs, next_sync_id, refcounts, sync->value, active_contexts, ctx->sync_waits and timeline->submits. */
++static pthread_mutex_t sync_lock;
++__attribute__((constructor)) static void vtest_init_sync_lock(void)
++{
++   pthread_mutexattr_t attr;
++   pthread_mutexattr_init(&attr);
++   pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
++   pthread_mutex_init(&sync_lock, &attr);
++   pthread_mutexattr_destroy(&attr);
++}
 +
  static struct vtest_sync *vtest_new_sync(uint64_t value)
  {
@@ -29,7 +37,7 @@
           return NULL;
        }
  
-@@ -259,24 +267,27 @@
+@@ -259,24 +275,27 @@
  
     sync->refcount = 1;
     sync->value = value;
@@ -61,3 +69,149 @@
  }
  
  static void vtest_free_timeline_submit(struct vtest_timeline_submit *submit)
+@@ -621,7 +640,9 @@
+ 
+    ctx->debug_name = vtestname;
+ 
++   pthread_mutex_lock(&sync_lock);
+    list_addtail(&ctx->head, &renderer.active_contexts);
++   pthread_mutex_unlock(&sync_lock);
+    *out_ctx = ctx;
+ 
+    return 0;
+@@ -665,6 +686,7 @@
+    if (renderer.current_context == ctx) {
+       renderer.current_context = NULL;
+    }
++   pthread_mutex_lock(&sync_lock);
+    list_del(&ctx->head);
+ 
+    for (i = 0; i < VTEST_MAX_TIMELINE_COUNT; i++) {
+@@ -681,6 +703,7 @@
+       vtest_free_sync_wait(wait);
+    }
+    list_inithead(&ctx->sync_waits);
++   pthread_mutex_unlock(&sync_lock);
+ 
+    free(ctx->debug_name);
+    if (ctx->context_initialized)
+@@ -1774,8 +1797,10 @@
+    struct vtest_context *ctx;
+    uint64_t now;
+ 
++   pthread_mutex_lock(&sync_lock);
+    if (sync->value >= value) {
+       sync->value = value;
++      pthread_mutex_unlock(&sync_lock);
+       return;
+    }
+    sync->value = value;
+@@ -1817,6 +1842,7 @@
+          }
+       }
+    }
++   pthread_mutex_unlock(&sync_lock);
+ }
+ 
+ static void vtest_signal_timeline(struct vtest_timeline *timeline,
+@@ -1824,6 +1850,7 @@
+ {
+    struct vtest_timeline_submit *submit, *tmp;
+ 
++   pthread_mutex_lock(&sync_lock);
+    LIST_FOR_EACH_ENTRY_SAFE(submit, tmp, &timeline->submits, head) {
+       uint32_t i;
+ 
+@@ -1838,6 +1865,7 @@
+       if (submit == to_submit)
+          break;
+    }
++   pthread_mutex_unlock(&sync_lock);
+ }
+ 
+ int vtest_sync_create(UNUSED uint32_t length_dw)
+@@ -1914,10 +1942,14 @@
+    if (!sync)
+       return -EEXIST;
+ 
++   pthread_mutex_lock(&sync_lock);
++   uint64_t val = sync->value;
++   pthread_mutex_unlock(&sync_lock);
++
+    resp_buf[VTEST_CMD_LEN] = 2;
+    resp_buf[VTEST_CMD_ID] = VCMD_SYNC_READ;
+-   resp_buf[VTEST_CMD_DATA_START] = (uint32_t)sync->value;
+-   resp_buf[VTEST_CMD_DATA_START + 1] = (uint32_t)(sync->value >> 32);
++   resp_buf[VTEST_CMD_DATA_START] = (uint32_t)val;
++   resp_buf[VTEST_CMD_DATA_START + 1] = (uint32_t)(val >> 32);
+ 
+    ret = vtest_block_write(ctx->out_fd, resp_buf, sizeof(resp_buf));
+    if (ret < 0)
+@@ -2056,12 +2088,15 @@
+    wait->syncs = (void *)&wait[1];
+    wait->values = (void *)&wait->syncs[sync_count];
+ 
++   pthread_mutex_lock(&sync_lock);
+    ret = vtest_sync_wait_init(wait, ctx, flags, timeout,
+          sync_wait_buf + 2, sync_count);
+    free(sync_wait_buf);
+ 
+-   if (ret)
++   if (ret) {
++      pthread_mutex_unlock(&sync_lock);
+       return ret;
++   }
+ 
+    is_ready = !wait->count;
+    if ((wait->flags & VCMD_SYNC_WAIT_FLAG_ANY) && wait->count < sync_count)
+@@ -2071,16 +2106,25 @@
+       write_ready(wait->fd);
+    }
+ 
+-   resp_buf[VTEST_CMD_LEN] = 0;
+-   resp_buf[VTEST_CMD_ID] = VCMD_SYNC_WAIT;
+-   ret = vtest_block_write(ctx->out_fd, resp_buf, sizeof(resp_buf));
+-   if (ret >= 0)
+-      ret = vtest_send_fd(ctx->out_fd, wait->fd);
++   int send_fd = dup(wait->fd);
++   if (send_fd < 0) {
++      vtest_free_sync_wait(wait);
++      pthread_mutex_unlock(&sync_lock);
++      return -errno;
++   }
+ 
+-   if (ret || is_ready || !timeout)
++   if (is_ready || !timeout)
+       vtest_free_sync_wait(wait);
+    else
+       list_addtail(&wait->head, &ctx->sync_waits);
++   pthread_mutex_unlock(&sync_lock);
++
++   resp_buf[VTEST_CMD_LEN] = 0;
++   resp_buf[VTEST_CMD_ID] = VCMD_SYNC_WAIT;
++   ret = vtest_block_write(ctx->out_fd, resp_buf, sizeof(resp_buf));
++   if (ret >= 0)
++      ret = vtest_send_fd(ctx->out_fd, send_fd);
++   close(send_fd);
+ 
+    return ret;
+ }
+@@ -2145,14 +2189,18 @@
+ 
+       submit->timeline = timeline;
+       /* linux-x400: Venus retires a ring 0 fence inside create_fence, so the submit must already be on the timeline */
++      pthread_mutex_lock(&sync_lock);
+       list_addtail(&submit->head, &timeline->submits);
++      pthread_mutex_unlock(&sync_lock);
+       ret = virgl_renderer_context_create_fence(ctx->ctx_id,
+                                                 VIRGL_RENDERER_FENCE_FLAG_MERGEABLE,
+                                                 batch->ring_idx,
+                                                 (uintptr_t)submit);
+       if (ret) {
++         pthread_mutex_lock(&sync_lock);
+          list_del(&submit->head);
+          vtest_free_timeline_submit(submit);
++         pthread_mutex_unlock(&sync_lock);
+          return ret;
+       }
+    }

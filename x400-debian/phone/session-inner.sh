@@ -20,14 +20,15 @@ export XDG_DATA_DIRS=/usr/share XDG_CONFIG_DIRS=/etc/xdg KWIN_WAYLAND_NO_PERMISS
 # GPU for the desktop's OpenGL: Zink (OpenGL over Vulkan) on Venus. Debian: Zink runs on the image's own Mesa 25.0.7 (no /tmp/mesa25, no LD_LIBRARY_PATH, EGL vendor or GBM paths), which is
 # the version that works here (Zink from Mesa 25.2 demands robustness2 nullDescriptor, which Samsung's Mali driver does not offer). A probe decides: if Zink does not come up the desktop runs
 # on llvmpipe as before, never without a picture. X400_GPU=sw forces llvmpipe, X400_GPU=zink forces Zink (no probe).
-M=/usr/local/lib/x400
+# the layer and the syncfd shim are bound at /tmp/x400/lib (guest_start.sh): the image is read-only and /usr/local/lib/x400 cannot be made in it
+M=/tmp/x400/lib
 export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json VN_DEBUG=vtest VN_PERF=no_fence_feedback,no_semaphore_feedback,no_query_feedback
 zink_env() {
   export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink __GLX_VENDOR_LIBRARY_NAME=mesa
   # Zink 25.0 matches the Vulkan device by the DRM render node ids; this layer (x400/venus/layer, bound by guest_start.sh at /usr/local/lib/x400) supplies 226:128
   export VK_LAYER_PATH=$M VK_INSTANCE_LAYERS=VK_LAYER_x400_drmid
   # hides VK_EXT_extended_dynamic_state/2/3 from Zink: with them Qt Quick scenes (System Monitor, Folio) drew triangles and garbage on Venus/Mali, without them they draw correctly (measured 2026-11-24)
-  export X400_NO_EDS=${X400_NO_EDS:-1}
+  if [ -e /tmp/x400-eds ]; then export X400_NO_EDS=0; else export X400_NO_EDS=${X400_NO_EDS:-1}; fi
   unset LIBGL_ALWAYS_SOFTWARE EGL_PLATFORM
 }
 sw_env() {
@@ -81,11 +82,11 @@ sleep 2
 grp() { [ -f /tmp/x400/$1/guest.sh ] && { HOME=/root USER=root LOGNAME=root X400_HOME=$UH PATH=/usr/bin:/usr/sbin:/bin:/sbin sh /tmp/x400/$1/guest.sh > /tmp/x400-$1.log 2>&1 & }; }
 grp audio
 grp camera
-# With Zink, KWin runs under gdb in batch mode: if it dies, the backtrace ends /tmp/kwin.log (guest_start.sh copies it out).
+# Opt-in gdb backtrace wrapper (X400_KWIN_GDB=1 or $STAGE/x400/kwin-gdb); off by default so ptrace never slows down KWin signals.
 KWIN=kwin_wayland
 # Zink 25.0.7 leaks one dma-buf fd per barrier on a client's buffer (the kernel has no DMA_BUF_IOCTL_EXPORT_SYNC_FILE): this shim closes it (x400/venus/zink-syncfd-leak.c)
 SHIM=$M/libx400_syncfd.so; [ -f $SHIM ] && [ -z "$X400_NOSHIM" ] || SHIM=
-if [ "$GPU_USED" = zink ] && command -v gdb >/dev/null; then
+if [ "$GPU_USED" = zink ] && [ -e /tmp/x400-kwin-gdb ] && command -v gdb >/dev/null; then
   KWIN="gdb -q -batch -ex 'handle SIGPIPE SIGUSR1 SIGUSR2 SIG34 SIG35 nostop noprint' ${SHIM:+-ex 'set environment LD_PRELOAD $SHIM'} -ex run -ex 'info registers pc' -ex 'thread apply all bt 25' --args kwin_wayland"
 elif [ "$GPU_USED" = zink ] && [ -n "$SHIM" ]; then
   KWIN="env LD_PRELOAD=$SHIM kwin_wayland"
@@ -108,7 +109,11 @@ if [ -f /tmp/x400_kwin_hz.so ] && [ "${X400_HZ:-90}" != 60 ]; then
   KWIN=$(echo "$KWIN" | sed "s|LD_PRELOAD [^']*|LD_PRELOAD $SHIM|; s|env LD_PRELOAD=[^ ]*|env LD_PRELOAD=$SHIM|")
   case "$KWIN" in *LD_PRELOAD*) ;; *) KWIN="env LD_PRELOAD=$SHIM $KWIN";; esac
 fi
-export QT_LOGGING_RULES="kwin_screencast.debug=true;kwin_core.debug=true;kwin_scene_opengl.debug=true;kwin_wayland_backend.debug=true" PIPEWIRE_DEBUG=${PWDBG:-2}
+if [ -e /tmp/x400-debug ]; then
+  export QT_LOGGING_RULES="kwin_screencast.debug=true;kwin_core.debug=true;kwin_scene_opengl.debug=true;kwin_wayland_backend.debug=true" PIPEWIRE_DEBUG=${PWDBG:-2}
+else
+  export QT_LOGGING_RULES="kwin_*.debug=false" PIPEWIRE_DEBUG=${PWDBG:-1}
+fi
 # the file /tmp/x400-kwin-perf (put there by the stage, since the session starts with an empty environment) makes KWin write "kwin perf statistics <output>.csv" in /tmp:
 # per frame, the target and the real pageflip time and the render start and end
 [ -f /tmp/x400-kwin-perf ] && { export KWIN_LOG_PERFORMANCE_DATA=1; cd /tmp; }
@@ -164,11 +169,16 @@ as_user kbuildsycoca6 --noincremental > /tmp/syc.log 2>&1
 ( n=0; while [ $n -lt 60 ] && ! as_user qdbus6 org.kde.plasmashell > /dev/null 2>&1; do sleep 1; n=$((n + 1)); done; as_user ksystemstats > /tmp/ksystemstats.log 2>&1 ) &
 if [ "$MOBILE" = 1 ]; then
   # Plasma Mobile's launcher (Folio) draws its icons with effects that Qt's software backend does not render: the drawer opened with the search box and the blurred wallpaper and no app at all
-  # (screenshot, 2026-11-24); with llvmpipe and Qt's OpenGL backend all the apps show (27 icons), and on Zink the same screen is garbage (triangles). Apps started from the shell inherit this.
-  as_user env -u QT_QUICK_BACKEND -u VK_LAYER_PATH -u VK_INSTANCE_LAYERS -u LD_LIBRARY_PATH -u LIBGL_DRIVERS_PATH -u __EGL_VENDOR_LIBRARY_FILENAMES -u GBM_BACKENDS_PATH -u __GLX_VENDOR_LIBRARY_NAME \
-    LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=llvmpipe GALLIUM_DRIVER=llvmpipe QSG_RHI_BACKEND=opengl LP_NUM_THREADS=3 plasmashell > /tmp/plasma.log 2>&1 &
+  # (screenshot, 2026-11-24). It used to be launched with llvmpipe forced here, whatever the probe had chosen, so the whole desktop drew on the CPU (measured 2026-11-24: KWin on Zink, plasmashell on llvmpipe).
+  # Now it inherits the session's driver (Zink and X400_NO_EDS=1 draw it correctly) and only falls back to llvmpipe when the probe did. Apps started from the shell inherit this.
+  if [ "$GPU_USED" = sw ]; then
+    as_user env -u QT_QUICK_BACKEND -u VK_LAYER_PATH -u VK_INSTANCE_LAYERS -u LD_LIBRARY_PATH -u LIBGL_DRIVERS_PATH -u __EGL_VENDOR_LIBRARY_FILENAMES -u GBM_BACKENDS_PATH -u __GLX_VENDOR_LIBRARY_NAME \
+      LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=llvmpipe GALLIUM_DRIVER=llvmpipe QSG_RHI_BACKEND=opengl LP_NUM_THREADS=3 plasmashell > /tmp/plasma.log 2>&1 &
+  else
+    as_user env QSG_RHI_BACKEND=opengl LP_NUM_THREADS=3 plasmashell > /tmp/plasma.log 2>&1 &
+  fi
 else
-  as_user plasmashell > /tmp/plasma.log 2>&1 &
+  as_user env QSG_RHI_BACKEND=opengl plasmashell > /tmp/plasma.log 2>&1 &
 fi
 # Plasma Mobile's task switcher is a Qt Quick scene inside KWin: on Zink's GL 3.1 (no compatibility profile) Qt does not make the VAO it needs, KWin logs thousands of
 # "glVertexAttribPointer(no array object bound)" and the screen stays black after the navigation bar's square button (measured; unloading the effect cured it). Editing kwinrc does not

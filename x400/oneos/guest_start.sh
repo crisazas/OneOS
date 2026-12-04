@@ -29,7 +29,7 @@ OLD=0
 for sig in TERM KILL; do
     for p in /proc/[0-9]*; do
         r=$(readlink "$p/root" 2>/dev/null)
-        case "$r" in /data/local/tmp/x400root|/data/local/tmp/x400root/*) kill -$sig "${p#/proc/}" 2>/dev/null && OLD=$((OLD + 1));; esac
+        case "$r" in "$R"|"$R"/*|/data/local/tmp/x400root|/data/local/tmp/x400root/*) kill -$sig "${p#/proc/}" 2>/dev/null && OLD=$((OLD + 1));; esac
     done
     [ "$OLD" -gt 0 ] && sleep 2
 done
@@ -39,7 +39,7 @@ $BB mount --make-rprivate / || { say "FATAL: could not make the mounts private";
 
 # The guest's own writable places, in this namespace only.
 mkdir -p "$D/fb" "$D/logs"
-$BB mount -t tmpfs -o mode=1777 tmpfs "$R/tmp"
+$BB mount -t tmpfs -o mode=1777,size=1g tmpfs "$R/tmp"
 $BB mount -t tmpfs -o mode=755 tmpfs "$R/run"
 $BB mount --bind /dev "$R/dev"
 $BB mount -t devpts -o newinstance,ptmxmode=0666,mode=620 devpts "$R/dev/pts" 2>/dev/null || $BB mount --bind /dev/pts "$R/dev/pts"
@@ -52,6 +52,10 @@ $BB mount -t tmpfs -o mode=1777,size=32m tmpfs "$D/fb" || say "tmpfs for the fra
 mkdir -p "$R/tmp/fb"; $BB mount --bind "$D/fb" "$R/tmp/fb"
 # $STAGE/x400/kwin-perf present: KWin logs its per-frame timing (session-inner.sh looks for /tmp/x400-kwin-perf)
 [ -e "$STAGE/x400/kwin-perf" ] && : > "$R/tmp/x400-kwin-perf"
+# Opt-in debug flags: gdb batch wrapper and verbose KWin/PipeWire logging (off by default to save CPU/RAM in long sessions)
+{ [ -e "$STAGE/x400/kwin-gdb" ] || [ "${X400_KWIN_GDB:-0}" = 1 ]; } && : > "$R/tmp/x400-kwin-gdb"
+{ [ -e "$STAGE/x400/debug" ] || [ "${X400_DEBUG:-0}" = 1 ]; } && : > "$R/tmp/x400-debug"
+{ [ -e "$STAGE/x400/eds" ] || [ "${X400_NO_EDS:-1}" = 0 ]; } && : > "$R/tmp/x400-eds"
 # The S Pen goes in as a tablet (pressure, tilt) unless X400_PEN_TABLET=0 or $STAGE/x400/no-pen-tablet exists: session-inner.sh looks for /tmp/x400-pen-tablet (the session starts with an empty environment, so the variable cannot reach it)
 [ "${X400_PEN_TABLET:-1}" != 0 ] && [ ! -e "$STAGE/x400/no-pen-tablet" ] && : > "$R/tmp/x400-pen-tablet"
 # The desktop shell is the default (GPU compositing, 90 fps); Plasma Mobile's is opt-in with X400_PLASMA_MOBILE=1 or $STAGE/x400/plasma-mobile: Qt Quick draws garbage on Zink here, so the mobile shell

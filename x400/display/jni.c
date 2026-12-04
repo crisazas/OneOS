@@ -30,10 +30,11 @@ static void on_signal(int n) { (void)n; stopping = 1; }
 // Frames by descriptor (fdframe.h): capture keeps a PipeWire buffer and sends its descriptor. A memfd is read by the CPU and copied into the
 // layer (ANativeWindow_lock). A dma-buf is imported as a VkImage and copied into the layer's swapchain by the GPU (present mode mailbox: the thread
 // that has to answer DONE to capture never waits for the display). One surface cannot have both: the path is chosen once, from the first frame.
-struct fdbuf { uint32_t id; uint8_t *base; size_t size; VkImage img; VkDeviceMemory mem; };
+struct fdbuf { uint32_t id; uint8_t *base; size_t size; VkImage img; VkDeviceMemory mem; VkFormat fmt; };
 static struct fdbuf fdbufs[32];
 
-#define VKP_FRAMES 2
+#define VKP_FRAMES 3
+static int env_on(const char *k) { const char *v = getenv(k); return v && v[0] && strcmp(v, "0") != 0; }
 static struct {
   int up, failed; VkInstance inst; VkPhysicalDevice pd; VkDevice dev; VkQueue q; VkSurfaceKHR surf; VkSwapchainKHR sc; VkCommandPool pool;
   VkImage imgs[16]; uint32_t nimg; VkExtent2D ext; VkFormat fmt; VkColorSpaceKHR cs; VkPresentModeKHR mode; int portrait;
@@ -129,7 +130,7 @@ static int vk_init(ANativeWindow *win, int width, int height)
   uint32_t nm = 0; vkGetPhysicalDeviceSurfacePresentModesKHR(vk.pd, vk.surf, &nm, NULL); VkPresentModeKHR pm[16]; if (nm > 16) nm = 16; vkGetPhysicalDeviceSurfacePresentModesKHR(vk.pd, vk.surf, &nm, pm);
   vk.mode = VK_PRESENT_MODE_FIFO_KHR; int have_mailbox = 0;
   for (uint32_t i = 0; i < nm; i++) if (pm[i] == VK_PRESENT_MODE_MAILBOX_KHR) have_mailbox = 1;
-  if (have_mailbox && !getenv("X400_FIFO")) vk.mode = VK_PRESENT_MODE_MAILBOX_KHR;
+  if (have_mailbox && !env_on("X400_FIFO")) vk.mode = VK_PRESENT_MODE_MAILBOX_KHR;
   if (vk_swapchain(width, height, 0)) return -1;
   VkCommandBufferAllocateInfo cbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
   VkSemaphoreCreateInfo sem = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO }; VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT };
@@ -140,15 +141,17 @@ static int vk_init(ANativeWindow *win, int width, int height)
   return 0;
 }
 
-// imports a dma-buf (linear BGRA, one plane) as a VkImage; takes ownership of nothing: it dups fd
+// imports a dma-buf (linear BGRA or RGBA, one plane) as a VkImage; takes ownership of nothing: it dups fd
 static int vk_import(struct fdbuf *fb, int fd, const struct fd_msg *m)
 {
+  VkFormat fmt = (m->flags & FDF_RGBA) ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
   VkSubresourceLayout pl = { .offset = m->offset, .size = 0, .rowPitch = m->stride };
   VkImageDrmFormatModifierExplicitCreateInfoEXT dmi = { VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, NULL, 0 /* LINEAR */, 1, &pl };
   VkExternalMemoryImageCreateInfo emi = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, &dmi, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
-  VkImageCreateInfo ic = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &emi, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_B8G8R8A8_UNORM, { m->width, m->height, 1 }, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+  VkImageCreateInfo ic = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &emi, 0, VK_IMAGE_TYPE_2D, fmt, { m->width, m->height, 1 }, 1, 1, VK_SAMPLE_COUNT_1_BIT,
                            VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
   VKC(vkCreateImage(vk.dev, &ic, NULL, &fb->img));
+  fb->fmt = fmt;
   VkMemoryRequirements mr; vkGetImageMemoryRequirements(vk.dev, fb->img, &mr);
   VkMemoryFdPropertiesKHR fdp = { VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR };
   VKC(vk.getFdProps(vk.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fdp));
@@ -184,10 +187,16 @@ static int vk_show(struct fdbuf *fb, const struct fd_msg *m, int flip)
   VkImageMemoryBarrier bb[2] = { bs, bd };
   vkCmdPipelineBarrier(vk.f[k].cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, bb);
   int32_t w = (int32_t)(vk.ext.width < m->width ? vk.ext.width : m->width), h = (int32_t)(vk.ext.height < m->height ? vk.ext.height : m->height);
-  // a turn by 180 degrees is a blit with the destination corners swapped: no shader needed
-  VkImageBlit bl = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .srcOffsets = { { 0, 0, 0 }, { w, h, 1 } }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-                     .dstOffsets = { { flip ? w : 0, flip ? h : 0, 0 }, { flip ? 0 : w, flip ? 0 : h, 1 } } };
-  vkCmdBlitImage(vk.f[k].cb, fb->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.imgs[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_NEAREST);
+  if (!flip && fb->fmt == vk.fmt) {
+    // Same pixel format and no 180-deg flip: direct hardware transfer copy (no blit/swizzle pass)
+    VkImageCopy cp = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .extent = { (uint32_t)w, (uint32_t)h, 1 } };
+    vkCmdCopyImage(vk.f[k].cb, fb->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.imgs[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+  } else {
+    // Format conversion (BGRA -> RGBA) or 180-deg flip (destination corners swapped)
+    VkImageBlit bl = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .srcOffsets = { { 0, 0, 0 }, { w, h, 1 } }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                       .dstOffsets = { { flip ? w : 0, flip ? h : 0, 0 }, { flip ? 0 : w, flip ? 0 : h, 1 } } };
+    vkCmdBlitImage(vk.f[k].cb, fb->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.imgs[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_NEAREST);
+  }
   VkImageMemoryBarrier bp = bd; bp.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; bp.dstAccessMask = 0; bp.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; bp.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
   vkCmdPipelineBarrier(vk.f[k].cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &bp);
   vkEndCommandBuffer(vk.f[k].cb);
@@ -230,7 +239,7 @@ static int sock_frame(int s, ANativeWindow *win, int width, int height, uint64_t
   struct fdbuf *fb = NULL;
   for (int i = 0; i < 32; i++) if ((fdbufs[i].base || fdbufs[i].img) && fdbufs[i].id == m.id) fb = &fdbufs[i];
   // the first frame fixes the path for this surface: a dma-buf goes by Vulkan if it comes up, anything else by the CPU
-  if (!vk.up && !vk.failed && !path_chosen) { path_chosen = 1; if ((m.flags & FDF_DMABUF) && !getenv("X400_NOVULKAN") && vk_init(win, width, height)) vk.failed = 1; }
+  if (!vk.up && !vk.failed && !path_chosen) { path_chosen = 1; if ((m.flags & FDF_DMABUF) && !env_on("X400_NOVULKAN") && vk_init(win, width, height)) vk.failed = 1; }
   if (!fb && fd >= 0) {
     if ((m.flags & FDF_DMABUF) && vk.up) {
       for (int i = 0; i < 32 && !fb; i++) if (!fdbufs[i].base && !fdbufs[i].img) { fdbufs[i].id = m.id; if (vk_import(&fdbufs[i], fd, &m)) { fdbuf_drop(m.id); vk.failed = 1; vk.up = 0; } else fb = &fdbufs[i]; }
@@ -299,7 +308,7 @@ JNIEXPORT jint JNICALL Java_X400Display_nRun(JNIEnv *env, jclass type, jobject s
   // The CPU path sets it when it first draws.
   uint64_t shown = 0, frames = 0, last_frames = 0;
   struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
-  int sock = -1, tries = 0; int by_fd = getenv("X400_NOFD") == NULL;
+  int sock = -1, tries = 0; int by_fd = !env_on("X400_NOFD");
   while (!stopping) {
     if (by_fd && sock < 0 && tries++ % 500 == 0 && (sock = sock_open(path_copy)) >= 0) fprintf(stderr, "x400-display: frames by descriptor from capture\n");
     if (sock >= 0) {

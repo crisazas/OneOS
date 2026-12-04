@@ -51,14 +51,14 @@ if [ "$1" != --scripts-only ]; then
 fi
 INC=/data/local/tmp/x400_incoming
 KEYS=""; for k in keys pend; do [ -f "$ROOT/out/input/$k" ] && KEYS="$KEYS $k"; done
-# KWin 6.3.6's shims (x400-debian/input/build.sh), not out/input/x400_kwin_input.so: that one has Ubuntu's m_session offset (136) and would corrupt KWin 6.3.6 (144)
+# KWin 6.3.6's shims (x400-debian/input/build.sh), pushed directly from out/debian-shims so out/input/x400_kwin_input.so (Ubuntu) is never overwritten
 [ -f "$ROOT/out/debian-shims/x400_kwin_input.so" ] && [ -f "$ROOT/out/debian-shims/x400_kwin_hz.so" ] || { echo "missing out/debian-shims (sh x400-debian/input/build.sh)" >&2; exit 1; }
-cp -f "$ROOT/out/debian-shims/x400_kwin_input.so" "$ROOT/out/debian-shims/x400_kwin_hz.so" "$ROOT/out/input/" 2>/dev/null || true
-KEYS="$KEYS x400_kwin_input.so x400_kwin_hz.so"
+SHIM_FILES="$ROOT/out/debian-shims/x400_kwin_input.so $ROOT/out/debian-shims/x400_kwin_hz.so"
+SHIM_NAMES="x400_kwin_input.so x400_kwin_hz.so"
 adb_ shell "mkdir -p $INC"
 adb_ push "$DEB/oneos/guest_prepare.sh" "$DEB/oneos/guest_start.sh" "$DEB/oneos/persist-reset.sh" "$INC/" >/dev/null
 adb_ push "$ROOT/out/display/x400-display.dex" "$ROOT/out/display/libx400display.so" "$ROOT/x400/display/display.sh" \
-         "$ROOT/out/debian-display/capture" "$ROOT/x400/display/bin/inputd" $(for k in $KEYS; do echo "$ROOT/out/input/$k"; done) "$DEB/phone/session-inner.sh" \
+         "$ROOT/out/debian-display/capture" "$ROOT/x400/display/bin/inputd" $(for k in $KEYS; do echo "$ROOT/out/input/$k"; done) $SHIM_FILES "$DEB/phone/session-inner.sh" \
          "$DEB/phone/cpu-sample.sh" "$INC/" >/dev/null
 # the server with VCMD_RESOURCE_IMPORT_FD (x400/venus/vtest-import.patch) when it was built, else the plain one
 VT=$ROOT/out/venus-build-import/virgl_test_server; [ -f "$VT" ] || VT=$ROOT/out/venus-build/virgl_test_server
@@ -75,7 +75,7 @@ else
     echo "WARNING: no out/debian-mesa-guest/libvulkan_virtio.so (x400-debian/venus/guest-mesa/build.sh): the guest keeps Debian's own, without the dma-buf import" >&2
 fi
 su_ "cp -f $INC/guest_prepare.sh $INC/guest_start.sh $INC/persist-reset.sh $STAGE/ && chmod 755 $STAGE/guest_prepare.sh $STAGE/guest_start.sh $STAGE/persist-reset.sh && \
-     mkdir -p $STAGE/x400 && cd $INC && cp -f x400-display.dex libx400display.so display.sh capture inputd $KEYS session-inner.sh cpu-sample.sh x400vt $STAGE/x400/ && \
+     mkdir -p $STAGE/x400 && cd $INC && cp -f x400-display.dex libx400display.so display.sh capture inputd $KEYS $SHIM_NAMES session-inner.sh cpu-sample.sh x400vt $STAGE/x400/ && \
      chmod 755 $STAGE/x400/* && chown -R 0:0 $STAGE/x400 $STAGE/guest_prepare.sh $STAGE/guest_start.sh $STAGE/persist-reset.sh && rm -rf $INC"
 # the patched libgallium (x400-debian/patch-zink-linear.py applied to out/debian-rootfs's copy): bound by guest_start.sh over the image's own
 LG=$(ls "$ROOT"/out/debian-rootfs/usr/lib/aarch64-linux-gnu/libgallium-25.0.7-*.so 2>/dev/null | head -1)

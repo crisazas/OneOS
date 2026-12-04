@@ -1,0 +1,52 @@
+--- a/src/virtio/vulkan/vn_renderer_vtest.c
++++ b/src/virtio/vulkan/vn_renderer_vtest.c
+@@ -9,6 +9,7 @@
+ #include <errno.h>
+ #include <netinet/in.h>
+ #include <poll.h>
++#include <sys/eventfd.h>
+ #include <sys/mman.h>
+ #include <sys/socket.h>
+ #include <sys/types.h>
+@@ -859,6 +860,24 @@
+    return VK_SUCCESS;
+ }
+ 
++/* linux-x400: vtest cannot turn a sync into a sync file, and the tablet's kernel (5.15) has no DMA_BUF_IOCTL_{EXPORT,IMPORT}_SYNC_FILE
++ * (ENOTTY, measured), so nothing could use one for implicit sync anyway. Announcing has_external_sync makes the guest offer
++ * VK_KHR_external_semaphore_fd, which Zink 25.0 calls without checking (a NULL function before). The fd returned here is an eventfd
++ * that is already readable: poll() on it never blocks, as for a sync file of work that has finished. Waiting on the real
++ * VCMD_SYNC_WAIT fd instead hung Zink's submit thread (its signal sits behind the work that waits for this call). */
++static int
++vtest_sync_export_syncobj(struct vn_renderer *renderer,
++                          struct vn_renderer_sync *sync,
++                          bool sync_file)
++{
++   if (!sync_file)
++      return -1;
++
++   const int fd = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
++   return fd;
++}
++
+ static void
+ vtest_shmem_destroy_now(struct vn_renderer *renderer,
+                         struct vn_renderer_shmem *_shmem)
+@@ -1012,7 +1031,7 @@
+    info->pci.device_id = VTEST_PCI_DEVICE_ID;
+ 
+    info->has_dma_buf_import = true;
+-   info->has_external_sync = false;
++   info->has_external_sync = true;
+    info->has_implicit_fencing = false;
+ 
+    const struct virgl_renderer_capset_venus *capset = &vtest->capset.data;
+@@ -1161,7 +1180,7 @@
+    vtest->base.sync_ops.create = vtest_sync_create;
+    vtest->base.sync_ops.create_from_syncobj = NULL;
+    vtest->base.sync_ops.destroy = vtest_sync_destroy;
+-   vtest->base.sync_ops.export_syncobj = NULL;
++   vtest->base.sync_ops.export_syncobj = vtest_sync_export_syncobj;
+    vtest->base.sync_ops.reset = vtest_sync_reset;
+    vtest->base.sync_ops.read = vtest_sync_read;
+    vtest->base.sync_ops.write = vtest_sync_write;

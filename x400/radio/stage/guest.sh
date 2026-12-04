@@ -94,7 +94,9 @@ elif on bt; then
       fi ;;
     *) log "bt: no usable efs address, the controller keeps its fallback" ;;
   esac
-  python3 $G/btbridge.py --pty-file $RUN/btbridge.pty --trace /tmp/btbridge.trace >> /tmp/btbridge.log 2>&1 &
+  BT_TRACE=""
+  [ "${X400_BT_TRACE:-0}" = 1 ] && BT_TRACE="--trace /tmp/btbridge.trace"
+  python3 $G/btbridge.py --pty-file $RUN/btbridge.pty $BT_TRACE >> /tmp/btbridge.log 2>&1 &
   echo $! > $RUN/btbridge.pid
   n=0; while [ $n -lt 30 ] && ! [ -s $RUN/btbridge.pty ]; do n=$((n + 1)); sleep 0.1; done
   PTY=$(cat $RUN/btbridge.pty 2>/dev/null)
@@ -104,7 +106,11 @@ elif on bt; then
   btattach -B "$PTY" -P h4 >> /tmp/btattach.log 2>&1 &
   echo $! > $RUN/btattach.pid
   install -m 644 $G/conf/bluetooth-main.conf /run/x400-bluetooth-main.conf
-  /usr/libexec/bluetooth/bluetoothd -n -f /run/x400-bluetooth-main.conf >> /tmp/bluetoothd.log 2>&1 &
+  BTD=""
+  for b in /usr/libexec/bluetooth/bluetoothd /usr/lib/bluetooth/bluetoothd; do
+    [ -x "$b" ] && { BTD=$b; break; }
+  done
+  [ -n "$BTD" ] && "$BTD" -n -f /run/x400-bluetooth-main.conf >> /tmp/bluetoothd.log 2>&1 &
   echo $! > $RUN/bluetoothd.pid
   log "bt: bridge $(cat $RUN/btbridge.pid) on $PTY, btattach $(cat $RUN/btattach.pid), bluetoothd $(cat $RUN/bluetoothd.pid)"
 fi
