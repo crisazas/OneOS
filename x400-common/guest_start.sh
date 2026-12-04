@@ -173,6 +173,15 @@ else
     say "Venus server skipped (native libhybris Mali-G68 active)"
 fi
 
+# Tune VM for 6 GB Linux desktop (reduce aggressive Android zram swap=130 and keep hot dentries/inodes in RAM)
+if [ "${X400_VM_TUNE:-1}" != 0 ]; then
+    OLD_SWAP=$(cat /proc/sys/vm/swappiness 2>/dev/null || echo "")
+    OLD_VFS=$(cat /proc/sys/vm/vfs_cache_pressure 2>/dev/null || echo "")
+    [ -w /proc/sys/vm/swappiness ] && echo 60 > /proc/sys/vm/swappiness 2>/dev/null
+    [ -w /proc/sys/vm/vfs_cache_pressure ] && echo 50 > /proc/sys/vm/vfs_cache_pressure 2>/dev/null
+    say "VM tuned: swappiness ${OLD_SWAP}->$(cat /proc/sys/vm/swappiness 2>/dev/null), vfs_cache_pressure ${OLD_VFS}->$(cat /proc/sys/vm/vfs_cache_pressure 2>/dev/null)"
+fi
+
 # Lift One UI's leftover CPU frequency cap
 if [ "${X400_CPU_FULL:-1}" != 0 ]; then
     CFL=/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit
@@ -236,6 +245,8 @@ rm -f "$STAGE/data/oneos_rec_stop" 2>/dev/null
       say "the way back has started: stopping radio and camera groups"
       $BB chroot "$R" /usr/bin/env PATH=/usr/bin:/usr/sbin:/bin:/sbin sh /tmp/x400/radio/guest.sh stop > "$D/logs/group-radio-stop.log" 2>&1
       [ -f "$STAGE/x400/groups/camera/stop.sh" ] && sh "$STAGE/x400/groups/camera/stop.sh" >> "$D/logs/group-radio-stop.log" 2>&1
+      [ -n "${OLD_SWAP:-}" ] && [ -w /proc/sys/vm/swappiness ] && echo "$OLD_SWAP" > /proc/sys/vm/swappiness 2>/dev/null
+      [ -n "${OLD_VFS:-}" ] && [ -w /proc/sys/vm/vfs_cache_pressure ] && echo "$OLD_VFS" > /proc/sys/vm/vfs_cache_pressure 2>/dev/null
       say "radio and camera groups stopped"
   fi ) &
 

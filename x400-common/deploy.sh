@@ -47,7 +47,7 @@ X400_NEED_SYNCFD_SHIM=1"
         DISTRO_ENV="X400_DISTRO=arch
 X400_LIBDIR=/usr/lib
 X400_VULKAN_ICD=/usr/share/vulkan/icd.d/virtio_icd.aarch64.json
-X400_MAXFR=zero
+X400_MAXFR=90
 X400_NEED_SYNCFD_SHIM=0"
         ;;
     *) echo "unknown distro: $DISTRO" >&2; exit 2 ;;

@@ -294,9 +294,10 @@ int main(int argc, char **argv)
   uint8_t b[2048]; struct spa_pod_builder pb = SPA_POD_BUILDER_INIT(b, sizeof b);
   const struct spa_pod *params[2]; int np = 0;
   const char *fr = getenv("X400_FRAMES");
-  // X400_MAXFR=zero (default, KWin 6.6+: 0/1 disables scheduleRecord deferral) | range (KWin 6.3: 1/1..1000/1) | omit
+  // X400_MAXFR=zero (default, KWin 6.6+: 0/1 disables scheduleRecord deferral) | range (KWin 6.3: 1/1..1000/1) | omit | <N> (e.g. 90: cap screencast to N fps)
   const char *mf = getenv("X400_MAXFR");
-  int mfm = mf && !strcmp(mf, "range") ? 1 : mf && !strcmp(mf, "omit") ? 2 : 0;
+  int maxfps = (mf && mf[0] >= '1' && mf[0] <= '9') ? atoi(mf) : 0;
+  int mfm = maxfps > 0 ? 3 : (mf && !strcmp(mf, "range") ? 1 : mf && !strcmp(mf, "omit") ? 2 : 0);
   for (int dm = 1; dm >= 0; dm--) {
     if (dm && fr && !strcmp(fr, "copy")) continue;
     struct spa_pod_frame f[2];
@@ -312,7 +313,8 @@ int main(int argc, char **argv)
     spa_pod_builder_add(&pb,
       SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&SPA_RECTANGLE(2112, 1320), &SPA_RECTANGLE(1, 1), &SPA_RECTANGLE(8192, 8192)),
       SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&SPA_FRACTION(60, 1), &SPA_FRACTION(0, 1), &SPA_FRACTION(1000, 1)), 0);
-    if (mfm == 0) spa_pod_builder_add(&pb, SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_Fraction(&SPA_FRACTION(0, 1)), 0);
+    if (mfm == 3) spa_pod_builder_add(&pb, SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&SPA_FRACTION(maxfps, 1), &SPA_FRACTION(0, 1), &SPA_FRACTION(maxfps, 1)), 0);
+    else if (mfm == 0) spa_pod_builder_add(&pb, SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_Fraction(&SPA_FRACTION(0, 1)), 0);
     else if (mfm == 1) spa_pod_builder_add(&pb, SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&SPA_FRACTION(1000, 1), &SPA_FRACTION(0, 1), &SPA_FRACTION(1000, 1)), 0);
     if (dm) {
       spa_pod_builder_prop(&pb, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);

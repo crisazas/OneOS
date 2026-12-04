@@ -35,6 +35,9 @@ hybris_env() {
   unset VK_LAYER_PATH VK_INSTANCE_LAYERS LD_LIBRARY_PATH LIBGL_DRIVERS_PATH __GLX_VENDOR_LIBRARY_NAME
   unset LIBGL_ALWAYS_SOFTWARE MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER EGL_PLATFORM
   export __EGL_VENDOR_LIBRARY_FILENAMES=/opt/hybris/share/glvnd/egl_vendor.d/10_libhybris.json
+  if [ -f /opt/hybris/share/vulkan/icd.d/hybris_mali_icd.json ]; then
+    export VK_DRIVER_FILES=/opt/hybris/share/vulkan/icd.d/hybris_mali_icd.json
+  fi
   export GBM_BACKEND=hybris
   export GBM_BACKENDS_PATH=/opt/hybris/lib/gbm
   export HYBRIS_LIBGLESV1=/opt/hybris/lib/libGLESv1_CM_libhybris.so.1
