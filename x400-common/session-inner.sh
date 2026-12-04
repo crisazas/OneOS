@@ -120,16 +120,49 @@ done
 
 mkdir -p "$XDG_RUNTIME_DIR" && chown "$U:$U" "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
 rm -f "$XDG_RUNTIME_DIR"/wayland-x400* /tmp/fb/fb.bin
-if [ "$U" != root ]; then
-  as_user dbus-daemon --session --address=unix:path="$XDG_RUNTIME_DIR/bus" --fork --nopidfile
+
+# Start system D-Bus early (before systemd --user, pipewire, and kwin) so system bus services are available immediately
+if [ -f /tmp/x400/sensors/system-bus.conf ] && [ ! -S /run/dbus/system_bus_socket ] && command -v dbus-daemon >/dev/null; then
+  mkdir -p /run/dbus /run/x400-dbus-activation /etc/polkit-1/rules.d
+  cp /usr/share/dbus-1/system-services/org.freedesktop.PackageKit.service \
+     /usr/share/dbus-1/system-services/org.freedesktop.PolicyKit1.service /run/x400-dbus-activation/ 2>/dev/null || true
+  printf '%s\n' '// x400: the desktop user has sudo without a password; there is no authentication agent in this session' \
+    'polkit.addRule(function(action, subject) { if (subject.user == "x400") return polkit.Result.YES; });' > /etc/polkit-1/rules.d/49-x400.rules
+  chmod 644 /etc/polkit-1/rules.d/49-x400.rules
+  dbus-daemon --config-file=/tmp/x400/sensors/system-bus.conf --nofork --nopidfile > /tmp/sysbus.log 2>&1 &
+  n=0; while [ $n -lt 20 ] && [ ! -S /run/dbus/system_bus_socket ]; do sleep 0.1; n=$((n + 1)); done
+fi
+[ -S /run/dbus/system_bus_socket ] && export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
+
+# Real systemd --user inside delegated cgroup v2 namespace (enables COSMIC, portals, PipeWire/WirePlumber units)
+SD_USER=0
+if [ "${X400_SYSTEMD_USER:-1}" != 0 ] && [ "$U" != root ] && [ -x /usr/lib/systemd/systemd ] && [ -f /sys/fs/cgroup/cgroup.procs ]; then
+  chown "$UIDN:$UIDN" /sys/fs/cgroup /sys/fs/cgroup/cgroup.procs /sys/fs/cgroup/cgroup.threads /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || true
+  mkdir -p /run/systemd/system
   export DBUS_SESSION_BUS_ADDRESS=unix:path="$XDG_RUNTIME_DIR/bus"
+  as_user /usr/lib/systemd/systemd --user --log-target=console --log-level=warning > /tmp/systemd-user.log 2>&1 &
+  n=0; while [ $n -lt 50 ] && { [ ! -S "$XDG_RUNTIME_DIR/systemd/private" ] || [ ! -S "$XDG_RUNTIME_DIR/bus" ]; }; do sleep 0.1; n=$((n + 1)); done
+  if [ -S "$XDG_RUNTIME_DIR/systemd/private" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+    SD_USER=1
+    as_user systemctl --user import-environment PATH HOME USER LOGNAME SHELL LANG XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_CURRENT_DESKTOP KDE_FULL_SESSION KDE_SESSION_VERSION XDG_MENU_PREFIX XDG_DATA_DIRS XDG_CONFIG_DIRS DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS __EGL_VENDOR_LIBRARY_FILENAMES VK_DRIVER_FILES GBM_BACKEND GBM_BACKENDS_PATH HYBRIS_LIBGLESV1 HYBRIS_LIBGLESV2 LIBEGL LIBGLESV2 HYBRIS_LD_LIBRARY_PATH QT_OPENGL QSG_RHI_BACKEND MOZ_ENABLE_WAYLAND 2>/dev/null || true
+    command -v dbus-update-activation-environment >/dev/null && as_user dbus-update-activation-environment --systemd --all 2>/dev/null || true
+    as_user systemctl --user start pipewire.service pipewire-pulse.service wireplumber.service > /tmp/pw-systemd.log 2>&1 &
+    n=0; while [ $n -lt 30 ] && [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ]; do sleep 0.1; n=$((n + 1)); done
+    echo "x400: systemd --user active ($(as_user systemctl --user is-system-running 2>/dev/null || echo starting))" >> /tmp/gpu-choice.txt
+  fi
 fi
 
-as_user pipewire > /tmp/pw.log 2>&1 &
-n=0; while [ $n -lt 25 ] && [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ]; do sleep 0.2; n=$((n + 1)); done
-command -v pipewire-pulse > /dev/null && { as_user pipewire-pulse > /tmp/pw-pulse.log 2>&1 & }
-as_user wireplumber > /tmp/wp.log 2>&1 &
-sleep 0.5
+if [ "$SD_USER" = 0 ]; then
+  if [ "$U" != root ]; then
+    as_user dbus-daemon --session --address=unix:path="$XDG_RUNTIME_DIR/bus" --fork --nopidfile
+    export DBUS_SESSION_BUS_ADDRESS=unix:path="$XDG_RUNTIME_DIR/bus"
+  fi
+  as_user pipewire > /tmp/pw.log 2>&1 &
+  n=0; while [ $n -lt 25 ] && [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ]; do sleep 0.2; n=$((n + 1)); done
+  command -v pipewire-pulse > /dev/null && { as_user pipewire-pulse > /tmp/pw-pulse.log 2>&1 & }
+  as_user wireplumber > /tmp/wp.log 2>&1 &
+  sleep 0.5
+fi
 
 grp() { [ -f /tmp/x400/$1/guest.sh ] && { HOME=/root USER=root LOGNAME=root X400_HOME=$UH PATH=/usr/bin:/usr/sbin:/bin:/sbin sh /tmp/x400/$1/guest.sh > /tmp/x400-$1.log 2>&1 & }; }
 grp audio
@@ -182,6 +215,10 @@ fi
 as_user sh -c "${MOBILE_UNSET}exec $KWIN --virtual --no-lockscreen --width 2112 --height 1320 --socket wayland-x400 > /tmp/kwin.log 2>&1" &
 n=0; while [ $n -lt 50 ] && [ ! -S "$XDG_RUNTIME_DIR/wayland-x400" ]; do sleep 0.2; n=$((n + 1)); done
 export WAYLAND_DISPLAY=wayland-x400 QT_QPA_PLATFORM=wayland
+if [ "$SD_USER" = 1 ]; then
+  as_user systemctl --user import-environment WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP KDE_FULL_SESSION KDE_SESSION_VERSION 2>/dev/null || true
+  command -v dbus-update-activation-environment >/dev/null && as_user dbus-update-activation-environment --systemd WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP KDE_FULL_SESSION KDE_SESSION_VERSION 2>/dev/null || true
+fi
 
 HZ=${X400_HZ:-90}
 if [ "$HZ" != 60 ] && command -v kscreen-doctor >/dev/null; then

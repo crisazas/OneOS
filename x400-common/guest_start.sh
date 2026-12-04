@@ -48,6 +48,12 @@ $BB mount -t devpts -o newinstance,ptmxmode=0666,mode=620 devpts "$R/dev/pts" 2>
 mkdir -p "$R/dev/shm" && $BB mount -t tmpfs -o mode=1777,size=512m tmpfs "$R/dev/shm"
 $BB mount -t proc proc "$R/proc"
 $BB mount -t sysfs sysfs "$R/sys"
+# Delegated cgroup v2 subtree for guest systemd --user (isolated from Android's /sys/fs/cgroup)
+X400_CG=/sys/fs/cgroup/x400-user
+if [ "${X400_SYSTEMD_USER:-1}" != 0 ] && [ -f /sys/fs/cgroup/cgroup.procs ]; then
+    mkdir -p "$X400_CG" "$R/sys/fs/cgroup" 2>/dev/null
+    $BB mount --bind "$X400_CG" "$R/sys/fs/cgroup" && say "delegated cgroup v2 bound at /sys/fs/cgroup"
+fi
 $BB mount -t tmpfs -o mode=1777,size=32m tmpfs "$D/fb" || say "tmpfs for the frame file failed: it stays on $D/fb (f2fs)"
 mkdir -p "$R/tmp/fb"; $BB mount --bind "$D/fb" "$R/tmp/fb"
 
@@ -182,6 +188,13 @@ if [ "${X400_VM_TUNE:-1}" != 0 ]; then
     say "VM tuned: swappiness ${OLD_SWAP}->$(cat /proc/sys/vm/swappiness 2>/dev/null), vfs_cache_pressure ${OLD_VFS}->$(cat /proc/sys/vm/vfs_cache_pressure 2>/dev/null)"
 fi
 
+# Allow unprivileged FUSE3 (xdg-document-portal, AppImages, sshfs) inside the Linux desktop; restored on return
+OLD_FUSE_MODE=""
+if [ -c /dev/fuse ]; then
+    OLD_FUSE_MODE=$($BB stat -c '%a' /dev/fuse 2>/dev/null || echo "")
+    chmod 0666 /dev/fuse 2>/dev/null || true
+fi
+
 # Lift One UI's leftover CPU frequency cap
 if [ "${X400_CPU_FULL:-1}" != 0 ]; then
     CFL=/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit
@@ -219,7 +232,15 @@ if [ "$TCAP" != 0 ] && [ -w /sys/devices/system/cpu/cpufreq/policy4/scaling_max_
 fi
 
 rm -f "$D/fb/fb.bin"
-$BB chroot "$R" /usr/bin/env -i PATH=/usr/bin:/bin RUNSECS=0 /usr/bin/dbus-run-session -- sh /tmp/session-inner.sh > "$D/logs/session-inner.log" 2>&1 &
+if [ "${X400_SYSTEMD_USER:-1}" != 0 ] && [ -f "$X400_CG/cgroup.procs" ] && [ -x "$R/usr/bin/unshare" ]; then
+    (
+        # Write 0 (current process) — in POSIX sh $$ inside (...) is the parent PID!
+        echo 0 > "$X400_CG/cgroup.procs" 2>/dev/null || true
+        exec $BB chroot "$R" /usr/bin/env -i PATH=/usr/bin:/bin RUNSECS=0 /usr/bin/unshare --cgroup /bin/sh /tmp/session-inner.sh
+    ) > "$D/logs/session-inner.log" 2>&1 &
+else
+    $BB chroot "$R" /usr/bin/env -i PATH=/usr/bin:/bin RUNSECS=0 /usr/bin/dbus-run-session -- sh /tmp/session-inner.sh > "$D/logs/session-inner.log" 2>&1 &
+fi
 DESK=$!
 say "desktop session $DESK"
 
@@ -243,10 +264,12 @@ rm -f "$STAGE/data/oneos_rec_stop" 2>/dev/null
 ( while [ ! -e "$STAGE/data/oneos_rec_stop" ] && kill -0 $DESK 2>/dev/null; do sleep 0.5; done
   if [ -e "$STAGE/data/oneos_rec_stop" ]; then
       say "the way back has started: stopping radio and camera groups"
+      $BB chroot "$R" /usr/bin/env PATH=/usr/bin:/bin XDG_RUNTIME_DIR=/run/user/12000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/12000/bus setpriv --reuid=12000 --regid=12000 --init-groups systemctl --user exit 2>/dev/null || true
       $BB chroot "$R" /usr/bin/env PATH=/usr/bin:/usr/sbin:/bin:/sbin sh /tmp/x400/radio/guest.sh stop > "$D/logs/group-radio-stop.log" 2>&1
       [ -f "$STAGE/x400/groups/camera/stop.sh" ] && sh "$STAGE/x400/groups/camera/stop.sh" >> "$D/logs/group-radio-stop.log" 2>&1
       [ -n "${OLD_SWAP:-}" ] && [ -w /proc/sys/vm/swappiness ] && echo "$OLD_SWAP" > /proc/sys/vm/swappiness 2>/dev/null
       [ -n "${OLD_VFS:-}" ] && [ -w /proc/sys/vm/vfs_cache_pressure ] && echo "$OLD_VFS" > /proc/sys/vm/vfs_cache_pressure 2>/dev/null
+      [ -n "${OLD_FUSE_MODE:-}" ] && [ -c /dev/fuse ] && chmod "$OLD_FUSE_MODE" /dev/fuse 2>/dev/null || true
       say "radio and camera groups stopped"
   fi ) &
 
