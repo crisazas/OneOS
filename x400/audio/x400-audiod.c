@@ -104,6 +104,7 @@ static AAudioStream *open_stream(int dir, int ch)
 	AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
 	AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
 	AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_NONE);
+	AAudioStreamBuilder_setBufferCapacityInFrames(b, 9600);
 	if (dir == AAUDIO_DIRECTION_INPUT)
 		AAudioStreamBuilder_setInputPreset(b, AAUDIO_INPUT_PRESET_CAMCORDER);
 	else
@@ -113,6 +114,14 @@ static AAudioStream *open_stream(int dir, int ch)
 	if (r != AAUDIO_OK) {
 		dlog("AAudio open %s: %s", dir == AAUDIO_DIRECTION_INPUT ? "input" : "output", AAudio_convertResultToText(r));
 		return NULL;
+	}
+	if (dir == AAUDIO_DIRECTION_OUTPUT) {
+		int32_t burst = AAudioStream_getFramesPerBurst(s);
+		int32_t cap = AAudioStream_getBufferCapacityInFrames(s);
+		int32_t want = burst > 0 ? burst * 3 : 1440;
+		if (want < 1440) want = 1440;
+		if (cap > 0 && want > cap) want = cap;
+		AAudioStream_setBufferSizeInFrames(s, want);
 	}
 	AAudioStream_requestStart(s);
 	return s;
@@ -152,10 +161,15 @@ static void meter_log(struct meter *m, int force)
 /* guest -> speaker */
 static void serve_out(int c)
 {
+	int bufsize = 131072;
+	setsockopt(c, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof bufsize);
 	policy_volume();
 	AAudioStream *s = open_stream(AAUDIO_DIRECTION_OUTPUT, 2);
 	if (!s) return;
-	dlog("out: client connected, stream open (rate %d ch %d)", AAudioStream_getSampleRate(s), AAudioStream_getChannelCount(s));
+	dlog("out: client connected, stream open (rate %d ch %d buf %d/%d burst %d)",
+	     AAudioStream_getSampleRate(s), AAudioStream_getChannelCount(s),
+	     AAudioStream_getBufferSizeInFrames(s), AAudioStream_getBufferCapacityInFrames(s),
+	     AAudioStream_getFramesPerBurst(s));
 	struct meter m = { "out", 0, 0, 0, 0, mono() };
 	int16_t buf[FRAMES * 2];
 	size_t have = 0;

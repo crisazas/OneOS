@@ -1,5 +1,5 @@
---- a/hybris/egl/egl.c	2026-12-03 22:50:56.007298119 -0600
-+++ b/hybris/egl/egl.c	2026-12-04 02:52:18.542122535 -0600
+--- a/hybris/egl/egl.c
++++ b/hybris/egl/egl.c
 @@ -38,6 +38,10 @@
  #include <hybris/common/binding.h>
  #include <stdlib.h>
@@ -241,7 +241,160 @@
  HYBRIS_IMPLEMENT_FUNCTION1(egl, EGLBoolean, eglBindAPI, EGLenum);
  HYBRIS_IMPLEMENT_FUNCTION0(egl, EGLenum, eglQueryAPI);
  HYBRIS_IMPLEMENT_FUNCTION0(egl, EGLBoolean, eglWaitClient);
-@@ -551,6 +737,7 @@
+@@ -539,6 +725,152 @@
+ 	return ret;
+ }
+ 
++
++/* EGL 1.5 sync wrappers delegating to Android/Mali EGL_KHR_fence_sync / EGL_KHR_wait_sync */
++static EGLSyncKHR (*_eglCreateSyncKHR)(EGLDisplay, EGLenum, const EGLint *) = NULL;
++static EGLBoolean (*_eglDestroySyncKHR)(EGLDisplay, EGLSyncKHR) = NULL;
++static EGLint (*_eglClientWaitSyncKHR)(EGLDisplay, EGLSyncKHR, EGLint, EGLTimeKHR) = NULL;
++static EGLint (*_eglWaitSyncKHR)(EGLDisplay, EGLSyncKHR, EGLint) = NULL;
++static EGLBoolean (*_eglGetSyncAttribKHR)(EGLDisplay, EGLSyncKHR, EGLint, EGLint *) = NULL;
++
++static EGLSync _my_eglCreateSync(EGLDisplay dpy, EGLenum type, const EGLAttrib *attrib_list)
++{
++	if (!_eglCreateSyncKHR) {
++		HYBRIS_DLSYSM(egl, &_eglGetProcAddress, "eglGetProcAddress");
++		if (_eglGetProcAddress)
++			_eglCreateSyncKHR = (EGLSyncKHR (*)(EGLDisplay, EGLenum, const EGLint *))(*_eglGetProcAddress)("eglCreateSyncKHR");
++	}
++	if (!_eglCreateSyncKHR) return EGL_NO_SYNC;
++	EGLint int_attribs[64];
++	const EGLint *p_attribs = NULL;
++	if (attrib_list != NULL) {
++		int i = 0;
++		while (i < 60 && attrib_list[i] != EGL_NONE) {
++			int_attribs[i] = (EGLint)attrib_list[i];
++			int_attribs[i + 1] = (EGLint)attrib_list[i + 1];
++			i += 2;
++		}
++		int_attribs[i] = EGL_NONE;
++		p_attribs = int_attribs;
++	}
++	return (EGLSync)(*_eglCreateSyncKHR)(dpy, type, p_attribs);
++}
++
++static EGLBoolean _my_eglDestroySync(EGLDisplay dpy, EGLSync sync)
++{
++	if (!_eglDestroySyncKHR) {
++		HYBRIS_DLSYSM(egl, &_eglGetProcAddress, "eglGetProcAddress");
++		if (_eglGetProcAddress)
++			_eglDestroySyncKHR = (EGLBoolean (*)(EGLDisplay, EGLSyncKHR))(*_eglGetProcAddress)("eglDestroySyncKHR");
++	}
++	return _eglDestroySyncKHR ? (*_eglDestroySyncKHR)(dpy, (EGLSyncKHR)sync) : EGL_FALSE;
++}
++
++static EGLint _my_eglClientWaitSync(EGLDisplay dpy, EGLSync sync, EGLint flags, EGLTime timeout)
++{
++	if (!_eglClientWaitSyncKHR) {
++		HYBRIS_DLSYSM(egl, &_eglGetProcAddress, "eglGetProcAddress");
++		if (_eglGetProcAddress)
++			_eglClientWaitSyncKHR = (EGLint (*)(EGLDisplay, EGLSyncKHR, EGLint, EGLTimeKHR))(*_eglGetProcAddress)("eglClientWaitSyncKHR");
++	}
++	return _eglClientWaitSyncKHR ? (*_eglClientWaitSyncKHR)(dpy, (EGLSyncKHR)sync, flags, (EGLTimeKHR)timeout) : EGL_FALSE;
++}
++
++static EGLBoolean _my_eglWaitSync(EGLDisplay dpy, EGLSync sync, EGLint flags)
++{
++	if (!_eglWaitSyncKHR) {
++		HYBRIS_DLSYSM(egl, &_eglGetProcAddress, "eglGetProcAddress");
++		if (_eglGetProcAddress)
++			_eglWaitSyncKHR = (EGLint (*)(EGLDisplay, EGLSyncKHR, EGLint))(*_eglGetProcAddress)("eglWaitSyncKHR");
++	}
++	return _eglWaitSyncKHR ? ((*_eglWaitSyncKHR)(dpy, (EGLSyncKHR)sync, flags) ? EGL_TRUE : EGL_FALSE) : EGL_FALSE;
++}
++
++static EGLBoolean _my_eglGetSyncAttrib(EGLDisplay dpy, EGLSync sync, EGLint attribute, EGLAttrib *value)
++{
++	if (!_eglGetSyncAttribKHR) {
++		HYBRIS_DLSYSM(egl, &_eglGetProcAddress, "eglGetProcAddress");
++		if (_eglGetProcAddress)
++			_eglGetSyncAttribKHR = (EGLBoolean (*)(EGLDisplay, EGLSyncKHR, EGLint, EGLint *))(*_eglGetProcAddress)("eglGetSyncAttribKHR");
++	}
++	if (!_eglGetSyncAttribKHR || !value) return EGL_FALSE;
++	EGLint v = 0;
++	EGLBoolean ok = (*_eglGetSyncAttribKHR)(dpy, (EGLSyncKHR)sync, attribute, &v);
++	if (ok) *value = (EGLAttrib)v;
++	return ok;
++}
++
++/* EGL 1.5 core image wrappers delegating to _my_eglCreateImageKHR / _my_eglDestroyImageKHR */
++static EGLImage _my_eglCreateImage(EGLDisplay dpy, EGLContext ctx, EGLenum target,
++		EGLClientBuffer buffer, const EGLAttrib *attrib_list)
++{
++	EGLint int_attribs[64];
++	const EGLint *p_attribs = NULL;
++	if (attrib_list != NULL) {
++		int i = 0;
++		while (i < 60 && attrib_list[i] != EGL_NONE) {
++			int_attribs[i] = (EGLint)attrib_list[i];
++			int_attribs[i + 1] = (EGLint)attrib_list[i + 1];
++			i += 2;
++		}
++		int_attribs[i] = EGL_NONE;
++		p_attribs = int_attribs;
++	}
++	return (EGLImage)_my_eglCreateImageKHR(dpy, ctx, target, buffer, p_attribs);
++}
++
++static EGLBoolean _my_eglDestroyImage(EGLDisplay dpy, EGLImage image)
++{
++	return _my_eglDestroyImageKHR(dpy, (EGLImageKHR)image);
++}
++
++/* Minimal EGL_EXT_device_base / EGL_EXT_device_query / EGL_EXT_device_enumeration for Smithay/COSMIC */
++#ifndef EGL_DRM_DEVICE_FILE_EXT
++#define EGL_DRM_DEVICE_FILE_EXT 0x3233
++#endif
++#ifndef EGL_DRM_RENDER_NODE_FILE_EXT
++#define EGL_DRM_RENDER_NODE_FILE_EXT 0x3377
++#endif
++int _hybris_egl_device_token = 1;
++
++static EGLBoolean _my_eglQueryDevicesEXT(EGLint max_devices, EGLDeviceEXT *devices, EGLint *num_devices)
++{
++	if (!num_devices) return EGL_FALSE;
++	if (devices != NULL && max_devices > 0)
++		devices[0] = (EGLDeviceEXT)&_hybris_egl_device_token;
++	*num_devices = 1;
++	return EGL_TRUE;
++}
++
++static EGLBoolean _my_eglQueryDisplayAttribEXT(EGLDisplay dpy, EGLint attribute, EGLAttrib *value)
++{
++	(void)dpy;
++	if (!value) return EGL_FALSE;
++	if (attribute == EGL_DEVICE_EXT) {
++		*value = (EGLAttrib)(uintptr_t)&_hybris_egl_device_token;
++		return EGL_TRUE;
++	}
++	return EGL_FALSE;
++}
++
++static const char *_my_eglQueryDeviceStringEXT(EGLDeviceEXT device, EGLint name)
++{
++	(void)device;
++	if (name == EGL_EXTENSIONS)
++		return "EGL_EXT_device_drm EGL_EXT_device_drm_render_node";
++	if (name == EGL_DRM_DEVICE_FILE_EXT)
++		return "/dev/dri/card0";
++	if (name == EGL_DRM_RENDER_NODE_FILE_EXT)
++		return "/dev/dri/renderD128";
++	return NULL;
++}
++
++static EGLBoolean _my_eglQueryDeviceAttribEXT(EGLDeviceEXT device, EGLint attribute, EGLAttrib *value)
++{
++	(void)device; (void)attribute; (void)value;
++	return EGL_FALSE;
++}
++
+ struct FuncNamePair {
+ 	const char * name;
+ 	__eglMustCastToProperFunctionPointerType func;
+@@ -551,17 +883,32 @@
  static struct FuncNamePair _eglHybrisOverrideFunctions[] = {
  	OVERRIDE_MY(eglCreateImageKHR),
  	OVERRIDE_MY(eglSwapBuffersWithDamageEXT),
@@ -249,7 +402,20 @@
  	OVERRIDE_MY(glEGLImageTargetTexture2DOES),
  	OVERRIDE_MY(glEGLImageTargetRenderbufferStorageOES),
  	OVERRIDE_MY(eglDestroyImageKHR),
-@@ -559,9 +746,11 @@
++	OVERRIDE_MY(eglCreateImage),
++	OVERRIDE_MY(eglDestroyImage),
++	OVERRIDE_MY(eglCreateSync),
++	OVERRIDE_MY(eglDestroySync),
++	OVERRIDE_MY(eglClientWaitSync),
++	OVERRIDE_MY(eglWaitSync),
++	OVERRIDE_MY(eglGetSyncAttrib),
++	OVERRIDE_MY(eglQueryDevicesEXT),
++	OVERRIDE_MY(eglQueryDisplayAttribEXT),
++	OVERRIDE_TO(eglQueryDisplayAttribKHR, _my_eglQueryDisplayAttribEXT),
++	OVERRIDE_MY(eglQueryDeviceStringEXT),
++	OVERRIDE_MY(eglQueryDeviceAttribEXT),
+ 	OVERRIDE_SAMENAME(eglGetError),
+ 	OVERRIDE_SAMENAME(eglGetDisplay),
  	OVERRIDE_SAMENAME(eglGetPlatformDisplay),
  	OVERRIDE_SAMENAME(eglInitialize),
  	OVERRIDE_SAMENAME(eglTerminate),
@@ -261,7 +427,7 @@
  	OVERRIDE_SAMENAME(eglSwapInterval),
  	OVERRIDE_SAMENAME(eglCreateContext),
  	OVERRIDE_SAMENAME(eglSwapBuffers),
-@@ -646,6 +835,11 @@
+@@ -646,6 +993,11 @@
  				_hybris_libgles1 = (void *) dlopen(
  					getenv("HYBRIS_LIBGLESV1") ?: "libGLESv1_CM" GL_LIB_SUFFIX ".so.1",
  					RTLD_LOCAL | RTLD_LAZY);
@@ -273,7 +439,7 @@
  			}
  			ret = _hybris_libgles1 ? dlsym(_hybris_libgles1, procname) : NULL;
  			break;
-@@ -655,6 +849,11 @@
+@@ -655,6 +1007,11 @@
  				_hybris_libgles2 = (void *) dlopen(
  					getenv("HYBRIS_LIBGLESV2") ?: "libGLESv2" GL_LIB_SUFFIX ".so.2",
  					RTLD_LOCAL | RTLD_LAZY);
@@ -285,9 +451,17 @@
  			}
  			ret = _hybris_libgles2 ? dlsym(_hybris_libgles2, procname) : NULL;
  			break;
---- a/hybris/egl/glvnd/eglglvnd.cpp	2026-12-03 22:50:56.007473011 -0600
-+++ b/hybris/egl/glvnd/eglglvnd.cpp	2026-12-04 02:52:18.541676764 -0600
-@@ -80,12 +80,15 @@
+--- a/hybris/egl/glvnd/eglglvnd.cpp
++++ b/hybris/egl/glvnd/eglglvnd.cpp
+@@ -30,6 +30,7 @@
+ // Implemented in egl.c
+ extern "C" EGLDisplay __eglHybrisGetPlatformDisplayCommon(EGLenum platform,
+                             void *display_id, const EGLAttrib *attrib_list);
++extern "C" int _hybris_egl_device_token;
+ 
+ static const __EGLapiExports *__eglGLVNDApiExports = NULL;
+ 
+@@ -80,12 +81,16 @@
          // Rely on C++11's static initialization guarantee.
          static const std::string clientExts = clientExtensionNoPlatform();
  
@@ -303,13 +477,14 @@
 +            std::string s = clientExts;
 +            if (s.find("EGL_EXT_client_extensions") == std::string::npos) s += (s.empty() ? "" : " ") + std::string("EGL_EXT_client_extensions");
 +            if (s.find("EGL_EXT_platform_base") == std::string::npos) s += " EGL_EXT_platform_base";
++            if (s.find("EGL_EXT_device_base") == std::string::npos) s += " EGL_EXT_device_base EGL_EXT_device_query EGL_EXT_device_enumeration";
 +            return s;
 +        }();
 +        return fullClientExts.c_str();
      }
  
      // Use libhybris's normal eglQueryString() otherwise.
-@@ -98,6 +101,7 @@
+@@ -98,6 +103,7 @@
      if (name == __EGL_VENDOR_STRING_PLATFORM_EXTENSIONS) {
          return
              "EGL_KHR_platform_android"
@@ -317,3 +492,12 @@
  #ifdef WANT_WAYLAND
              " EGL_EXT_platform_wayland EGL_KHR_platform_wayland"
  #endif
+@@ -137,6 +143,8 @@
+ 
+     __eglGLVNDApiExports = exports;
+     __eglInitDispatchStubs(exports);
++    if (exports->setVendorForDevice)
++        exports->setVendorForDevice((EGLDeviceEXT)&_hybris_egl_device_token, vendor);
+ 
+     imports->getPlatformDisplay = __eglHybrisGetPlatformDisplayCommon;
+     imports->getSupportsAPI = __eglGLVNDgetSupportsAPI;

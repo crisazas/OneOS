@@ -64,14 +64,19 @@ sudo chroot "$R" /usr/bin/env LC_ALL=C sh -c '
     patch -p1 < /tmp/hybris-build/egl-glvnd-surfaceless.patch
     patch -p1 < /tmp/hybris-build/wayland-dmabuf.patch
     cd hybris
-    # Generate zwp_linux_dmabuf_v1 client protocol for eglplatform_wayland
-    wayland-scanner client-header /usr/share/wayland-protocols/unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml egl/platforms/wayland/linux-dmabuf-unstable-v1-client-protocol.h
-    wayland-scanner private-code /usr/share/wayland-protocols/unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml egl/platforms/wayland/linux-dmabuf-unstable-v1-protocol.c
+    # Generate zwp_linux_dmabuf_v1 client protocol for eglplatform_wayland and vulkanplatform_wayland
+    wayland-scanner client-header /usr/share/wayland-protocols/unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml platforms/wayland/linux-dmabuf-unstable-v1-client-protocol.h
+    wayland-scanner private-code /usr/share/wayland-protocols/unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml platforms/wayland/linux-dmabuf-unstable-v1-protocol.c
+    cp platforms/wayland/linux-dmabuf-unstable-v1-client-protocol.h egl/platforms/wayland/
+    cp platforms/wayland/linux-dmabuf-unstable-v1-protocol.c egl/platforms/wayland/
+    cp platforms/wayland/linux-dmabuf-unstable-v1-client-protocol.h vulkan/platforms/wayland/
+    cp platforms/wayland/linux-dmabuf-unstable-v1-protocol.c vulkan/platforms/wayland/
     sed -i "s|eglplatform_wayland_la_SOURCES = |eglplatform_wayland_la_SOURCES = linux-dmabuf-unstable-v1-protocol.c |" egl/platforms/wayland/Makefile.am
+    sed -i "s|vulkanplatform_wayland_la_SOURCES = |vulkanplatform_wayland_la_SOURCES = linux-dmabuf-unstable-v1-protocol.c |" vulkan/platforms/wayland/Makefile.am
     sed -i "s/#if VK_HEADER_VERSION >= 269/#if VK_HEADER_VERSION >= 269 \&\& defined(VK_NV_cuda_kernel_launch)/" vulkan/vulkan.c
     NOCONFIGURE=1 ./autogen.sh
     export CFLAGS="-O2 -D_GNU_SOURCE -D_Nullable= -D_Nonnull= -D_Null_unspecified= -DVK_ENABLE_BETA_EXTENSIONS -Wno-error"
-    export CXXFLAGS="-O2 -D_GNU_SOURCE -D_Nullable= -D_Nonnull= -D_Null_unspecified= -DVK_ENABLE_BETA_EXTENSIONS -Wno-error"
+    export CXXFLAGS="-O2 -D_GNU_SOURCE -D_Nullable= -D_Nonnull= -D_Null_unspecified= -DVK_ENABLE_BETA_EXTENSIONS -DHYBRIS_NO_SERVER_SIDE_BUFFERS -Wno-error"
     ./configure \
         --prefix=/opt/hybris \
         --enable-arch=arm64 \

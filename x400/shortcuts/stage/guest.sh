@@ -14,7 +14,7 @@ Type=Application
 Name=One UI
 Comment=Archivos de One UI (DCIM, Download, Documents...), lectura y escritura
 Icon=smartphone
-Exec=dolphin /mnt/oneui
+Exec=xdg-open /mnt/oneui
 Terminal=false
 Categories=Utility;
 EOT
@@ -29,6 +29,10 @@ Terminal=false
 Categories=System;
 EOT
 chmod 755 "$D/oneui.desktop" "$D/volver-a-oneui.desktop"
+APPDIR=$H/.local/share/applications
+mkdir -p "$APPDIR"
+cp -f "$D/oneui.desktop" "$D/volver-a-oneui.desktop" "$APPDIR/"
+[ "$H" != /root ] && chown -R "$(stat -c %u "$H"):$(stat -c %g "$H")" "$APPDIR" 2>/dev/null || true
 P=$H/.local/share/user-places.xbel
 if [ -f "$P" ] && ! grep -q 'file:///mnt/oneui' "$P"; then
   python3 - "$P" <<'EOT'

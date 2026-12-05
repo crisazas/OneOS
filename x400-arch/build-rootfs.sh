@@ -2,31 +2,37 @@
 # linux-x400: reproducible Arch Linux ARM (aarch64) + KDE Plasma 6 + native Mesa 25.0.7 (Zink/Venus) rootfs builder.
 # Outputs a deterministic EROFS image: out/arch-rootfs.erofs (~1.5-2 GB, lz4hc) + package lockfile out/arch-packages.lock.
 # Needs: sudo, qemu-user-static, curl, mkfs.erofs (erofs-utils), tar or bsdtar.
-# Usage: sh x400-arch/build-rootfs.sh [--no-image] [--ext4] [--skip-mesa]
+# Usage: sh x400-arch/build-rootfs.sh [--de kde|cosmic|both] [--no-image] [--ext4] [--skip-mesa]
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 ARCHDIR="$ROOT/x400-arch"
 . "$ARCHDIR/VERSIONS.env"
 
+DE="${X400_DE_BUILD:-kde}"
 NO_IMAGE=0
 USE_EXT4=0
 SKIP_MESA=0
-for arg in "$@"; do
-    case "$arg" in
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --de)        shift; DE="${1:-}" ;;
+        --de=*)      DE="${1#--de=}" ;;
         --no-image)  NO_IMAGE=1 ;;
         --ext4)      USE_EXT4=1 ;;
         --skip-mesa) SKIP_MESA=1 ;;
-        *) echo "unknown option: $arg" >&2; exit 2 ;;
+        *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
+    shift
 done
+case "$DE" in kde|cosmic|both) ;; *) echo "ERROR: --de must be kde, cosmic, or both (got '$DE')" >&2; exit 2 ;; esac
 
 OUT="$ROOT/out"
 CACHE="$OUT/arch-cache"
-R="$OUT/arch-rootfs"
-IMG_EROFS="$OUT/arch-rootfs.erofs"
-IMG_EXT4="$OUT/arch-rootfs.ext4"
-SIZE="${SIZE:-6G}"
+TAG=""; [ "$DE" = cosmic ] && TAG="-cosmic"; [ "$DE" = both ] && TAG="-full"
+R="$OUT/arch${TAG}-rootfs"
+IMG_EROFS="$OUT/arch${TAG}-rootfs.erofs"
+IMG_EXT4="$OUT/arch${TAG}-rootfs.ext4"
+SIZE="${SIZE:-16G}"
 mkdir -p "$OUT" "$CACHE"
 
 command -v qemu-aarch64-static >/dev/null || { echo "ERROR: qemu-aarch64-static not found" >&2; exit 1; }
@@ -137,8 +143,13 @@ sudo chroot "$R" /usr/bin/env LC_ALL=C sh -c '
 '
 
 # 6. Install curated desktop & hardware packages (cleaning pkg cache immediately to minimize peak disk usage)
-PKGS=$(sed 's/#.*//' "$ARCHDIR/PACKAGES" | tr -s ' \t\n' ' ' | sed 's/^ *//; s/ *$//')
-echo "== Installing packages into Arch rootfs"
+case "$DE" in
+    cosmic) PKG_FILES="$ARCHDIR/PACKAGES.cosmic" ;;
+    both)   PKG_FILES="$ARCHDIR/PACKAGES $ARCHDIR/PACKAGES.cosmic" ;;
+    *)      PKG_FILES="$ARCHDIR/PACKAGES" ;;
+esac
+PKGS=$(sed 's/#.*//' $PKG_FILES | tr -s ' \t\n' ' ' | sed 's/^ *//; s/ *$//')
+echo "== Installing packages ($DE) into Arch rootfs"
 sudo chroot "$R" /usr/bin/env LC_ALL=C sh -c "pacman -S --noconfirm --needed --ask=4 $PKGS && rm -rf /var/cache/pacman/pkg/*"
 
 # 7. Build (or reuse cached) and install native mesa-x400 (Mesa 25.0.7 + Venus vtest dma-buf + Zink source fixes)
@@ -205,8 +216,8 @@ if [ -f "$ROOT/x400/input/kwinrc-keyboard" ]; then
 fi
 
 # Record exact installed package lockfile for reproducibility auditing
-sudo chroot "$R" /usr/bin/env LC_ALL=C pacman -Q > "$OUT/arch-packages.lock"
-echo "== Recorded $(wc -l < "$OUT/arch-packages.lock") packages in $OUT/arch-packages.lock"
+sudo chroot "$R" /usr/bin/env LC_ALL=C pacman -Q > "$OUT/arch${TAG}-packages.lock"
+echo "== Recorded $(wc -l < "$OUT/arch${TAG}-packages.lock") packages in $OUT/arch${TAG}-packages.lock"
 
 # Clean caches and restore NetworkManager resolv.conf symlink
 sudo chroot "$R" /usr/bin/env LC_ALL=C sh -c 'rm -rf /var/cache/pacman/pkg/* /tmp/* /var/tmp/*'

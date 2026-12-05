@@ -63,6 +63,20 @@ $CC $COMMON_CF -I"$ROOT/x400/display" -I"$R/usr/include/pipewire-0.3" -I"$R/usr/
     "$ROOT/x400/display/capture.c" "$GEN/zkde-screencast-unstable-v1-protocol.c" \
     -o "$OUT/capture" $COMMON_LD -lpipewire-0.3 -lwayland-client
 
+if [ -f "$WP/stable/xdg-shell/xdg-shell.xml" ] && [ -f "$WP/unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml" ] && [ -f "$WP/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml" ] && [ -f "$R/usr/include/wayland-server-core.h" ]; then
+    echo "== [$DISTRO] building wlhost (direct zero-copy Wayland host for COSMIC / nested compositors)"
+    $WS server-header "$WP/stable/xdg-shell/xdg-shell.xml" "$GEN/xdg-shell-server-protocol.h"
+    $WS private-code  "$WP/stable/xdg-shell/xdg-shell.xml" "$GEN/xdg-shell-protocol.c"
+    $WS server-header "$WP/unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml" "$GEN/linux-dmabuf-unstable-v1-server-protocol.h"
+    $WS private-code  "$WP/unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml" "$GEN/linux-dmabuf-unstable-v1-protocol.c"
+    $WS server-header "$WP/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml" "$GEN/xdg-decoration-unstable-v1-server-protocol.h"
+    $WS private-code  "$WP/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml" "$GEN/xdg-decoration-unstable-v1-protocol.c"
+    $CC $COMMON_CF -I"$ROOT/x400/display" \
+        "$ROOT/x400/display/wlhost.c" \
+        "$GEN/xdg-shell-protocol.c" "$GEN/linux-dmabuf-unstable-v1-protocol.c" "$GEN/xdg-decoration-unstable-v1-protocol.c" \
+        -o "$OUT/wlhost" $COMMON_LD -lwayland-server -lxkbcommon -lm
+fi
+
 echo "== [$DISTRO] building inputd, keys, pend"
 $CC $COMMON_CF -I"$ROOT/x400/display" "$ROOT/x400/display/inputd.c" \
     "$GEN/fake-input-protocol.c" "$GEN/xdg-output-unstable-v1-protocol.c" \

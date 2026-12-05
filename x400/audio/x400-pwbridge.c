@@ -40,6 +40,9 @@ static int sock_connect(struct node *n)
 	strncpy(a.sun_path, n->sock, sizeof a.sun_path - 1);
 	int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 	if (s < 0) return -1;
+	int bufsize = 131072;
+	setsockopt(s, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof bufsize);
+	setsockopt(s, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof bufsize);
 	if (connect(s, (struct sockaddr *)&a, sizeof a) < 0) {
 		fprintf(stderr, "%s: connect %s: %s\n", n->name, n->sock, strerror(errno));
 		close(s);
@@ -129,7 +132,7 @@ static void make(struct node *n, struct pw_core *core, const char *desc, const c
 		PW_KEY_MEDIA_CLASS, n->is_sink ? "Audio/Sink" : "Audio/Source",
 		PW_KEY_MEDIA_TYPE, "Audio",
 		PW_KEY_MEDIA_CATEGORY, n->is_sink ? "Playback" : "Capture",
-		PW_KEY_NODE_LATENCY, "480/48000",
+		PW_KEY_NODE_LATENCY, "512/48000",
 		PW_KEY_AUDIO_CHANNELS, "2",
 		"audio.position", "FL,FR",
 		"node.pause-on-idle", "true",

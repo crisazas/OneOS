@@ -7,4 +7,4 @@ n=0
 while [ $n -lt 60 ] && ! [ -S "$XDG_RUNTIME_DIR/pipewire-0" ]; do n=$((n + 1)); sleep 1; done
 [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] || { echo "no pipewire socket in $XDG_RUNTIME_DIR" >&2; exit 1; }
 sleep 2
-exec $G/x400-pwbridge --dir /tmp > /tmp/x400-pwbridge.log 2>&1
+exec nice -n -10 $G/x400-pwbridge --dir /tmp > /tmp/x400-pwbridge.log 2>&1

@@ -99,6 +99,7 @@ adb_ push "$COM/guest_prepare.sh" "$COM/guest_start.sh" "$ROOT/x400/oneos/persis
          "$COM/session-inner.sh" "$ROOT/out/display/x400-display.dex" "$ROOT/out/display/libx400display.so" \
          "$ROOT/x400/display/display.sh" "$BINS/capture" "$BINS/inputd" "$BINS/keys" "$BINS/pend" \
          "$BINS/x400_kwin_input.so" "$INC/" >/dev/null
+[ -f "$BINS/wlhost" ] && adb_ push "$BINS/wlhost" "$INC/wlhost" >/dev/null
 adb_ push "$TMPENV" "$INC/distro.env" >/dev/null
 rm -f "$TMPENV"
 adb_ push "$VT" "$INC/x400vt" >/dev/null
@@ -147,7 +148,10 @@ for gn in audio camera input radio sensors shortcuts user; do
     gt=$(mktemp -d)
     [ -d "$ROOT/x400/$gn/stage" ] && cp -a "$ROOT/x400/$gn/stage/." "$gt/"
     case "$gn" in
-        audio)   [ -f "$BINS/x400-pwbridge" ] && cp -f "$BINS/x400-pwbridge" "$gt/" ;;
+        audio)
+            [ -f "$BINS/x400-pwbridge" ] && cp -f "$BINS/x400-pwbridge" "$gt/"
+            [ -f "$ROOT/x400/audio/out-android/x400-audiod" ] && cp -f "$ROOT/x400/audio/out-android/x400-audiod" "$gt/"
+            ;;
         camera)  [ -f "$BINS/x400-camsrc" ] && cp -f "$BINS/x400-camsrc" "$gt/" ;;
         sensors) [ -f "$BINS/x400-sensord" ] && cp -f "$BINS/x400-sensord" "$gt/" ;;
         user)    cp -f "$COM/user-setup.sh" "$gt/setup.sh"; chmod 755 "$gt/setup.sh" ;;

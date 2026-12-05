@@ -51,7 +51,15 @@ if [ ! -e "$H/.x400-migrated" ]; then
     : > "$H/.x400-migrated"
 fi
 
-[ -s /tmp/x400/user/password.hash ] && usermod -p "$(cat /tmp/x400/user/password.hash)" "$U" && echo "user: password set"
+if [ -s /tmp/x400/user/password.hash ]; then
+    usermod -p "$(cat /tmp/x400/user/password.hash)" "$U" && echo "user: password set from hash"
+else
+    PASS_CUR=$(awk -F: -v u="$U" '$1==u {print $2}' /etc/shadow 2>/dev/null || echo "")
+    case "$PASS_CUR" in ''|'!'|'*'|'!*' )
+        printf '%s:%s\n' "$U" "${X400_DEFAULT_PASS:-147147}" | chpasswd 2>/dev/null && echo "user: default password set"
+        ;;
+    esac
+fi
 
 cat > /usr/local/bin/x400-glapp <<'EOT'
 #!/bin/sh

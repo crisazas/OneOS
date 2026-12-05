@@ -12,10 +12,28 @@ fi
 [ "$U" != root ] && chmod 666 /tmp/.virgl_test* 2>/dev/null
 as_user() { if [ "$U" = root ]; then "$@"; else setpriv --reuid="$U" --regid="$U" --init-groups "$@"; fi; }
 
-export SHELL=/bin/bash HOME=$UH USER=$U LOGNAME=$U XDG_RUNTIME_DIR=/run/user/$UIDN LANG=C.UTF-8 XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE KDE_FULL_SESSION=true
-export XDG_MENU_PREFIX=plasma-
+DE=${X400_DE:-}
+[ -z "$DE" ] && [ -f /tmp/x400-de ] && DE=$(tr -d ' \r\n' < /tmp/x400-de)
+[ -z "$DE" ] && [ ! -x /usr/bin/kwin_wayland ] && [ -x /usr/bin/cosmic-session ] && DE=cosmic
+[ -z "$DE" ] && DE=kde
+
+LANG_DEF=C.UTF-8
+locale -a 2>/dev/null | grep -qi '^en_US\.utf-\?8$' && LANG_DEF=en_US.UTF-8
+export SHELL=/bin/bash HOME=$UH USER=$U LOGNAME=$U XDG_RUNTIME_DIR=/run/user/$UIDN LANG=${X400_LANG:-$LANG_DEF} XDG_SESSION_TYPE=wayland
 export XKB_DEFAULT_LAYOUT=${X400_KBD_LAYOUT:-es}
-export XDG_DATA_DIRS=/usr/share XDG_CONFIG_DIRS=/etc/xdg KWIN_WAYLAND_NO_PERMISSION_CHECKS=1
+export XDG_DATA_DIRS=/usr/share XDG_CONFIG_DIRS=/etc/xdg
+if [ "$DE" = cosmic ] && [ -x /usr/bin/cosmic-session ] && [ -x /tmp/wlhost ]; then
+  export XDG_CURRENT_DESKTOP=COSMIC XDG_SESSION_DESKTOP=COSMIC
+  export _JAVA_AWT_WM_NONREPARENTING=1 GDK_BACKEND=wayland,x11 MOZ_ENABLE_WAYLAND=1
+  export QT_QPA_PLATFORM="wayland;xcb" QT_AUTO_SCREEN_SCALE_FACTOR=1 QT_ENABLE_HIGHDPI_SCALING=1
+  export DCONF_PROFILE=/usr/share/dconf/profile/cosmic
+  export XCURSOR_THEME=${X400_CURSOR_THEME:-breeze_cursors} XCURSOR_SIZE=${X400_CURSOR_SIZE:-24}
+  export WGPU_BACKEND=${X400_WGPU_BACKEND:-vulkan}
+  unset KDE_FULL_SESSION KDE_SESSION_VERSION XDG_MENU_PREFIX
+else
+  DE=kde
+  export XDG_CURRENT_DESKTOP=KDE KDE_FULL_SESSION=true XDG_MENU_PREFIX=plasma- KWIN_WAYLAND_NO_PERMISSION_CHECKS=1
+fi
 
 # Auto-detect Virtio-GPU Venus Vulkan ICD (Arch uses virtio_icd.aarch64.json, Debian/Ubuntu use virtio_icd.json)
 VICD=${X400_VULKAN_ICD:-}
@@ -109,7 +127,7 @@ cat /tmp/eglprobe.log >> /tmp/gpu-choice.txt 2>/dev/null
 
 export KWIN_COMPOSE=${KWIN_COMPOSE:-O2}
 if [ "${X400_QUICK:-gpu}" = software ] || [ "$GPU_USED" = sw ]; then export QT_QUICK_BACKEND=software; else unset QT_QUICK_BACKEND; fi
-export KDE_SESSION_VERSION=6 KDE_APPLICATIONS_AS_SCOPE=0
+[ "$DE" = kde ] && export KDE_SESSION_VERSION=6 KDE_APPLICATIONS_AS_SCOPE=0
 
 # Auto-detect KDE libexec directory (Arch: /usr/lib, Debian/Ubuntu: /usr/lib/aarch64-linux-gnu/libexec or /usr/libexec)
 L=""
@@ -144,7 +162,7 @@ if [ "${X400_SYSTEMD_USER:-1}" != 0 ] && [ "$U" != root ] && [ -x /usr/lib/syste
   n=0; while [ $n -lt 50 ] && { [ ! -S "$XDG_RUNTIME_DIR/systemd/private" ] || [ ! -S "$XDG_RUNTIME_DIR/bus" ]; }; do sleep 0.1; n=$((n + 1)); done
   if [ -S "$XDG_RUNTIME_DIR/systemd/private" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
     SD_USER=1
-    as_user systemctl --user import-environment PATH HOME USER LOGNAME SHELL LANG XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_CURRENT_DESKTOP KDE_FULL_SESSION KDE_SESSION_VERSION XDG_MENU_PREFIX XDG_DATA_DIRS XDG_CONFIG_DIRS DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS __EGL_VENDOR_LIBRARY_FILENAMES VK_DRIVER_FILES GBM_BACKEND GBM_BACKENDS_PATH HYBRIS_LIBGLESV1 HYBRIS_LIBGLESV2 LIBEGL LIBGLESV2 HYBRIS_LD_LIBRARY_PATH QT_OPENGL QSG_RHI_BACKEND MOZ_ENABLE_WAYLAND 2>/dev/null || true
+    as_user systemctl --user import-environment PATH HOME USER LOGNAME SHELL LANG XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP KDE_FULL_SESSION KDE_SESSION_VERSION XDG_MENU_PREFIX XDG_DATA_DIRS XDG_CONFIG_DIRS DCONF_PROFILE WGPU_BACKEND GDK_BACKEND _JAVA_AWT_WM_NONREPARENTING DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS __EGL_VENDOR_LIBRARY_FILENAMES VK_DRIVER_FILES GBM_BACKEND GBM_BACKENDS_PATH HYBRIS_LIBGLESV1 HYBRIS_LIBGLESV2 LIBEGL LIBGLESV2 HYBRIS_LD_LIBRARY_PATH QT_OPENGL QSG_RHI_BACKEND MOZ_ENABLE_WAYLAND 2>/dev/null || true
     command -v dbus-update-activation-environment >/dev/null && as_user dbus-update-activation-environment --systemd --all 2>/dev/null || true
     as_user systemctl --user start pipewire.service pipewire-pulse.service wireplumber.service > /tmp/pw-systemd.log 2>&1 &
     n=0; while [ $n -lt 30 ] && [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ]; do sleep 0.1; n=$((n + 1)); done
@@ -167,6 +185,117 @@ fi
 grp() { [ -f /tmp/x400/$1/guest.sh ] && { HOME=/root USER=root LOGNAME=root X400_HOME=$UH PATH=/usr/bin:/usr/sbin:/bin:/sbin sh /tmp/x400/$1/guest.sh > /tmp/x400-$1.log 2>&1 & }; }
 grp audio
 grp camera
+
+# COSMIC (System76) direct zero-copy Wayland path: wlhost -> X400Display (no KWin, no PipeWire screencast)
+if [ "$DE" = cosmic ]; then
+  echo "x400: desktop environment = COSMIC (direct zero-copy wlhost -> X400Display)" >> /tmp/gpu-choice.txt
+  rm -f "$XDG_RUNTIME_DIR/wayland-host" "$XDG_RUNTIME_DIR/wayland-host.lock" /tmp/fb/fb.bin /tmp/fb/fb.bin.sock
+  /tmp/wlhost --socket wayland-host --fb /tmp/fb/fb.bin --width 2112 --height 1320 --hz "${X400_HZ:-90}" \
+    --touch /dev/input/event8 --pen /dev/input/event10 --grab > /tmp/wlhost.log 2>&1 &
+  WLHOST_PID=$!
+  n=0; while [ $n -lt 50 ] && [ ! -S "$XDG_RUNTIME_DIR/wayland-host" ]; do sleep 0.1; n=$((n + 1)); done
+  grp sensors
+  grp radio
+  grp shortcuts
+  grp input
+  # Ensure COSMIC maps virtual winit touchscreen/input devices to WINIT-0 (workaround for upstream cosmic-comp #2687/#3351)
+  CC_CFG="$UH/.config/cosmic/com.system76.CosmicComp/v1"
+  mkdir -p "$CC_CFG"
+  if [ ! -f "$CC_CFG/input_default" ]; then
+    printf '(state: Enabled, map_to_output: Some("WINIT-0"))\n' > "$CC_CFG/input_default"
+  fi
+  if [ ! -f "$CC_CFG/input_devices" ]; then
+    printf '{"winit": (state: Enabled, map_to_output: Some("WINIT-0")), "Virtual Winit device": (state: Enabled, map_to_output: Some("WINIT-0"))}\n' > "$CC_CFG/input_devices"
+  fi
+  # Keep pointer cursor visible (avoid upstream cosmic-comp #2602 where typing into cosmic-greeter leaves cursor stuck hidden)
+  if [ ! -f "$CC_CFG/cursor_hide" ]; then
+    printf '(idle_timeout: None, fullscreen_idle_timeout: None, while_typing: false, after_touch: false)\n' > "$CC_CFG/cursor_hide"
+  fi
+  [ "$U" != root ] && chown -R "$UIDN:$UIDN" "$UH/.config/cosmic" 2>/dev/null || true
+
+  # Pre-seed COSMIC output scale (default 150% = 1.5 -> 1408x880 logical) BEFORE cosmic-comp starts,
+  # avoiding a mid-flight cosmic-randr rescale that triggers a cosmic-panel corner_radius protocol error loop.
+  CC_STATE="$UH/.local/state/cosmic-comp"
+  mkdir -p "$CC_STATE"
+  SC="${X400_SCALE:-1.5}"
+  if [ ! -f "$CC_STATE/outputs.ron" ]; then
+    cat > "$CC_STATE/outputs.ron" <<OUTRON
+(
+    config: {
+        [
+            (
+                connector: "WINIT-0",
+                make: "COSMIC",
+                model: "WINIT-0",
+            ),
+        ]: [
+            (
+                mode: ((2112, 1320), Some(60000)),
+                vrr: r#true,
+                scale: ${SC},
+                transform: Flipped180,
+                position: (0, 0),
+                enabled: r#true,
+                xwayland_primary: false,
+            ),
+        ],
+    },
+)
+OUTRON
+    echo "x400: pre-seeded COSMIC outputs.ron at ${SC}x" >> /tmp/gpu-choice.txt
+  fi
+  [ "$U" != root ] && chown -R "$UIDN:$UIDN" "$UH/.local/state" 2>/dev/null || true
+
+  # Start power-profiles-daemon on system D-Bus if installed (COSMIC Settings -> Power profiles backend)
+  if [ -S /run/dbus/system_bus_socket ] && [ -x /usr/lib/power-profiles-daemon ] && ! pidof power-profiles-daemon >/dev/null 2>&1; then
+    /usr/lib/power-profiles-daemon > /tmp/ppd.log 2>&1 &
+  fi
+
+  # Optional COSMIC lockscreen bypass (set X400_NO_LOCKSCREEN=1 to skip cosmic-greeter; enabled by default)
+  COSMIC_PATH="$PATH"
+  if [ "${X400_NO_LOCKSCREEN:-0}" != 0 ]; then
+    mkdir -p /tmp/x400-cosmic-bin
+    printf '#!/bin/sh\nexec sleep 2147483647\n' > /tmp/x400-cosmic-bin/cosmic-greeter
+    chmod 755 /tmp/x400-cosmic-bin/cosmic-greeter
+    COSMIC_PATH="/tmp/x400-cosmic-bin:$PATH"
+  fi
+  # Keep /tmp tmpfs bounded: only write full cosmic-session log when /tmp/x400-debug is set
+  COSMIC_LOG=/dev/null
+  [ -e /tmp/x400-debug ] && COSMIC_LOG=/tmp/cosmic-session.log
+  as_user env PATH="$COSMIC_PATH" WAYLAND_DISPLAY=wayland-host /usr/bin/cosmic-session > "$COSMIC_LOG" 2>&1 &
+  COSMIC_PID=$!
+  # Wait for cosmic-comp's client Wayland socket (wayland-1 / wayland-0) and export it to systemd --user + D-Bus so portals start cleanly
+  (
+    n=0; CWD=""
+    while [ $n -lt 100 ] && [ -z "$CWD" ]; do
+      for s in "$XDG_RUNTIME_DIR"/wayland-[0-9]*; do
+        [ -S "$s" ] && { CWD=$(basename "$s"); break; }
+      done
+      [ -n "$CWD" ] || { sleep 0.1; n=$((n + 1)); }
+    done
+    if [ -n "$CWD" ] && [ "$SD_USER" = 1 ]; then
+      as_user env WAYLAND_DISPLAY="$CWD" systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP DCONF_PROFILE WGPU_BACKEND XCURSOR_THEME XCURSOR_SIZE 2>/dev/null || true
+      command -v dbus-update-activation-environment >/dev/null && as_user env WAYLAND_DISPLAY="$CWD" dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP DCONF_PROFILE WGPU_BACKEND XCURSOR_THEME XCURSOR_SIZE 2>/dev/null || true
+    fi
+    # When cosmic-greeter locks at boot while cosmic-panel initializes, cosmic-panel can hit a corner_radius protocol error
+    # and disappear. Watch for unlock (cosmic-greeter exit) and cleanly respawn cosmic-panel once at 0% CPU.
+    if [ "${X400_NO_LOCKSCREEN:-0}" = 0 ]; then
+      n=0; while [ $n -lt 40 ] && ! pidof cosmic-greeter >/dev/null 2>&1; do sleep 0.25; n=$((n + 1)); done
+      if pidof cosmic-greeter >/dev/null 2>&1; then
+        while pidof cosmic-greeter >/dev/null 2>&1; do sleep 0.5; done
+        sleep 0.5
+        pkill -TERM -x cosmic-panel 2>/dev/null || true
+      fi
+    fi
+  ) &
+  if [ "${RUNSECS:-60}" = 0 ]; then
+    while kill -0 "$COSMIC_PID" 2>/dev/null && kill -0 "$WLHOST_PID" 2>/dev/null; do sleep 5; done
+    echo "== cosmic-session/wlhost ended"; tail -n 25 /tmp/cosmic-session.log /tmp/wlhost.log
+    exit 1
+  fi
+  sleep "${RUNSECS:-60}"
+  exit 0
+fi
 
 # Build KWin command line + LD_PRELOAD list cleanly
 KWIN=kwin_wayland

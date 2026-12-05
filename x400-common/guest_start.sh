@@ -37,7 +37,7 @@ for sig in TERM KILL; do
 done
 [ "$OLD" -gt 0 ] && say "ended $OLD process(es) of an earlier x400 session"
 $BB mount --make-rprivate / || { say "FATAL: could not make the mounts private"; exit 1; }
-[ -x "$R/usr/bin/kwin_wayland" ] || { say "FATAL: $R is not the Linux image (guest_prepare.sh mounts it)"; exit 1; }
+[ -x "$R/usr/bin/kwin_wayland" ] || [ -x "$R/usr/bin/cosmic-comp" ] || { say "FATAL: $R is not the Linux image (guest_prepare.sh mounts it)"; exit 1; }
 
 # Guest virtual filesystems (bounded /tmp and /dev/shm to avoid unbounded tmpfs growth in long sessions)
 mkdir -p "$D/fb" "$D/logs"
@@ -64,6 +64,9 @@ mkdir -p "$R/tmp/fb"; $BB mount --bind "$D/fb" "$R/tmp/fb"
 { [ -e "$STAGE/x400/eds" ] || [ "${X400_NO_EDS:-1}" = 0 ]; } && : > "$R/tmp/x400-eds"
 [ "${X400_PEN_TABLET:-1}" != 0 ] && [ ! -e "$STAGE/x400/no-pen-tablet" ] && : > "$R/tmp/x400-pen-tablet"
 { [ -e "$STAGE/x400/plasma-mobile" ] || [ "${X400_PLASMA_MOBILE:-0}" = 1 ]; } && : > "$R/tmp/x400-plasma-mobile"
+DE_WANT=${X400_DE:-}
+[ -z "$DE_WANT" ] && [ -f "$STAGE/x400/de" ] && DE_WANT=$(tr -d ' \r\n' < "$STAGE/x400/de")
+[ -n "$DE_WANT" ] && printf '%s\n' "$DE_WANT" > "$R/tmp/x400-de"
 [ -f "$STAGE/x400/distro.env" ] && cp "$STAGE/x400/distro.env" "$R/tmp/x400-distro.env"
 
 # Bind optional Mesa 25 sidecar (Ubuntu) or x400 Vulkan layer + optional syncfd shim (Debian/Arch)
@@ -110,7 +113,7 @@ if [ -f "$STAGE/x400/screencast.so" ]; then
     [ -f "$SC" ] && $BB mount --bind "$STAGE/x400/screencast.so" "$SC" && say "screencast.so bound over $SC"
 fi
 
-for f in capture inputd keys pend x400_kwin_input.so x400_kwin_hz.so session-inner.sh cpu-sample.sh; do
+for f in capture wlhost inputd keys pend x400_kwin_input.so x400_kwin_hz.so session-inner.sh cpu-sample.sh; do
     [ -f "$STAGE/x400/$f" ] || continue
     : > "$R/tmp/$f"; $BB mount --bind "$STAGE/x400/$f" "$R/tmp/$f"
 done
@@ -274,5 +277,5 @@ rm -f "$STAGE/data/oneos_rec_stop" 2>/dev/null
   fi ) &
 
 while kill -0 $DESK 2>/dev/null; do sleep 5; done
-for f in kwin.log; do cp "$R/tmp/$f" "$D/logs/$f" 2>/dev/null; done
+for f in kwin.log wlhost.log cosmic-session.log; do [ -f "$R/tmp/$f" ] && cp "$R/tmp/$f" "$D/logs/$f" 2>/dev/null; done
 say "desktop session ended"
