@@ -33,6 +33,9 @@ if [ ! -f "$SRC/mesa-${MESA_VER}/meson.build" ]; then
     echo "== Extracting Mesa ${MESA_VER} into $SRC ..."
     tar -C "$SRC" -xf "$MESA_TAR"
 fi
+# Allow KGSL to enumerate when built with kgsl,msm (HAVE_LIBDRM advertises KHR_display to vulkaninfo)
+sed -i 's/if (instance->vk.enabled_extensions.KHR_display)/if (0 \&\& instance->vk.enabled_extensions.KHR_display)/' \
+    "$SRC/mesa-${MESA_VER}/src/freedreno/vulkan/tu_knl_kgsl.cc"
 
 # Wrapper around host pkg-config so Meson resolves all target .pc files strictly inside $R
 PKGWRAP="$OUT/aarch64-pkg-config"

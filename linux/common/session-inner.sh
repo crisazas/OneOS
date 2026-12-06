@@ -280,6 +280,9 @@ if [ "$DE" = omarchy ]; then
   # First-run theme (Jade Horse + wallpaper symlink so LockView draws & lifts startup cover) and maximized windows default
   as_user /usr/libexec/arch-ipad-first-theme > /tmp/omarchy-first-theme.log 2>&1 || true
   as_user /usr/bin/omarchy-toggle-maximize-windows --apply > /tmp/omarchy-max.log 2>&1 || true
+  if [ "${DISPLAY_AUTO_ROTATE:-1}" = 0 ] && [ -x /usr/bin/omarchy-rotation-lock ]; then
+    as_user /usr/bin/omarchy-rotation-lock on > /dev/null 2>&1 || true
+  fi
   export XDG_CONFIG_DIRS="$UH/.local/state/omarchy/xdg-config:/etc/xdg"
 
   if [ "$GPU_USED" = sw ]; then

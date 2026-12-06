@@ -209,6 +209,8 @@ if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
     else
         say "direct DRM/KMS mode: stopped surfaceflinger (${DISPLAY_DRM_DEV:-/dev/dri/card0} free)"
     fi
+    # Samsung sec_tsp drops to AOT/low-power mode when HWC stops; wake full multitouch digitizer
+    [ -w /sys/class/sec/tsp/enabled ] && echo 2,1 > /sys/class/sec/tsp/enabled 2>/dev/null && say "sec_tsp multitouch enabled (2,1)" || true
 else
     if [ -n "$COMPOSER_SVC" ]; then
         setprop ctl.stop "$COMPOSER_SVC"
@@ -256,10 +258,8 @@ OLD_BL_PATH=""
 OLD_BL_MODE=""
 for bl in /sys/class/backlight/*/brightness; do
     [ -e "$bl" ] || continue
-    OLD_BL_PATH="$bl"
-    OLD_BL_MODE=$($BB stat -c '%a' "$bl" 2>/dev/null || echo "")
+    [ -z "$OLD_BL_PATH" ] && { OLD_BL_PATH="$bl"; OLD_BL_MODE=$($BB stat -c '%a' "$bl" 2>/dev/null || echo ""); }
     chmod 0666 "$bl" 2>/dev/null || true
-    break
 done
 
 # Lift One UI's leftover CPU frequency cap
