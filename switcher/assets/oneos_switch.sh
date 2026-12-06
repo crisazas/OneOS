@@ -1970,7 +1970,7 @@ BT_WHY=""
 BT_FRAG=$(grep -l -s "vendor.samsung.hardware.bluetooth.audio" /vendor/etc/vintf/manifest/*.xml | head -n 1)
 [ -n "$BT_FRAG" ] || BT_FRAG=$(grep -l -s "vendor.samsung.hardware.bluetooth.audio" /vendor/etc/vintf/manifest.xml)
 # Linux desktop guests use BlueZ + PipeWire directly and do not use Android's Bluetooth audio HAL bridge
-[ -f "$STAGE/x400/distro.env" ] && [ -z "${ONEOS_GUEST_BT_AUDIO_BRIDGE:-}" ] && ONEOS_GUEST_BT_AUDIO_BRIDGE=0
+{ [ -f "$STAGE/linux/distro.env" ] || [ -f "$STAGE/x400/distro.env" ]; } && [ -z "${ONEOS_GUEST_BT_AUDIO_BRIDGE:-}" ] && ONEOS_GUEST_BT_AUDIO_BRIDGE=0
 if [ "${ONEOS_GUEST_BT_AUDIO_BRIDGE:-1}" != 1 ]; then
     BT_WHY="off (ONEOS_GUEST_BT_AUDIO_BRIDGE=$ONEOS_GUEST_BT_AUDIO_BRIDGE)"
 elif [ ! -f "$STAGE/oneos_btaudio" ] || [ -L "$STAGE/oneos_btaudio" ]; then
@@ -4514,7 +4514,7 @@ if [ "$RETURN_MAX" -gt 0 ]; then
             # Volume Down held at 17:19:34, the 90 s snapshot's stack dumps took the watcher until 17:20:12 and
             # the owner, seeing nothing happen, held them again). A request is then taken within a second.
             # Skip Android-only dumpsys/debuggerd diag dumps on Linux desktop guests unless ONEOS_LINUX_DIAG=1
-            if [ -n \"\$dname\" ] && { [ ! -f $STAGE/x400/distro.env ] || [ \"${ONEOS_LINUX_DIAG:-0}\" = 1 ]; }; then (
+            if [ -n \"\$dname\" ] && { { [ ! -f $STAGE/linux/distro.env ] && [ ! -f $STAGE/x400/distro.env ]; } || [ \"${ONEOS_LINUX_DIAG:-0}\" = 1 ]; }; then (
                 SFP=\$(pidof surfaceflinger | awk '{print \$1}')
                 if [ -n \"\$SFP\" ]; then
                     D=$STAGE/diag_\$dname; mkdir -p \$D
@@ -4766,7 +4766,7 @@ if [ "$RETURN_MAX" -gt 0 ]; then
                     exec /system/bin/sh $STAGE/return_to_oneui.sh
                 fi
             fi
-            if [ \$home = 1 ] && [ -f $STAGE/x400/distro.env ]; then
+            if [ \$home = 1 ] && { [ -f $STAGE/linux/distro.env ] || [ -f $STAGE/x400/distro.env ]; }; then
                 failed=0; new_failed=0
             else
                 failed=\$(timeout 10 logcat -d -t 500 -b main -s SurfaceFlinger 2>/dev/null | grep -c 'presentOrValidate failed\|executeCommands failed')

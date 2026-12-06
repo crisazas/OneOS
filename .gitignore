@@ -16,21 +16,27 @@ __pycache__/
 # Generated guest manager APK; build with scripts/build-guest-manager.sh.
 switcher/assets/guest_manager.apk
 /out
-x400/test/vk-offscreen
-x400/test/tri_*.h
-x400/display/bin/
-# x400: binaries built by x400/*/build.sh and pushed by x400/oneos/deploy.sh (sources and scripts in stage/ stay tracked)
-x400/audio/out-android/
-x400/audio/stage/x400-aaudio
-x400/audio/stage/x400-audiod
-x400/audio/stage/x400-feed
-x400/audio/stage/x400-pwbridge
-x400/audio/stage/x400-setvol
-x400/audio/stage/x400-snd
-x400/input/stage/keys
-x400/sensors/stage/x400-sensord
-x400/camera/stage/fakesvc
-x400/camera/stage/sensormgr
-x400/camera/stage/x400-camd
-x400/camera/stage/x400-camsrc
-x400/camera/stage/x400-camtest
+linux/test/vk-offscreen
+linux/test/tri_*.h
+linux/display/bin/
+# linux/services: binaries built by linux/services/*/build.sh and pushed by linux/common/deploy.sh (sources and scripts in stage/ stay tracked)
+linux/services/audio/out-android/
+linux/services/audio/stage/x400-aaudio
+linux/services/audio/stage/x400-audiod
+linux/services/audio/stage/x400-feed
+linux/services/audio/stage/x400-pwbridge
+linux/services/audio/stage/x400-setvol
+linux/services/audio/stage/x400-snd
+linux/services/audio/x400-feed
+linux/services/audio/x400-pwbridge
+linux/services/audio/x400-snd
+linux/services/input/stage/keys
+linux/services/sensors/stage/x400-sensord
+linux/services/camera/stage/fakesvc
+linux/services/camera/stage/sensormgr
+linux/services/camera/stage/x400-camd
+linux/services/camera/stage/x400-camsrc
+linux/services/camera/stage/x400-camtest
+linux/services/camera/probe/camprobe
+linux/services/camera/probe/camprobe.out
+linux/services/camera/probe/fakesvc
