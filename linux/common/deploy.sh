@@ -183,8 +183,19 @@ else
     su_ "rm -rf $LSTAGE/mesa25"
 fi
 
-# Optional native libhybris stack (Arch / Omarchy)
-if { [ "$DISTRO" = arch ] || [ "$DISTRO" = omarchy ]; } && [ -f "$ROOT/out/hybris/install/opt/hybris/lib/libEGL_libhybris.so.0" ]; then
+# Optional native Turnip KGSL Vulkan stack (Qualcomm Adreno)
+if [ "${GPU_BACKEND:-}" = turnip ] && [ -f "$ROOT/out/turnip/install/opt/turnip/lib/libvulkan_freedreno.so" ]; then
+    tar -C "$ROOT/out/turnip/install/opt/turnip" -cf /tmp/linux-turnip.tar .
+    adb_ push /tmp/linux-turnip.tar /data/local/tmp/linux-turnip.tar >/dev/null
+    rm -f /tmp/linux-turnip.tar
+    su_ "rm -rf $LSTAGE/turnip && mkdir -p $LSTAGE/turnip && /data/adb/ksu/bin/busybox tar -C $LSTAGE/turnip -xf /data/local/tmp/linux-turnip.tar && rm -f /data/local/tmp/linux-turnip.tar && chown -R 0:0 $LSTAGE/turnip && chmod -R a+rX $LSTAGE/turnip"
+    echo "Mesa Turnip KGSL Vulkan stack staged ($DEVICE)"
+else
+    su_ "rm -rf $LSTAGE/turnip"
+fi
+
+# Optional native libhybris stack (Arch / Omarchy on non-Turnip devices)
+if [ "${GPU_BACKEND:-}" != turnip ] && { [ "$DISTRO" = arch ] || [ "$DISTRO" = omarchy ]; } && [ -f "$ROOT/out/hybris/install/opt/hybris/lib/libEGL_libhybris.so.0" ]; then
     tar -C "$ROOT/out/hybris/install/opt/hybris" --exclude='*.c' --exclude='*.sh' --exclude='gdb.cmd' --exclude='*.py' -cf /tmp/x400-hybris.tar .
     adb_ push /tmp/x400-hybris.tar /data/local/tmp/x400-hybris.tar >/dev/null
     rm -f /tmp/x400-hybris.tar

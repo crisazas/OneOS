@@ -35,7 +35,7 @@ export PATH=/usr/local/bin:/usr/bin:/bin
 export SHELL=/bin/bash HOME=$UH USER=$U LOGNAME=$U XDG_RUNTIME_DIR=/run/user/$UIDN LANG=${X400_LANG:-$LANG_DEF} XDG_SESSION_TYPE=wayland
 export XKB_DEFAULT_LAYOUT=${X400_KBD_LAYOUT:-es}
 export XDG_DATA_DIRS=/usr/share XDG_CONFIG_DIRS=/etc/xdg
-if [ "$DE" = omarchy ] && [ -x /usr/bin/labwc ] && [ -x /tmp/wlhost ]; then
+if [ "$DE" = omarchy ] && [ -x /usr/bin/labwc ] && { [ "${DISPLAY_BACKEND:-wlhost}" = drm ] || [ -x /tmp/wlhost ]; }; then
   export OMARCHY_PATH=/usr/share/omarchy OMARCHY_TOUCH_MODE=1
   export XDG_CURRENT_DESKTOP=labwc XDG_SESSION_DESKTOP=labwc
   export QT_QPA_PLATFORM=wayland QT_QPA_PLATFORMTHEME=gtk3
@@ -111,6 +111,15 @@ zink_env() {
   unset LIBGL_ALWAYS_SOFTWARE EGL_PLATFORM
 }
 
+turnip_env() {
+  unset VK_LAYER_PATH VK_INSTANCE_LAYERS LD_LIBRARY_PATH LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_FILENAMES GBM_BACKEND GBM_BACKENDS_PATH
+  unset HYBRIS_LIBGLESV1 HYBRIS_LIBGLESV2 LIBEGL LIBGLESV2 HYBRIS_LD_LIBRARY_PATH KWIN_PERSISTENT_VBO KWIN_NO_TIMER_QUERY KWIN_DISABLE_VULKAN QT_OPENGL
+  unset LIBGL_ALWAYS_SOFTWARE EGL_PLATFORM
+  export VK_DRIVER_FILES=${GPU_VK_ICD:-/opt/turnip/share/vulkan/icd.d/freedreno_icd.aarch64.json}
+  export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink __GLX_VENDOR_LIBRARY_NAME=mesa
+  export MOZ_ENABLE_WAYLAND=1
+}
+
 sw_env() {
   unset VK_LAYER_PATH VK_INSTANCE_LAYERS LD_LIBRARY_PATH LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_FILENAMES GBM_BACKEND GBM_BACKENDS_PATH __GLX_VENDOR_LIBRARY_NAME
   unset HYBRIS_LIBGLESV1 HYBRIS_LIBGLESV2 LIBEGL LIBGLESV2 HYBRIS_LD_LIBRARY_PATH KWIN_PERSISTENT_VBO KWIN_NO_TIMER_QUERY KWIN_DISABLE_VULKAN QT_OPENGL
@@ -120,10 +129,17 @@ sw_env() {
 GPU_USED=sw
 case "${X400_GPU:-auto}" in
   sw) sw_env ;;
+  turnip) turnip_env; GPU_USED=turnip ;;
   hybris) hybris_env; GPU_USED=hybris ;;
   zink) zink_env; GPU_USED=zink ;;
   *)
-    if [ -e /tmp/x400-hybris ] && [ -f /opt/hybris/lib/libEGL_libhybris.so.0 ]; then
+    if [ -e /tmp/linux-turnip ] && [ -f /opt/turnip/lib/libvulkan_freedreno.so ]; then
+      turnip_env
+      if as_user timeout 10 vulkaninfo --summary > /tmp/vkprobe.log 2>&1 && grep -q -i 'turnip' /tmp/vkprobe.log; then
+        GPU_USED=turnip
+      fi
+    fi
+    if [ "$GPU_USED" = sw ] && [ -e /tmp/x400-hybris ] && [ -f /opt/hybris/lib/libEGL_libhybris.so.0 ]; then
       hybris_env
       as_user env EGL_PLATFORM=null timeout 10 eglinfo -B > /tmp/eglprobe.log 2>&1
       if grep -q -i -E "${GPU_EGL_PROBE_MATCH:-Mali|Adreno}" /tmp/eglprobe.log; then
@@ -212,15 +228,29 @@ grp() { [ -f /tmp/x400/$1/guest.sh ] && { HOME=/root USER=root LOGNAME=root X400
 grp audio
 grp camera
 
-# Omarchy A (labwc + wlroots 0.20 + Quickshell) direct zero-copy Wayland path: wlhost --wl-touch -> X400Display
+# Omarchy A (labwc + wlroots 0.20 + Quickshell): direct DRM/KMS (/dev/dri/card0) OR wlhost zero-copy Wayland path
 if [ "$DE" = omarchy ]; then
-  echo "x400: desktop environment = Omarchy A (labwc + Quickshell, direct zero-copy wlhost --wl-touch -> X400Display)" >> /tmp/gpu-choice.txt
-  rm -f "$XDG_RUNTIME_DIR/wayland-host" "$XDG_RUNTIME_DIR/wayland-host.lock" /tmp/fb/fb.bin /tmp/fb/fb.bin.sock
-  # labwc is event-driven (0 idle commits), so --idle-hz keeps video playback smooth while idle CPU stays near 0%.
-  /tmp/wlhost --socket wayland-host --fb /tmp/fb/fb.bin --width "$DISP_W" --height "$DISP_H" --hz "$DISP_HZ" --idle-hz "$DISP_HZ" --rot "$DISP_ROT" \
-    --wl-touch --touch "$TOUCH_DEV" $PEN_ARG --grab > /tmp/wlhost.log 2>&1 &
-  WLHOST_PID=$!
-  n=0; while [ $n -lt 50 ] && [ ! -S "$XDG_RUNTIME_DIR/wayland-host" ]; do sleep 0.1; n=$((n + 1)); done
+  WLHOST_PID=""
+  SEATD_PID=""
+  if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
+    echo "oneos-linux: desktop environment = Omarchy A (labwc + Quickshell, direct DRM/KMS on ${DISPLAY_DRM_DEV:-/dev/dri/card0}, GPU=$GPU_USED)" >> /tmp/gpu-choice.txt
+    rm -f /run/seatd.sock /tmp/linux-drm-ready
+    if [ -x /usr/bin/seatd ]; then
+      /usr/bin/seatd -u root -g video -l info > /tmp/seatd.log 2>&1 &
+      SEATD_PID=$!
+      n=0; while [ $n -lt 30 ] && [ ! -S /run/seatd.sock ]; do sleep 0.1; n=$((n + 1)); done
+      chmod 666 /run/seatd.sock 2>/dev/null || true
+      export LIBSEAT_BACKEND=seatd SEATD_SOCK=/run/seatd.sock
+    fi
+  else
+    echo "oneos-linux: desktop environment = Omarchy A (labwc + Quickshell, direct zero-copy wlhost --wl-touch -> X400Display)" >> /tmp/gpu-choice.txt
+    rm -f "$XDG_RUNTIME_DIR/wayland-host" "$XDG_RUNTIME_DIR/wayland-host.lock" /tmp/fb/fb.bin /tmp/fb/fb.bin.sock
+    # labwc is event-driven (0 idle commits), so --idle-hz keeps video playback smooth while idle CPU stays near 0%.
+    /tmp/wlhost --socket wayland-host --fb /tmp/fb/fb.bin --width "$DISP_W" --height "$DISP_H" --hz "$DISP_HZ" --idle-hz "$DISP_HZ" --rot "$DISP_ROT" \
+      --wl-touch --touch "$TOUCH_DEV" $PEN_ARG --grab > /tmp/wlhost.log 2>&1 &
+    WLHOST_PID=$!
+    n=0; while [ $n -lt 50 ] && [ ! -S "$XDG_RUNTIME_DIR/wayland-host" ]; do sleep 0.1; n=$((n + 1)); done
+  fi
 
   grp sensors
   grp radio
@@ -244,22 +274,28 @@ if [ "$DE" = omarchy ]; then
 
   if [ "$GPU_USED" = sw ]; then
     export WLR_RENDERER=pixman QT_QUICK_BACKEND=software
+  elif [ "$GPU_USED" = turnip ]; then
+    export WLR_RENDERER=${ONEOS_WLR_RENDERER:-vulkan}
+    unset QT_QUICK_BACKEND LIBGL_ALWAYS_SOFTWARE
+    grep -q 'QT_QUICK_BACKEND=software' /usr/local/bin/qs 2>/dev/null && rm -f /usr/local/bin/qs
   else
     export WLR_RENDERER=gles2
     unset QT_QUICK_BACKEND LIBGL_ALWAYS_SOFTWARE
     grep -q 'QT_QUICK_BACKEND=software' /usr/local/bin/qs 2>/dev/null && rm -f /usr/local/bin/qs
   fi
-  export WLR_BACKENDS=wayland
+  if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
+    export WLR_BACKENDS=drm,libinput
+    export WLR_DRM_DEVICES=${DISPLAY_DRM_DEV:-/dev/dri/card0}
+  else
+    export WLR_BACKENDS=wayland
+  fi
   export WLR_NO_HARDWARE_CURSORS=1
   if [ "${X400_NO_DIRECT_SCANOUT:-0}" = 1 ]; then
     export WLR_SCENE_DISABLE_DIRECT_SCANOUT=1
   else
     unset WLR_SCENE_DISABLE_DIRECT_SCANOUT
   fi
-  # wlroots nested Wayland backend (WL-1) reports refresh=0, causing Qt6's default
-  # vsync animation driver to assume 60 Hz (16.67 ms) and quantize animations to
-  # 45 fps with 3:2 judder on the 90 Hz panel. The simple QElapsedTimer driver
-  # stays locked to wlhost+labwc's true 90 Hz (11.1 ms) frame callbacks.
+  # On nested Wayland (WL-1) refresh=0 causes Qt6 vsync timer quantization; safe for DRM too
   export QSG_USE_SIMPLE_ANIMATION_DRIVER=1
 
   LABWC_LOG=/tmp/labwc.log
@@ -267,7 +303,9 @@ if [ "$DE" = omarchy ]; then
   if [ "$GPU_USED" = hybris ] && [ "${X400_WLR_RGBA:-1}" != 0 ] && [ -f /tmp/x400_wlr_rgba.so ]; then
     LABWC_PRELOAD=/tmp/x400_wlr_rgba.so
   fi
-  if [ -n "$LABWC_PRELOAD" ]; then
+  if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
+    as_user /usr/bin/labwc -m > "$LABWC_LOG" 2>&1 &
+  elif [ -n "$LABWC_PRELOAD" ]; then
     as_user env WAYLAND_DISPLAY=wayland-host LD_PRELOAD="$LABWC_PRELOAD" /usr/bin/labwc -m > "$LABWC_LOG" 2>&1 &
   else
     as_user env WAYLAND_DISPLAY=wayland-host /usr/bin/labwc -m > "$LABWC_LOG" 2>&1 &
@@ -285,13 +323,21 @@ if [ "$DE" = omarchy ]; then
       [ -n "$LWD" ] || { sleep 0.1; n=$((n + 1)); }
     done
     if [ -n "$LWD" ]; then
+      [ "${DISPLAY_BACKEND:-wlhost}" = drm ] && : > /tmp/linux-drm-ready
       if [ "$SD_USER" = 1 ]; then
-        as_user env WAYLAND_DISPLAY="$LWD" systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP OMARCHY_PATH OMARCHY_TOUCH_MODE QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME QT_QUICK_FRAME_SYNCHRONOUS_HOVER_INTERVAL QSG_USE_SIMPLE_ANIMATION_DRIVER 2>/dev/null || true
-        command -v dbus-update-activation-environment >/dev/null && as_user env WAYLAND_DISPLAY="$LWD" dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP OMARCHY_PATH OMARCHY_TOUCH_MODE QSG_USE_SIMPLE_ANIMATION_DRIVER 2>/dev/null || true
+        as_user env WAYLAND_DISPLAY="$LWD" systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP OMARCHY_PATH OMARCHY_TOUCH_MODE QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME QT_QUICK_FRAME_SYNCHRONOUS_HOVER_INTERVAL QSG_USE_SIMPLE_ANIMATION_DRIVER VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER 2>/dev/null || true
+        command -v dbus-update-activation-environment >/dev/null && as_user env WAYLAND_DISPLAY="$LWD" dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP OMARCHY_PATH OMARCHY_TOUCH_MODE QSG_USE_SIMPLE_ANIMATION_DRIVER VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER 2>/dev/null || true
       fi
-      # Apply default display scale (2.0x integer) on WL-1 once output management is up
+      # Apply device display outputs & scale once output management is up
       sleep 0.5
-      as_user env WAYLAND_DISPLAY="$LWD" /usr/local/bin/x400-omarchy-scale > /tmp/x400-omarchy-scale.log 2>&1 || true
+      if [ "${DISPLAY_BACKEND:-wlhost}" = drm ] && command -v wlr-randr >/dev/null; then
+        for dis in ${DISPLAY_DRM_DISABLE:-}; do
+          as_user env WAYLAND_DISPLAY="$LWD" wlr-randr --output "$dis" --off > /dev/null 2>&1 || true
+        done
+        as_user env WAYLAND_DISPLAY="$LWD" wlr-randr --output "${DISPLAY_DRM_OUTPUT:-DSI-1}" --on --scale "${X400_SCALE:-${DISPLAY_SCALE_OMARCHY:-3}}" > /tmp/x400-omarchy-scale.log 2>&1 || true
+      else
+        as_user env WAYLAND_DISPLAY="$LWD" /usr/local/bin/x400-omarchy-scale > /tmp/x400-omarchy-scale.log 2>&1 || true
+      fi
       # Boost compositor + shell scheduler priority and keep zram VM tuning active
       renice -n -10 -p $(pidof labwc 2>/dev/null) >/dev/null 2>&1 || true
       if grep -q zram /proc/swaps 2>/dev/null; then
@@ -315,8 +361,13 @@ if [ "$DE" = omarchy ]; then
   ) &
 
   if [ "${RUNSECS:-60}" = 0 ]; then
-    while kill -0 "$LABWC_PID" 2>/dev/null && kill -0 "$WLHOST_PID" 2>/dev/null; do sleep 5; done
-    echo "== labwc/wlhost ended"; tail -n 30 /tmp/labwc.log /tmp/wlhost.log
+    if [ -n "$WLHOST_PID" ]; then
+      while kill -0 "$LABWC_PID" 2>/dev/null && kill -0 "$WLHOST_PID" 2>/dev/null; do sleep 5; done
+      echo "== labwc/wlhost ended"; tail -n 30 /tmp/labwc.log /tmp/wlhost.log
+    else
+      while kill -0 "$LABWC_PID" 2>/dev/null; do sleep 5; done
+      echo "== labwc (DRM) ended"; tail -n 30 /tmp/labwc.log /tmp/seatd.log
+    fi
     exit 1
   fi
   sleep "${RUNSECS:-60}"

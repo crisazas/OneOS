@@ -87,9 +87,19 @@ if grep -q zram /proc/swaps 2>/dev/null; then
     echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
 fi
 
+# Native Mesa Turnip KGSL stack (Qualcomm Adreno, pure Linux /dev/kgsl-3d0, zero Bionic/hybris)
+USE_TURNIP=0
+if [ "${X400_GPU:-auto}" != zink ] && [ "${X400_GPU:-auto}" != sw ] && [ "${GPU_BACKEND:-}" = turnip ] && [ -f "$LSTAGE/turnip/lib/libvulkan_freedreno.so" ]; then
+    mkdir -p "$R/opt/turnip"
+    $BB mount --bind "$LSTAGE/turnip" "$R/opt/turnip"
+    : > "$R/tmp/linux-turnip"
+    USE_TURNIP=1
+    say "Mesa Turnip KGSL bound at /opt/turnip (direct ${GPU_KGSL_DEV:-/dev/kgsl-3d0})"
+fi
+
 # Native libhybris GPU stack (runs in our already-private mount namespace after --make-rprivate /)
 USE_HYBRIS=0
-if [ "${X400_GPU:-auto}" != zink ] && [ "${X400_GPU:-auto}" != sw ] && [ -f "$LSTAGE/hybris/lib/libEGL_libhybris.so.0" ]; then
+if [ "$USE_TURNIP" = 0 ] && [ "${X400_GPU:-auto}" != zink ] && [ "${X400_GPU:-auto}" != sw ] && [ -f "$LSTAGE/hybris/lib/libEGL_libhybris.so.0" ]; then
     for d in system vendor apex odm; do
         [ -d "/$d" ] || continue
         mkdir -p "$R/$d"
@@ -181,35 +191,49 @@ else
 fi
 say "guest filesystems ready: $(grep -c " $R" /proc/mounts) mounts under $R"
 
-# Restart HWC + start private SurfaceFlinger
+# Display handoff: direct DRM/KMS (/dev/dri/card0) vs private SurfaceFlinger + wlhost
 COMPOSER_SVC=""
 for c in vendor.hwcomposer-3 vendor.qti.hardware.display.composer; do
     [ -n "$(getprop init.svc.$c)" ] && { COMPOSER_SVC=$c; break; }
 done
 [ -n "$COMPOSER_SVC" ] || COMPOSER_SVC=$(getprop | $BB sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[running\]$/\1/p' | $BB grep -m1 -E 'hwcomposer|display\.composer|graphics\.composer')
-if [ -n "$COMPOSER_SVC" ]; then
-    setprop ctl.stop "$COMPOSER_SVC"
-    n=0; while [ $n -lt 30 ] && [ "$(getprop init.svc.$COMPOSER_SVC)" != stopped ]; do n=$((n + 1)); sleep 0.1; done
-    setprop ctl.start "$COMPOSER_SVC"
-    n=0; while [ $n -lt 30 ] && ! service check android.hardware.graphics.composer3.IComposer/default 2>/dev/null | grep -q ': found'; do n=$((n + 1)); sleep 0.1; done
-    say "composer $COMPOSER_SVC restarted ($(getprop init.svc.$COMPOSER_SVC))"
-fi
-setprop ctl.stop surfaceflinger
-n=0; while [ $n -lt 20 ] && pidof surfaceflinger >/dev/null; do kill -9 $(pidof surfaceflinger) 2>/dev/null; n=$((n + 1)); sleep 0.1; done
-/system/bin/surfaceflinger > "$D/logs/surfaceflinger.log" 2>&1 &
-SF_PID=$!
-echo "[Pivoted Root] SurfaceFlinger PID: $SF_PID"
-n=0; while [ $n -lt 50 ] && ! service check SurfaceFlinger 2>/dev/null | grep -q ': found'; do n=$((n + 1)); sleep 0.1; done
-say "surfaceflinger $SF_PID up after $((n))00 ms"
 
-# Venus server (host side) — only needed when NOT using native libhybris
-if [ "$USE_HYBRIS" = 0 ]; then
+if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
+    # Direct DRM/KMS mode: stop SurfaceFlinger and HWC composer so Linux compositor acquires DRM_MASTER on /dev/dri/card0
+    setprop ctl.stop surfaceflinger
+    n=0; while [ $n -lt 20 ] && pidof surfaceflinger >/dev/null; do kill -9 $(pidof surfaceflinger) 2>/dev/null; n=$((n + 1)); sleep 0.1; done
+    if [ -n "$COMPOSER_SVC" ]; then
+        setprop ctl.stop "$COMPOSER_SVC"
+        n=0; while [ $n -lt 30 ] && [ "$(getprop init.svc.$COMPOSER_SVC)" != stopped ]; do n=$((n + 1)); sleep 0.1; done
+        say "direct DRM/KMS mode: stopped surfaceflinger + $COMPOSER_SVC (${DISPLAY_DRM_DEV:-/dev/dri/card0} free)"
+    else
+        say "direct DRM/KMS mode: stopped surfaceflinger (${DISPLAY_DRM_DEV:-/dev/dri/card0} free)"
+    fi
+else
+    if [ -n "$COMPOSER_SVC" ]; then
+        setprop ctl.stop "$COMPOSER_SVC"
+        n=0; while [ $n -lt 30 ] && [ "$(getprop init.svc.$COMPOSER_SVC)" != stopped ]; do n=$((n + 1)); sleep 0.1; done
+        setprop ctl.start "$COMPOSER_SVC"
+        n=0; while [ $n -lt 30 ] && ! service check android.hardware.graphics.composer3.IComposer/default 2>/dev/null | grep -q ': found'; do n=$((n + 1)); sleep 0.1; done
+        say "composer $COMPOSER_SVC restarted ($(getprop init.svc.$COMPOSER_SVC))"
+    fi
+    setprop ctl.stop surfaceflinger
+    n=0; while [ $n -lt 20 ] && pidof surfaceflinger >/dev/null; do kill -9 $(pidof surfaceflinger) 2>/dev/null; n=$((n + 1)); sleep 0.1; done
+    /system/bin/surfaceflinger > "$D/logs/surfaceflinger.log" 2>&1 &
+    SF_PID=$!
+    echo "[Pivoted Root] SurfaceFlinger PID: $SF_PID"
+    n=0; while [ $n -lt 50 ] && ! service check SurfaceFlinger 2>/dev/null | grep -q ': found'; do n=$((n + 1)); sleep 0.1; done
+    say "surfaceflinger $SF_PID up after $((n))00 ms"
+fi
+
+# Venus server (host side) — only needed when NOT using native Turnip or libhybris
+if [ "$USE_TURNIP" = 0 ] && [ "$USE_HYBRIS" = 0 ]; then
     VKR_DMA_HEAP_NODE=${X400_DMA_HEAP:-/dev/dma_heap/system-uncached} VKR_TRACE=${X400_VKR_TRACE:-} ANDROID_EMU_VK_LOADER_PATH=/system/lib64/libvulkan.so VIRGL_LOG_LEVEL=info \
         "$LSTAGE/x400vt" --venus --no-fork --multi-clients --socket-path="$R/tmp/.virgl_test" > "$D/logs/venus.log" 2>&1 &
     say "Venus server $!"
     sleep 1
 else
-    say "Venus server skipped (native libhybris active)"
+    say "Venus server skipped (native GPU backend active: turnip=$USE_TURNIP hybris=$USE_HYBRIS)"
 fi
 
 # Tune VM for 6 GB Linux desktop (reduce aggressive Android zram swap=130 and keep hot dentries/inodes in RAM)
@@ -275,7 +299,7 @@ if [ "$TCAP" != 0 ] && [ -w "/sys/devices/system/cpu/cpufreq/$BIG_POLICY/scaling
     ) &
 fi
 
-rm -f "$D/fb/fb.bin"
+rm -f "$D/fb/fb.bin" "$R/tmp/linux-drm-ready"
 if [ "${X400_SYSTEMD_USER:-1}" != 0 ] && [ -f "$X400_CG/cgroup.procs" ] && [ -x "$R/usr/bin/unshare" ]; then
     (
         # Write 0 (current process) — in POSIX sh $$ inside (...) is the parent PID!
@@ -288,16 +312,26 @@ fi
 DESK=$!
 say "desktop session $DESK"
 
-n=0
-while [ $n -lt 120 ]; do
-    [ -f "$D/fb/fb.bin" ] && [ "$(od -A n -t u8 -j 32 -N 8 "$D/fb/fb.bin" 2>/dev/null | tr -d ' ')" -gt 0 ] 2>/dev/null && break
-    kill -0 $DESK 2>/dev/null || { say "the desktop session ended before its first frame"; break; }
-    sleep 1; n=$((n + 1))
-done
-say "first frame after ${n}s"
-"$LSTAGE/display.sh" "$LSTAGE" "$D/fb/fb.bin" "${DISPLAY_WIDTH:-2112}" "${DISPLAY_HEIGHT:-1320}" --power > "$D/logs/display.log" 2>&1 &
-say "display helper $!"
-sleep 2
+if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
+    n=0
+    while [ $n -lt 60 ]; do
+        [ -e "$R/tmp/linux-drm-ready" ] && break
+        kill -0 $DESK 2>/dev/null || { say "the desktop session ended before DRM compositor came up"; break; }
+        sleep 1; n=$((n + 1))
+    done
+    say "direct DRM/KMS compositor ready after ${n}s"
+else
+    n=0
+    while [ $n -lt 120 ]; do
+        [ -f "$D/fb/fb.bin" ] && [ "$(od -A n -t u8 -j 32 -N 8 "$D/fb/fb.bin" 2>/dev/null | tr -d ' ')" -gt 0 ] 2>/dev/null && break
+        kill -0 $DESK 2>/dev/null || { say "the desktop session ended before its first frame"; break; }
+        sleep 1; n=$((n + 1))
+    done
+    say "first frame after ${n}s"
+    "$LSTAGE/display.sh" "$LSTAGE" "$D/fb/fb.bin" "${DISPLAY_WIDTH:-2112}" "${DISPLAY_HEIGHT:-1320}" --power > "$D/logs/display.log" 2>&1 &
+    say "display helper $!"
+    sleep 2
+fi
 # Stop OneOSBootStatus cleanly via its official stop marker (~0.65 cores + ~158 MB RAM saved)
 touch "$STAGE/data/oneos_bootui/stop" 2>/dev/null && say "signaled OneOSBootStatus stop"
 cp "$R/tmp/gpu-choice.txt" "$D/logs/gpu-choice.txt" 2>/dev/null
@@ -311,6 +345,13 @@ rm -f "$STAGE/data/oneos_rec_stop" 2>/dev/null
       $BB chroot "$R" /usr/bin/env PATH=/usr/bin:/bin XDG_RUNTIME_DIR=/run/user/12000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/12000/bus setpriv --reuid=12000 --regid=12000 --init-groups systemctl --user exit 2>/dev/null || true
       $BB chroot "$R" /usr/bin/env PATH=/usr/bin:/usr/sbin:/bin:/sbin sh /tmp/x400/radio/guest.sh stop > "$D/logs/group-radio-stop.log" 2>&1
       [ -f "$LSTAGE/groups/camera/stop.sh" ] && sh "$LSTAGE/groups/camera/stop.sh" >> "$D/logs/group-radio-stop.log" 2>&1
+      if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
+          # Release DRM_MASTER before return_to_oneui.sh restarts SurfaceFlinger
+          killall -TERM labwc seatd 2>/dev/null || true
+          sleep 0.5
+          killall -KILL labwc seatd 2>/dev/null || true
+          [ -n "$COMPOSER_SVC" ] && setprop ctl.start "$COMPOSER_SVC"
+      fi
       [ -n "${OLD_SWAP:-}" ] && [ -w /proc/sys/vm/swappiness ] && echo "$OLD_SWAP" > /proc/sys/vm/swappiness 2>/dev/null
       [ -n "${OLD_VFS:-}" ] && [ -w /proc/sys/vm/vfs_cache_pressure ] && echo "$OLD_VFS" > /proc/sys/vm/vfs_cache_pressure 2>/dev/null
       [ -n "${OLD_FUSE_MODE:-}" ] && [ -c /dev/fuse ] && chmod "$OLD_FUSE_MODE" /dev/fuse 2>/dev/null || true

@@ -1,14 +1,19 @@
 #!/bin/bash
-# linux-x400: applies SM-X400 display scale (default 2 = 200% integer 2:1 on 2112x1320) on labwc's
-# Wayland output (WL-1) even when wlr-randr reports no discrete mode list for a nested Wayland output,
-# while respecting any scale saved by the user via Super+/ or Settings (~/.local/state/omarchy/monitors/settings).
+# OneOS Linux: applies device-aware display scale on labwc's Wayland/DRM output
+# (reads /tmp/linux-device.env; defaults to SM-X400 2112x1320 @ 2x) while respecting
+# any scale saved by the user via Super+/ or Settings (~/.local/state/omarchy/monitors/settings).
 set -euo pipefail
 command -v wlr-randr >/dev/null || exit 0
+[ -f /tmp/linux-device.env ] && . /tmp/linux-device.env
+
 state=$(wlr-randr 2>/dev/null || true)
-output=$(awk '/^[^[:space:]]/ { print $1; exit }' <<< "$state")
+output="${DISPLAY_DRM_OUTPUT:-}"
+if [[ -z $output ]] || ! grep -q "^${output}[[:space:]]" <<< "$state"; then
+  output=$(awk '/^[^[:space:]]/ { print $1; exit }' <<< "$state")
+fi
 [[ -n $output ]] || exit 0
 
-scale="${X400_SCALE:-2}"
+scale="${X400_SCALE:-${DISPLAY_SCALE_OMARCHY:-2}}"
 settings="${XDG_STATE_HOME:-${HOME:-}/.local/state}/omarchy/monitors/settings"
 if [[ -r $settings ]]; then
   saved=$(awk -F'\t' -v out="$output" '$NF == out { s = $3 } END { print s }' "$settings")
@@ -16,4 +21,9 @@ if [[ -r $settings ]]; then
     scale=$saved
   fi
 fi
-wlr-randr --output "$output" --custom-mode 2112x1320 --scale "$scale"
+
+if [[ "${DISPLAY_BACKEND:-wlhost}" == drm ]]; then
+  wlr-randr --output "$output" --on --scale "$scale"
+else
+  wlr-randr --output "$output" --custom-mode "${DISPLAY_WIDTH:-2112}x${DISPLAY_HEIGHT:-1320}" --scale "$scale"
+fi
