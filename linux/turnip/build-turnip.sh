@@ -93,7 +93,7 @@ rm -rf "$BLD" "$INST"
     -Dplatforms=wayland \
     -Dgallium-drivers= \
     -Dvulkan-drivers=freedreno \
-    -Dfreedreno-kmds=kgsl \
+    -Dfreedreno-kmds=kgsl,msm \
     -Dglx=disabled \
     -Degl=disabled \
     -Dgles1=disabled \

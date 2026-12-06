@@ -235,8 +235,18 @@ if [ "$DE" = omarchy ]; then
   if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
     echo "oneos-linux: desktop environment = Omarchy A (labwc + Quickshell, direct DRM/KMS on ${DISPLAY_DRM_DEV:-/dev/dri/card0}, GPU=$GPU_USED)" >> /tmp/gpu-choice.txt
     rm -f /run/seatd.sock /tmp/linux-drm-ready
+    # Seed minimal udev database for libinput (Android has no systemd-udevd) so touchscreen opens on seat0
+    mkdir -p /run/udev/data
+    if [ -c "$TOUCH_DEV" ]; then
+      TMN=$(stat -c '%t:%T' "$TOUCH_DEV" 2>/dev/null || true)
+      if [ -n "$TMN" ]; then
+        TMAJ=$((0x${TMN%%:*}))
+        TMIN=$((0x${TMN##*:}))
+        printf 'I:1\nE:ID_INPUT=1\nE:ID_INPUT_TOUCHSCREEN=1\nE:ID_SEAT=seat0\n' > "/run/udev/data/c${TMAJ}:${TMIN}"
+      fi
+    fi
     if [ -x /usr/bin/seatd ]; then
-      /usr/bin/seatd -u root -g video -l info > /tmp/seatd.log 2>&1 &
+      SEATD_VTBOUND=0 /usr/bin/seatd -u root -g video -l info > /tmp/seatd.log 2>&1 &
       SEATD_PID=$!
       n=0; while [ $n -lt 30 ] && [ ! -S /run/seatd.sock ]; do sleep 0.1; n=$((n + 1)); done
       chmod 666 /run/seatd.sock 2>/dev/null || true
@@ -275,7 +285,7 @@ if [ "$DE" = omarchy ]; then
   if [ "$GPU_USED" = sw ]; then
     export WLR_RENDERER=pixman QT_QUICK_BACKEND=software
   elif [ "$GPU_USED" = turnip ]; then
-    export WLR_RENDERER=${ONEOS_WLR_RENDERER:-vulkan}
+    export WLR_RENDERER=${ONEOS_WLR_RENDERER:-gles2}
     unset QT_QUICK_BACKEND LIBGL_ALWAYS_SOFTWARE
     grep -q 'QT_QUICK_BACKEND=software' /usr/local/bin/qs 2>/dev/null && rm -f /usr/local/bin/qs
   else
@@ -286,6 +296,7 @@ if [ "$DE" = omarchy ]; then
   if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
     export WLR_BACKENDS=drm,libinput
     export WLR_DRM_DEVICES=${DISPLAY_DRM_DEV:-/dev/dri/card0}
+    export WLR_LIBINPUT_NO_DEVICES=1
   else
     export WLR_BACKENDS=wayland
   fi
@@ -334,7 +345,12 @@ if [ "$DE" = omarchy ]; then
         for dis in ${DISPLAY_DRM_DISABLE:-}; do
           as_user env WAYLAND_DISPLAY="$LWD" wlr-randr --output "$dis" --off > /dev/null 2>&1 || true
         done
-        as_user env WAYLAND_DISPLAY="$LWD" wlr-randr --output "${DISPLAY_DRM_OUTPUT:-DSI-1}" --on --scale "${X400_SCALE:-${DISPLAY_SCALE_OMARCHY:-3}}" > /tmp/x400-omarchy-scale.log 2>&1 || true
+        if [ "${DISPLAY_AUTO_ROTATE:-1}" = 0 ]; then
+          pkill -f arch-ipad-rotation 2>/dev/null || true
+          as_user env WAYLAND_DISPLAY="$LWD" wlr-randr --output "${DISPLAY_DRM_OUTPUT:-DSI-1}" --on --transform normal --scale "${X400_SCALE:-${DISPLAY_SCALE_OMARCHY:-3}}" > /tmp/x400-omarchy-scale.log 2>&1 || true
+        else
+          as_user env WAYLAND_DISPLAY="$LWD" wlr-randr --output "${DISPLAY_DRM_OUTPUT:-DSI-1}" --on --scale "${X400_SCALE:-${DISPLAY_SCALE_OMARCHY:-3}}" > /tmp/x400-omarchy-scale.log 2>&1 || true
+        fi
       else
         as_user env WAYLAND_DISPLAY="$LWD" /usr/local/bin/x400-omarchy-scale > /tmp/x400-omarchy-scale.log 2>&1 || true
       fi
