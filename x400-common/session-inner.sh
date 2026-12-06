@@ -151,6 +151,7 @@ done
 [ -n "$L" ] || L=/usr/lib
 
 mkdir -p "$XDG_RUNTIME_DIR" && chown "$U:$U" "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
 rm -f "$XDG_RUNTIME_DIR"/wayland-x400* /tmp/fb/fb.bin
 
 # Start system D-Bus early (before systemd --user, pipewire, and kwin) so system bus services are available immediately
@@ -275,6 +276,16 @@ if [ "$DE" = omarchy ]; then
       # Ensure 150% default scale is applied on WL-1 once output management is up
       sleep 0.5
       as_user env WAYLAND_DISPLAY="$LWD" /usr/local/bin/x400-omarchy-scale > /tmp/x400-omarchy-scale.log 2>&1 || true
+      # Export Xwayland DISPLAY to systemd --user + D-Bus once X11 socket is created
+      for xs in /tmp/.X11-unix/X[0-9]*; do
+        [ -S "$xs" ] || continue
+        XDISP=":${xs##*/X}"
+        if [ "$SD_USER" = 1 ]; then
+          as_user env DISPLAY="$XDISP" systemctl --user import-environment DISPLAY 2>/dev/null || true
+          command -v dbus-update-activation-environment >/dev/null && as_user env DISPLAY="$XDISP" dbus-update-activation-environment --systemd DISPLAY 2>/dev/null || true
+        fi
+        break
+      done
     fi
   ) &
 

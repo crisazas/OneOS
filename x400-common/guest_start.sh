@@ -91,6 +91,26 @@ if [ "${X400_GPU:-auto}" != zink ] && [ "${X400_GPU:-auto}" != sw ] && [ -f "$ST
     : > "$R/tmp/x400-hybris"
     USE_HYBRIS=1
     say "libhybris native Mali-G68 bound at /opt/hybris (+ /system /vendor /apex /odm)"
+    # Xwayland defaults to desktop GL (-glamor gl), which aborts in libepoxy on GLES-only Mali-G68.
+    # Bind-mount a thin wrapper over /usr/bin/Xwayland that injects -glamor es (Mali GLES 3.2 Glamor
+    # + DRI3 + Present + GLX) for any compositor (labwc, kwin, cosmic-comp) without modifying /usr/bin on disk.
+    if [ -x "$R/usr/bin/Xwayland" ]; then
+        : > "$R/tmp/Xwayland.real"
+        if $BB mount --bind "$R/usr/bin/Xwayland" "$R/tmp/Xwayland.real"; then
+            cat > "$R/tmp/x400-xwayland" <<'XW'
+#!/bin/sh
+if [ "${GBM_BACKEND:-}" = hybris ] && [ "${X400_XWAYLAND_GLAMOR:-es}" != default ]; then
+    case " $* " in
+        *" -glamor "*|*" -shm "*) ;;
+        *) set -- -glamor "${X400_XWAYLAND_GLAMOR:-es}" "$@" ;;
+    esac
+fi
+exec /tmp/Xwayland.real "$@"
+XW
+            chmod 755 "$R/tmp/x400-xwayland"
+            $BB mount --bind "$R/tmp/x400-xwayland" "$R/usr/bin/Xwayland" && say "Xwayland wrapped with -glamor es (Mali GLES 3.2 Glamor + DRI3 + GLX)"
+        fi
+    fi
 fi
 
 # Auto-detect library directory (/usr/lib on Arch, /usr/lib/aarch64-linux-gnu on Debian/Ubuntu)
