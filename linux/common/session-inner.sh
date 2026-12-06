@@ -117,6 +117,7 @@ turnip_env() {
   unset LIBGL_ALWAYS_SOFTWARE EGL_PLATFORM
   export VK_DRIVER_FILES=${GPU_VK_ICD:-/opt/turnip/share/vulkan/icd.d/freedreno_icd.aarch64.json}
   export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink __GLX_VENDOR_LIBRARY_NAME=mesa
+  export QSG_RHI_BACKEND=${ONEOS_QSG_RHI_BACKEND:-vulkan}
   export MOZ_ENABLE_WAYLAND=1
 }
 
@@ -204,7 +205,32 @@ if [ "${X400_SYSTEMD_USER:-1}" != 0 ] && [ "$U" != root ] && [ -x /usr/lib/syste
   n=0; while [ $n -lt 50 ] && { [ ! -S "$XDG_RUNTIME_DIR/systemd/private" ] || [ ! -S "$XDG_RUNTIME_DIR/bus" ]; }; do sleep 0.1; n=$((n + 1)); done
   if [ -S "$XDG_RUNTIME_DIR/systemd/private" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
     SD_USER=1
-    as_user systemctl --user import-environment PATH HOME USER LOGNAME SHELL LANG XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP OMARCHY_PATH OMARCHY_TOUCH_MODE OMARCHY_START_LOCKED QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME QT_QUICK_FRAME_SYNCHRONOUS_HOVER_INTERVAL QSG_NO_DEPTH_BUFFER QSG_NO_STENCIL_BUFFER KDE_FULL_SESSION KDE_SESSION_VERSION XDG_MENU_PREFIX XDG_DATA_DIRS XDG_CONFIG_DIRS DCONF_PROFILE WGPU_BACKEND GDK_BACKEND _JAVA_AWT_WM_NONREPARENTING DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS __EGL_VENDOR_LIBRARY_FILENAMES VK_DRIVER_FILES GBM_BACKEND GBM_BACKENDS_PATH HYBRIS_LIBGLESV1 HYBRIS_LIBGLESV2 LIBEGL LIBGLESV2 HYBRIS_LD_LIBRARY_PATH HYBRIS_NO_SYNC_WAIT QT_OPENGL QSG_RHI_BACKEND MOZ_ENABLE_WAYLAND 2>/dev/null || true
+    # Arch's systemd --user ships dbus-broker.service, which can fail inside Android's cgroup/mount namespace
+    # leaving dbus.socket accepting nothing (Connection refused). Verify the bus actually responds and fall back
+    # to classic dbus-daemon --session on the same $XDG_RUNTIME_DIR/bus path before KWin/Plasma start.
+    BUS_OK=0
+    if command -v dbus-send >/dev/null 2>&1; then
+      as_user dbus-send --session --dest=org.freedesktop.DBus --type=method_call --print-reply /org/freedesktop/DBus org.freedesktop.DBus.GetId >/dev/null 2>&1 && BUS_OK=1
+    elif command -v qdbus6 >/dev/null 2>&1; then
+      as_user qdbus6 >/dev/null 2>&1 && BUS_OK=1
+    else
+      BUS_OK=1
+    fi
+    if [ "$BUS_OK" = 0 ] && command -v dbus-daemon >/dev/null 2>&1; then
+      # Runtime-mask dbus.socket & dbus-broker.service before reloading so later `systemctl --user start pipewire.service`
+      # does not reactivate dbus.socket and unlink/clobber our working /run/user/$UID/bus socket.
+      mkdir -p "$XDG_RUNTIME_DIR/systemd/user"
+      ln -sf /dev/null "$XDG_RUNTIME_DIR/systemd/user/dbus.socket"
+      ln -sf /dev/null "$XDG_RUNTIME_DIR/systemd/user/dbus-broker.service"
+      chown -R "$UIDN:$UIDN" "$XDG_RUNTIME_DIR/systemd/user" 2>/dev/null || true
+      as_user systemctl --user stop dbus.socket dbus-broker.service 2>/dev/null || true
+      as_user systemctl --user daemon-reload 2>/dev/null || true
+      rm -f "$XDG_RUNTIME_DIR/bus"
+      as_user dbus-daemon --session --address=unix:path="$XDG_RUNTIME_DIR/bus" --fork --nopidfile
+      n=0; while [ $n -lt 20 ] && [ ! -S "$XDG_RUNTIME_DIR/bus" ]; do sleep 0.1; n=$((n + 1)); done
+      echo "x400: session D-Bus switched from failed dbus-broker to dbus-daemon" >> /tmp/gpu-choice.txt
+    fi
+    as_user systemctl --user import-environment PATH HOME USER LOGNAME SHELL LANG XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP OMARCHY_PATH OMARCHY_TOUCH_MODE OMARCHY_START_LOCKED QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME QT_QUICK_FRAME_SYNCHRONOUS_HOVER_INTERVAL QSG_NO_DEPTH_BUFFER QSG_NO_STENCIL_BUFFER KDE_FULL_SESSION KDE_SESSION_VERSION XDG_MENU_PREFIX XDG_DATA_DIRS XDG_CONFIG_DIRS DCONF_PROFILE WGPU_BACKEND GDK_BACKEND _JAVA_AWT_WM_NONREPARENTING DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS __EGL_VENDOR_LIBRARY_FILENAMES VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER GBM_BACKEND GBM_BACKENDS_PATH HYBRIS_LIBGLESV1 HYBRIS_LIBGLESV2 LIBEGL LIBGLESV2 HYBRIS_LD_LIBRARY_PATH HYBRIS_NO_SYNC_WAIT QT_OPENGL QSG_RHI_BACKEND MOZ_ENABLE_WAYLAND 2>/dev/null || true
     command -v dbus-update-activation-environment >/dev/null && as_user dbus-update-activation-environment --systemd --all 2>/dev/null || true
     as_user systemctl --user start pipewire.service pipewire-pulse.service wireplumber.service > /tmp/pw-systemd.log 2>&1 &
     n=0; while [ $n -lt 30 ] && [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ]; do sleep 0.1; n=$((n + 1)); done
@@ -550,9 +576,16 @@ if { [ -e /tmp/x400-plasma-mobile ] || [ "${X400_PLASMA_MOBILE:-0}" = 1 ]; } && 
 fi
 [ "$MOBILE" = 1 ] && MOBILE_UNSET="unset QT_QUICK_BACKEND; "
 
+# Scrub stale software-renderer override from kdeglobals whenever hardware GPU is active
+if [ "$GPU_USED" != sw ] && [ -f "$UH/.config/kdeglobals" ]; then
+  sed -i '/^SceneGraphBackend=software$/d' "$UH/.config/kdeglobals" 2>/dev/null || true
+fi
+
 if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
   # Direct DRM/KMS mode for KWin 6 (NoopSession opens /dev/dri/card0 and touchscreen directly)
   mkdir -p /run/udev/data
+  printf 'I:1\nE:ID_SEAT=seat0\n' > /run/udev/data/c226:0
+  printf 'I:1\nE:ID_SEAT=seat0\n' > /run/udev/data/c226:128
   if [ -c "$TOUCH_DEV" ]; then
     chmod 0666 "$TOUCH_DEV" 2>/dev/null || true
     TMN=$(stat -c '%t:%T' "$TOUCH_DEV" 2>/dev/null || true)
@@ -563,6 +596,11 @@ if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
     fi
   fi
   export KWIN_DRM_DEVICES=${DISPLAY_DRM_DEV:-/dev/dri/card0}
+  [ -e /tmp/x400-debug ] && export QT_LOGGING_RULES="kwin_wayland_drm.debug=true;kwin_core.warning=true"
+  if [ -f /tmp/drm_filter_virtual.so ]; then
+    SHIM="${SHIM:+$SHIM:}/tmp/drm_filter_virtual.so"
+    KWIN="env LD_PRELOAD=$SHIM kwin_wayland"
+  fi
   as_user sh -c "${MOBILE_UNSET}exec $KWIN --drm --no-lockscreen --xwayland --socket wayland-x400 > /tmp/kwin.log 2>&1" &
 else
   as_user sh -c "${MOBILE_UNSET}exec $KWIN --virtual --no-lockscreen --width $DISP_W --height $DISP_H --socket wayland-x400 > /tmp/kwin.log 2>&1" &
@@ -570,17 +608,29 @@ fi
 n=0; while [ $n -lt 50 ] && [ ! -S "$XDG_RUNTIME_DIR/wayland-x400" ]; do sleep 0.2; n=$((n + 1)); done
 [ "${DISPLAY_BACKEND:-wlhost}" = drm ] && [ -S "$XDG_RUNTIME_DIR/wayland-x400" ] && : > /tmp/linux-drm-ready
 export WAYLAND_DISPLAY=wayland-x400 QT_QPA_PLATFORM=wayland
+export X400_ROTATE=${X400_ROTATE:-${DISPLAY_AUTO_ROTATE:-1}}
 if [ "$SD_USER" = 1 ]; then
-  as_user systemctl --user import-environment WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP KDE_FULL_SESSION KDE_SESSION_VERSION VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER 2>/dev/null || true
-  command -v dbus-update-activation-environment >/dev/null && as_user dbus-update-activation-environment --systemd WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP KDE_FULL_SESSION KDE_SESSION_VERSION VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER 2>/dev/null || true
+  as_user systemctl --user import-environment WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP KDE_FULL_SESSION KDE_SESSION_VERSION VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER QSG_RHI_BACKEND QT_QUICK_CONTROLS_STYLE QT_QUICK_CONTROLS_MOBILE QT_QPA_PLATFORMTHEME PLASMA_PLATFORM PLASMA_DEFAULT_SHELL XDG_CONFIG_DIRS 2>/dev/null || true
+  command -v dbus-update-activation-environment >/dev/null && as_user dbus-update-activation-environment --systemd WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP KDE_FULL_SESSION KDE_SESSION_VERSION VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER QSG_RHI_BACKEND QT_QUICK_CONTROLS_STYLE QT_QUICK_CONTROLS_MOBILE QT_QPA_PLATFORMTHEME PLASMA_PLATFORM PLASMA_DEFAULT_SHELL XDG_CONFIG_DIRS 2>/dev/null || true
 fi
 
 if [ "${DISPLAY_BACKEND:-wlhost}" = drm ] && command -v kscreen-doctor >/dev/null; then
   sleep 1
+  DRM_OUT=${DISPLAY_DRM_OUTPUT:-DSI-1}
+  DRM_SCALE=${X400_SCALE:-${DISPLAY_SCALE_PLASMA:-${DISPLAY_SCALE_OMARCHY:-3}}}
+  as_user kscreen-doctor -o > /tmp/kscreen.log 2>&1 || true
   for dis in ${DISPLAY_DRM_DISABLE:-}; do
     as_user kscreen-doctor "output.${dis}.disable" > /dev/null 2>&1 || true
   done
-  as_user kscreen-doctor "output.${DISPLAY_DRM_OUTPUT:-DSI-1}.enable" "output.${DISPLAY_DRM_OUTPUT:-DSI-1}.scale.${X400_SCALE:-${DISPLAY_SCALE_OMARCHY:-3}}" > /tmp/hz.log 2>&1 || true
+  # Samsung LTPO AMOLED panels can inherit One UI's 24 Hz idle VRR state across DRM takeover because
+  # the kernel DRM mode already reports 120 Hz. Bounce 60 Hz -> target Hz to send the MIPI DSI VRR command.
+  if [ "$DISP_HZ" -gt 60 ] 2>/dev/null; then
+    as_user kscreen-doctor "output.${DRM_OUT}.enable" "output.${DRM_OUT}.rotation.normal" "output.${DRM_OUT}.scale.${DRM_SCALE}" "output.${DRM_OUT}.mode.${DISP_W}x${DISP_H}@60" > /tmp/hz.log 2>&1 || true
+    sleep 0.3
+    as_user kscreen-doctor "output.${DRM_OUT}.enable" "output.${DRM_OUT}.rotation.normal" "output.${DRM_OUT}.scale.${DRM_SCALE}" "output.${DRM_OUT}.mode.${DISP_W}x${DISP_H}@${DISP_HZ}" >> /tmp/hz.log 2>&1 || true
+  else
+    as_user kscreen-doctor "output.${DRM_OUT}.enable" "output.${DRM_OUT}.rotation.normal" "output.${DRM_OUT}.scale.${DRM_SCALE}" > /tmp/hz.log 2>&1 || true
+  fi
 else
   HZ=$DISP_HZ
   if [ "$HZ" != 60 ] && command -v kscreen-doctor >/dev/null; then
@@ -604,9 +654,10 @@ if [ -n "$IM" ] && [ ! -f "$IM" ]; then
   sed -i '/^InputMethod=/d' /etc/xdg/kwinrc 2>/dev/null; echo "x400: no on-screen keyboard ($IM is not installed)" >> /tmp/gpu-choice.txt
 fi
 
-as_user "$L/kglobalacceld" > /tmp/kga.log 2>&1 &
+[ -x "$L/kglobalacceld" ] && { as_user "$L/kglobalacceld" > /tmp/kga.log 2>&1 & }
 as_user kded6 > /tmp/kded.log 2>&1 &
 [ -x "$L/kactivitymanagerd" ] && { as_user "$L/kactivitymanagerd" > /tmp/kam.log 2>&1 & }
+[ -x "$L/org_kde_powerdevil" ] && { as_user "$L/org_kde_powerdevil" > /tmp/powerdevil.log 2>&1 & }
 sleep 0.5
 if ls "$UH/.cache"/ksycoca6_* >/dev/null 2>&1; then
   as_user kbuildsycoca6 > /tmp/syc.log 2>&1 &
@@ -622,13 +673,13 @@ if [ "$MOBILE" = 1 ]; then
     as_user env -u QT_QUICK_BACKEND -u VK_LAYER_PATH -u VK_INSTANCE_LAYERS -u LD_LIBRARY_PATH -u LIBGL_DRIVERS_PATH -u __EGL_VENDOR_LIBRARY_FILENAMES -u GBM_BACKENDS_PATH -u __GLX_VENDOR_LIBRARY_NAME \
       LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=llvmpipe GALLIUM_DRIVER=llvmpipe QSG_RHI_BACKEND=opengl LP_NUM_THREADS=3 plasmashell > /tmp/plasma.log 2>&1 &
   else
-    as_user env QSG_RHI_BACKEND=opengl LP_NUM_THREADS=3 plasmashell > /tmp/plasma.log 2>&1 &
+    as_user env QSG_RHI_BACKEND=${QSG_RHI_BACKEND:-opengl} LP_NUM_THREADS=3 plasmashell -p org.kde.plasma.mobileshell > /tmp/plasma.log 2>&1 &
   fi
-  if [ -n "$QDBUS" ]; then
+  if [ "$GPU_USED" != turnip ] && [ -n "$QDBUS" ]; then
     ( n=0; while [ $n -lt 10 ]; do sleep 6; n=$((n + 1)); as_user "$QDBUS" org.kde.KWin /Effects org.kde.kwin.Effects.unloadEffect mobiletaskswitcher > /dev/null 2>&1; done ) &
   fi
 else
-  as_user env QSG_RHI_BACKEND=opengl plasmashell > /tmp/plasma.log 2>&1 &
+  as_user env QSG_RHI_BACKEND=${QSG_RHI_BACKEND:-opengl} plasmashell > /tmp/plasma.log 2>&1 &
 fi
 
 sleep 1

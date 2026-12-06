@@ -17,9 +17,16 @@ export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
 for up in /usr/libexec/upowerd /usr/lib/upowerd /usr/lib/aarch64-linux-gnu/upower/upowerd; do
   [ -x "$up" ] && { "$up" > /tmp/upowerd.log 2>&1 & break; }
 done
-# --rotate: the display helper, capture and inputd follow KWin's output rotation (x400/display/ROTATION.md); X400_ROTATE=0 turns it off
-if [ "${X400_ROTATE:-1}" = 1 ]; then
-  exec $G/x400-sensord --rotate --hook $G/x400-rotate-hook > /tmp/sensord.log 2>&1
+[ -f /tmp/linux-device.env ] && . /tmp/linux-device.env
+# --rotate: the display helper, capture and inputd follow KWin's output rotation (x400/display/ROTATION.md);
+# DISPLAY_AUTO_ROTATE=0 / X400_ROTATE=0 disables our tablet rotation hook so Plasma Mobile / KScreen owns orientation.
+ROT=${X400_ROTATE:-${DISPLAY_AUTO_ROTATE:-1}}
+AX_ARGS=""
+[ -n "${SENSOR_AXES:-}" ] && AX_ARGS="--axes $SENSOR_AXES"
+if [ "$ROT" = 1 ]; then
+  exec $G/x400-sensord $AX_ARGS --rotate --hook $G/x400-rotate-hook > /tmp/sensord.log 2>&1
+elif [ -n "$AX_ARGS" ]; then
+  exec $G/x400-sensord $AX_ARGS > /tmp/sensord.log 2>&1
 else
-  exec $G/x400-sensord > /tmp/sensord.log 2>&1
+  echo "x400-sensord: skipped (DISPLAY_AUTO_ROTATE=0 and SENSOR_AXES unset)" > /tmp/sensord.log
 fi

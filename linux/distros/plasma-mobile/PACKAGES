@@ -26,6 +26,7 @@ xorg-xwayland
 kwin
 plasma-workspace
 plasma-mobile
+powerdevil
 plasma-keyboard
 plasma-nm
 plasma-pa

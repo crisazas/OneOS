@@ -153,7 +153,7 @@ if [ -f "$LSTAGE/screencast.so" ]; then
     [ -f "$SC" ] && $BB mount --bind "$LSTAGE/screencast.so" "$SC" && say "screencast.so bound over $SC"
 fi
 
-for f in capture wlhost inputd keys pend x400_kwin_input.so x400_kwin_hz.so x400_wlr_rgba.so session-inner.sh cpu-sample.sh; do
+for f in capture wlhost inputd keys pend x400_kwin_input.so x400_kwin_hz.so x400_wlr_rgba.so drm_filter_virtual.so session-inner.sh cpu-sample.sh; do
     [ -f "$LSTAGE/$f" ] || continue
     : > "$R/tmp/$f"; $BB mount --bind "$LSTAGE/$f" "$R/tmp/$f"
 done

@@ -3,7 +3,8 @@
 # (freedreno Vulkan ICD with KGSL KMD) into out/turnip/install/opt/turnip against out/omarchy-rootfs.
 set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-R="${TURNIP_SYSROOT:-$ROOT/out/omarchy-rootfs}"
+R="${TURNIP_SYSROOT:-$ROOT/out/plasma-mobile-rootfs}"
+[ -d "$R/usr/include" ] || R="$ROOT/out/omarchy-rootfs"
 [ -d "$R/usr/include" ] || R="$ROOT/out/arch-rootfs"
 CACHE="$ROOT/out/arch-cache"
 OUT="$ROOT/out/turnip"
@@ -43,7 +44,13 @@ root = Path(sys.argv[1])
 p1 = root / "src/freedreno/vulkan/tu_device.cc"
 s1 = p1.read_text()
 if ".EXT_physical_device_drm = !is_kgsl(device->instance)," in s1:
-    p1.write_text(s1.replace(".EXT_physical_device_drm = !is_kgsl(device->instance),", ".EXT_physical_device_drm = true,", 1))
+    s1 = s1.replace(".EXT_physical_device_drm = !is_kgsl(device->instance),", ".EXT_physical_device_drm = true,", 1)
+# Samsung KGSL kernels reject IOCTL_KGSL_READ_CALIBRATED_TIMESTAMPS (VK_ERROR_OUT_OF_HOST_MEMORY every frame in Zink/KWin)
+if ".KHR_calibrated_timestamps = device->info->props.has_persistent_counter," in s1:
+    s1 = s1.replace(".KHR_calibrated_timestamps = device->info->props.has_persistent_counter,", ".KHR_calibrated_timestamps = device->info->props.has_persistent_counter && !is_kgsl(device->instance),", 1)
+if ".EXT_calibrated_timestamps = device->info->props.has_persistent_counter," in s1:
+    s1 = s1.replace(".EXT_calibrated_timestamps = device->info->props.has_persistent_counter,", ".EXT_calibrated_timestamps = device->info->props.has_persistent_counter && !is_kgsl(device->instance),", 1)
+p1.write_text(s1)
 p2 = root / "src/freedreno/vulkan/tu_knl_kgsl.cc"
 s2 = p2.read_text()
 if "#include <sys/sysmacros.h>" not in s2:
