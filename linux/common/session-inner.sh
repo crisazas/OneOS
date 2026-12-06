@@ -540,33 +540,59 @@ fi
 [ -f /tmp/x400-kwin-perf ] && { export KWIN_LOG_PERFORMANCE_DATA=1; cd /tmp; }
 
 MOBILE=0
-if [ -e /tmp/x400-plasma-mobile ] && [ -d /usr/share/plasma/shells/org.kde.plasma.mobileshell ]; then
+if { [ -e /tmp/x400-plasma-mobile ] || [ "${X400_PLASMA_MOBILE:-0}" = 1 ]; } && [ -d /usr/share/plasma/shells/org.kde.plasma.mobileshell ]; then
   MOBILE=1
   export QT_QUICK_CONTROLS_STYLE=org.kde.breeze QT_QUICK_CONTROLS_MOBILE=true QT_ENABLE_GLYPH_CACHE_WORKAROUND=1 PLASMA_INTEGRATION_USE_PORTAL=1 \
          PLASMA_PLATFORM=phone:handset QT_QPA_PLATFORMTHEME=KDE PLASMA_DEFAULT_SHELL=org.kde.plasma.mobileshell XDG_CONFIG_DIRS=$UH/.config/plasma-mobile:/etc/xdg
   mkdir -p "$UH/.config/plasma-mobile" && chown "$U:$U" "$UH/.config/plasma-mobile"
   as_user env QT_QPA_PLATFORM=offscreen plasma-mobile-envmanager --apply-settings > /tmp/envmanager.log 2>&1
-  echo "x400: Plasma Mobile shell" >> /tmp/gpu-choice.txt
+  echo "oneos-linux: Plasma Mobile shell" >> /tmp/gpu-choice.txt
 fi
 [ "$MOBILE" = 1 ] && MOBILE_UNSET="unset QT_QUICK_BACKEND; "
-as_user sh -c "${MOBILE_UNSET}exec $KWIN --virtual --no-lockscreen --width $DISP_W --height $DISP_H --socket wayland-x400 > /tmp/kwin.log 2>&1" &
+
+if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
+  # Direct DRM/KMS mode for KWin 6 (NoopSession opens /dev/dri/card0 and touchscreen directly)
+  mkdir -p /run/udev/data
+  if [ -c "$TOUCH_DEV" ]; then
+    chmod 0666 "$TOUCH_DEV" 2>/dev/null || true
+    TMN=$(stat -c '%t:%T' "$TOUCH_DEV" 2>/dev/null || true)
+    if [ -n "$TMN" ]; then
+      TMAJ=$((0x${TMN%%:*}))
+      TMIN=$((0x${TMN##*:}))
+      printf 'I:1\nE:ID_INPUT=1\nE:ID_INPUT_TOUCHSCREEN=1\nE:ID_SEAT=seat0\n' > "/run/udev/data/c${TMAJ}:${TMIN}"
+    fi
+  fi
+  export KWIN_DRM_DEVICES=${DISPLAY_DRM_DEV:-/dev/dri/card0}
+  as_user sh -c "${MOBILE_UNSET}exec $KWIN --drm --no-lockscreen --xwayland --socket wayland-x400 > /tmp/kwin.log 2>&1" &
+else
+  as_user sh -c "${MOBILE_UNSET}exec $KWIN --virtual --no-lockscreen --width $DISP_W --height $DISP_H --socket wayland-x400 > /tmp/kwin.log 2>&1" &
+fi
 n=0; while [ $n -lt 50 ] && [ ! -S "$XDG_RUNTIME_DIR/wayland-x400" ]; do sleep 0.2; n=$((n + 1)); done
+[ "${DISPLAY_BACKEND:-wlhost}" = drm ] && [ -S "$XDG_RUNTIME_DIR/wayland-x400" ] && : > /tmp/linux-drm-ready
 export WAYLAND_DISPLAY=wayland-x400 QT_QPA_PLATFORM=wayland
 if [ "$SD_USER" = 1 ]; then
-  as_user systemctl --user import-environment WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP KDE_FULL_SESSION KDE_SESSION_VERSION 2>/dev/null || true
-  command -v dbus-update-activation-environment >/dev/null && as_user dbus-update-activation-environment --systemd WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP KDE_FULL_SESSION KDE_SESSION_VERSION 2>/dev/null || true
+  as_user systemctl --user import-environment WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP KDE_FULL_SESSION KDE_SESSION_VERSION VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER 2>/dev/null || true
+  command -v dbus-update-activation-environment >/dev/null && as_user dbus-update-activation-environment --systemd WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP KDE_FULL_SESSION KDE_SESSION_VERSION VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER 2>/dev/null || true
 fi
 
-HZ=$DISP_HZ
-if [ "$HZ" != 60 ] && command -v kscreen-doctor >/dev/null; then
-  HZ_LO=$((HZ - 1))
-  n=0; while [ $n -lt 10 ]; do
-    as_user kscreen-doctor -o 2>/dev/null | grep -a -q -E "${DISP_W}x${DISP_H}@($HZ|${HZ_LO}\.9)" || as_user kscreen-doctor output.1.addCustomMode.${DISP_W}.${DISP_H}.${HZ}000.full > /dev/null 2>&1
-    as_user kscreen-doctor output.1.mode.${DISP_W}x${DISP_H}@$HZ > /tmp/hz.log 2>&1
-    as_user kscreen-doctor -o 2>/dev/null | grep -a -E 'Modes' | grep -a -q -E "${DISP_W}x${DISP_H}@($HZ|${HZ_LO}\.9)[.0-9]*[^ ]*\*" && break
-    n=$((n + 1)); sleep 0.5
+if [ "${DISPLAY_BACKEND:-wlhost}" = drm ] && command -v kscreen-doctor >/dev/null; then
+  sleep 1
+  for dis in ${DISPLAY_DRM_DISABLE:-}; do
+    as_user kscreen-doctor "output.${dis}.disable" > /dev/null 2>&1 || true
   done
-  echo "x400: output mode $(as_user kscreen-doctor -o 2>/dev/null | grep -a Modes | grep -a -o '[0-9x]*@[0-9.]*[^ ]*[*]' | head -1) after $n retries" >> /tmp/gpu-choice.txt
+  as_user kscreen-doctor "output.${DISPLAY_DRM_OUTPUT:-DSI-1}.enable" "output.${DISPLAY_DRM_OUTPUT:-DSI-1}.scale.${X400_SCALE:-${DISPLAY_SCALE_OMARCHY:-3}}" > /tmp/hz.log 2>&1 || true
+else
+  HZ=$DISP_HZ
+  if [ "$HZ" != 60 ] && command -v kscreen-doctor >/dev/null; then
+    HZ_LO=$((HZ - 1))
+    n=0; while [ $n -lt 10 ]; do
+      as_user kscreen-doctor -o 2>/dev/null | grep -a -q -E "${DISP_W}x${DISP_H}@($HZ|${HZ_LO}\.9)" || as_user kscreen-doctor output.1.addCustomMode.${DISP_W}.${DISP_H}.${HZ}000.full > /dev/null 2>&1
+      as_user kscreen-doctor output.1.mode.${DISP_W}x${DISP_H}@$HZ > /tmp/hz.log 2>&1
+      as_user kscreen-doctor -o 2>/dev/null | grep -a -E 'Modes' | grep -a -q -E "${DISP_W}x${DISP_H}@($HZ|${HZ_LO}\.9)[.0-9]*[^ ]*\*" && break
+      n=$((n + 1)); sleep 0.5
+    done
+    echo "x400: output mode $(as_user kscreen-doctor -o 2>/dev/null | grep -a Modes | grep -a -o '[0-9x]*@[0-9.]*[^ ]*[*]' | head -1) after $n retries" >> /tmp/gpu-choice.txt
+  fi
 fi
 
 grp sensors
@@ -606,10 +632,14 @@ else
 fi
 
 sleep 1
-/tmp/inputd --touch "$TOUCH_DEV" --pen $([ "$PEND" = 1 ] || [ "$DEV_HAS_PEN" != 1 ] && echo none || echo "$PEN_DEV") --rot "$DISP_ROT" --size "${DISP_W}x${DISP_H}" --grab > /tmp/inputd.log 2>&1 &
-grp input
-sleep 1
-X400_MAXFR=${X400_MAXFR:-zero} PIPEWIRE_DEBUG=${PWDBG:-1} /tmp/capture /tmp/fb/fb.bin > /tmp/capture.log 2>&1 &
+if [ "${DISPLAY_BACKEND:-wlhost}" != drm ]; then
+  /tmp/inputd --touch "$TOUCH_DEV" --pen $([ "$PEND" = 1 ] || [ "$DEV_HAS_PEN" != 1 ] && echo none || echo "$PEN_DEV") --rot "$DISP_ROT" --size "${DISP_W}x${DISP_H}" --grab > /tmp/inputd.log 2>&1 &
+  grp input
+  sleep 1
+  X400_MAXFR=${X400_MAXFR:-zero} PIPEWIRE_DEBUG=${PWDBG:-1} /tmp/capture /tmp/fb/fb.bin > /tmp/capture.log 2>&1 &
+else
+  grp input
+fi
 
 if [ "${RUNSECS:-60}" = 0 ]; then
   while kill -0 $(pidof kwin_wayland | cut -d' ' -f1) 2>/dev/null; do sleep 5; done

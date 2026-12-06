@@ -9,9 +9,10 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 case "$DISTRO" in
     ubuntu)  R=${2:-$ROOT/out/rootfs-plasma} ;;
     debian)  R=${2:-$ROOT/out/debian-rootfs} ;;
-    arch)    R=${2:-$ROOT/out/arch-rootfs} ;;
-    omarchy) R=${2:-$ROOT/out/omarchy-rootfs} ;;
-    *)       echo "unknown distro: $DISTRO (expected ubuntu, debian, arch, or omarchy)" >&2; exit 2 ;;
+    arch)          R=${2:-$ROOT/out/arch-rootfs} ;;
+    omarchy)       R=${2:-$ROOT/out/omarchy-rootfs} ;;
+    plasma-mobile) R=${2:-$ROOT/out/plasma-mobile-rootfs} ;;
+    *)             echo "unknown distro: $DISTRO (expected ubuntu, debian, arch, omarchy, or plasma-mobile)" >&2; exit 2 ;;
 esac
 [ -d "$R/usr/include" ] || { echo "ERROR: rootfs $R not found (build it first)" >&2; exit 1; }
 

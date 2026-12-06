@@ -82,6 +82,18 @@ X400_LIBDIR=/usr/lib
 X400_MAXFR=90
 X400_NEED_SYNCFD_SHIM=0"
         ;;
+    plasma-mobile)
+        IMG="$ROOT/out/plasma-mobile-rootfs.ext4"; [ -f "$IMG" ] || IMG="$ROOT/out/plasma-mobile-rootfs.erofs"
+        BINS="$ROOT/out/plasma-mobile/bins"
+        VIRTIO_SO=""
+        USE_MESA25=0
+        DISTRO_ENV="X400_DISTRO=plasma-mobile
+X400_DE=kde
+X400_PLASMA_MOBILE=1
+X400_LIBDIR=/usr/lib
+X400_MAXFR=120
+X400_NEED_SYNCFD_SHIM=0"
+        ;;
     *) echo "unknown distro: $DISTRO" >&2; exit 2 ;;
 esac
 
