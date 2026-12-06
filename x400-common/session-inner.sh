@@ -253,11 +253,12 @@ if [ "$DE" = omarchy ]; then
     LABWC_PRELOAD=/tmp/x400_wlr_rgba.so
   fi
   if [ -n "$LABWC_PRELOAD" ]; then
-    nice -n -10 as_user env WAYLAND_DISPLAY=wayland-host LD_PRELOAD="$LABWC_PRELOAD" /usr/bin/labwc -m > "$LABWC_LOG" 2>&1 &
+    as_user env WAYLAND_DISPLAY=wayland-host LD_PRELOAD="$LABWC_PRELOAD" /usr/bin/labwc -m > "$LABWC_LOG" 2>&1 &
   else
-    nice -n -10 as_user env WAYLAND_DISPLAY=wayland-host /usr/bin/labwc -m > "$LABWC_LOG" 2>&1 &
+    as_user env WAYLAND_DISPLAY=wayland-host /usr/bin/labwc -m > "$LABWC_LOG" 2>&1 &
   fi
   LABWC_PID=$!
+  renice -n -10 "$LABWC_PID" >/dev/null 2>&1 || true
 
   # Wait for labwc's Wayland socket (wayland-0 / wayland-1) and export to systemd --user + D-Bus
   (
