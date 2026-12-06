@@ -69,8 +69,8 @@ sudo chroot "$R" /usr/bin/env LC_ALL=C sh -c '
     pacman-key --populate archlinuxarm
     sed -i "s/^CheckSpace/#CheckSpace/" /etc/pacman.conf
     grep -q "^DisableSandbox" /etc/pacman.conf || sed -i "/^\[options\]/a DisableSandbox" /etc/pacman.conf
-    for p in linux-aarch64 linux-firmware linux-firmware-whence; do
-        pacman -Q "$p" >/dev/null 2>&1 && pacman -Rdd --noconfirm "$p" || true
+    for p in $(pacman -Qq | grep -E "^(linux-aarch64|linux-firmware)" || true); do
+        pacman -Rdd --noconfirm "$p" || true
     done
     pacman -Syu --noconfirm
 '
@@ -101,6 +101,17 @@ if [ -f "$ROOT/linux/services/input/kwinrc-keyboard" ]; then
     if [ -n "$KD" ]; then
         grep -v '^#' "$ROOT/linux/services/input/kwinrc-keyboard" | sed "s|^InputMethod=.*|InputMethod=${KD#$R}|" | sudo tee "$R/etc/xdg/kwinrc" >/dev/null
     fi
+fi
+
+# Mobile Firefox UI (postmarketOS mobile-config-firefox: compact touch UI + 360dp phone layout)
+if [ -d "$R/usr/lib/firefox" ] && [ -n "${MCF_URL:-}" ]; then
+    MCF_DIR="$CACHE/mobile-config-firefox"
+    if [ ! -d "$MCF_DIR/.git" ]; then
+        echo "== Cloning mobile-config-firefox..."
+        git clone --depth 1 "$MCF_URL" "$MCF_DIR"
+    fi
+    echo "== Installing mobile-config-firefox into $R/usr/lib/firefox"
+    sudo make -C "$MCF_DIR" DESTDIR="$R" FIREFOX_DIR=/usr/lib/firefox install
 fi
 
 # Locale & hostname
