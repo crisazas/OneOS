@@ -271,6 +271,10 @@ pkill -9 -f org.lineageos 2>/dev/null || true
 oneos_boot_event "Stopping guest zygote"
 pkill -9 -x zygote64 2>/dev/null || true
 kill -9 $(pidof surfaceflinger) 2>/dev/null || true
+# Release DRM_MASTER cleanly if a direct-DRM Linux compositor (e.g. labwc/seatd) was holding /dev/dri/card0
+kill -TERM $(pidof labwc kwin_wayland cosmic-comp seatd qs quickshell) 2>/dev/null || true
+sleep 0.3
+kill -9 $(pidof labwc kwin_wayland cosmic-comp seatd qs quickshell) 2>/dev/null || true
 # The heat cap (oneos_switch.sh) is stopped (its loop names system_server, so
 # the pkill above may have done it already) before the CPU policies get their
 # full clock back, for One UI's SSRM to set its own.

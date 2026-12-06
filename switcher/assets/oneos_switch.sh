@@ -4801,7 +4801,7 @@ if [ "$RETURN_MAX" -gt 0 ]; then
             # (11-19 report 24e2628b, A17 on One UI 9.5: returned at 150 s, 1 s after SystemUI and the setup
             # wizard started, the boot animation already gone and the activator's dismissal not yet logged).
             if pidof com.android.systemui >/dev/null; then sui=\$((sui + 10)); else sui=0; fi
-            if [ \$t -ge $RETURN_BLACK ] && { ! pidof surfaceflinger >/dev/null || [ \$new_failed -gt 100 ] || { [ \$home = 0 ] && [ -z \"\$ba\" ] && { [ \$sui = 0 ] || [ \$sui -ge 60 ]; } && { [ \$wm = 0 ] || [ \$wmseen -ge 120 ]; }; }; }; then
+            if [ \$t -ge $RETURN_BLACK ] && { { ! pidof surfaceflinger >/dev/null && ! pidof labwc >/dev/null && ! pidof kwin_wayland >/dev/null && ! pidof cosmic-comp >/dev/null; } || [ \$new_failed -gt 100 ] || { [ \$home = 0 ] && [ -z \"\$ba\" ] && { [ \$sui = 0 ] || [ \$sui -ge 60 ]; } && { [ \$wm = 0 ] || [ \$wmseen -ge 120 ]; }; }; }; then
                 echo \"\$(date) black screen after \${t}s (surfaceflinger: \$(pidof surfaceflinger), bootanimation: \$(pidof bootanimation), new failed frames: \$new_failed), returning to One UI\"
                 exec /system/bin/sh $STAGE/return_to_oneui.sh
             fi
