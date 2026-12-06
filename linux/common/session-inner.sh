@@ -288,7 +288,8 @@ if [ "$DE" = omarchy ]; then
   if [ "$GPU_USED" = sw ]; then
     export WLR_RENDERER=pixman QT_QUICK_BACKEND=software
   elif [ "$GPU_USED" = turnip ]; then
-    export WLR_RENDERER=${ONEOS_WLR_RENDERER:-gles2}
+    export WLR_RENDERER=${ONEOS_WLR_RENDERER:-vulkan}
+    export QSG_RHI_BACKEND=vulkan
     unset QT_QUICK_BACKEND LIBGL_ALWAYS_SOFTWARE
     grep -q 'QT_QUICK_BACKEND=software' /usr/local/bin/qs 2>/dev/null && rm -f /usr/local/bin/qs
   else

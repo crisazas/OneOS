@@ -34,8 +34,30 @@ if [ ! -f "$SRC/mesa-${MESA_VER}/meson.build" ]; then
     tar -C "$SRC" -xf "$MESA_TAR"
 fi
 # Allow KGSL to enumerate when built with kgsl,msm (HAVE_LIBDRM advertises KHR_display to vulkaninfo)
-sed -i 's/if (instance->vk.enabled_extensions.KHR_display)/if (0 \&\& instance->vk.enabled_extensions.KHR_display)/' \
-    "$SRC/mesa-${MESA_VER}/src/freedreno/vulkan/tu_knl_kgsl.cc"
+# and expose VK_EXT_physical_device_drm (/dev/dri/card0 + renderD128) so wlroots WLR_RENDERER=vulkan
+# matches msm_drm KMS directly to Turnip KGSL without Zink in the compositor.
+python3 - "$SRC/mesa-${MESA_VER}" <<'PY'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+p1 = root / "src/freedreno/vulkan/tu_device.cc"
+s1 = p1.read_text()
+if ".EXT_physical_device_drm = !is_kgsl(device->instance)," in s1:
+    p1.write_text(s1.replace(".EXT_physical_device_drm = !is_kgsl(device->instance),", ".EXT_physical_device_drm = true,", 1))
+p2 = root / "src/freedreno/vulkan/tu_knl_kgsl.cc"
+s2 = p2.read_text()
+if "#include <sys/sysmacros.h>" not in s2:
+    s2 = s2.replace("#include <sys/mman.h>", "#include <sys/mman.h>\n#include <sys/stat.h>\n#include <sys/sysmacros.h>", 1)
+if "if (instance->vk.enabled_extensions.KHR_display)" in s2:
+    s2 = s2.replace("if (instance->vk.enabled_extensions.KHR_display)", "if (0 && instance->vk.enabled_extensions.KHR_display)", 1)
+if 'stat("/dev/dri/card0"' not in s2:
+    s2 = s2.replace(
+        "VkResult result = VK_ERROR_INITIALIZATION_FAILED;",
+        'VkResult result = VK_ERROR_INITIALIZATION_FAILED;\n   { struct stat st; if (stat("/dev/dri/card0", &st) == 0) { device->has_master = true; device->master_major = major(st.st_rdev); device->master_minor = minor(st.st_rdev); } if (stat("/dev/dri/renderD128", &st) == 0) { device->has_local = true; device->local_major = major(st.st_rdev); device->local_minor = minor(st.st_rdev); } }',
+        1,
+    )
+p2.write_text(s2)
+PY
 
 # Wrapper around host pkg-config so Meson resolves all target .pc files strictly inside $R
 PKGWRAP="$OUT/aarch64-pkg-config"
