@@ -186,7 +186,8 @@ rm -f "$XDG_RUNTIME_DIR"/wayland-x400* /tmp/fb/fb.bin
 if [ -f /tmp/x400/sensors/system-bus.conf ] && [ ! -S /run/dbus/system_bus_socket ] && command -v dbus-daemon >/dev/null; then
   mkdir -p /run/dbus /run/x400-dbus-activation /etc/polkit-1/rules.d
   cp /usr/share/dbus-1/system-services/org.freedesktop.PackageKit.service \
-     /usr/share/dbus-1/system-services/org.freedesktop.PolicyKit1.service /run/x400-dbus-activation/ 2>/dev/null || true
+     /usr/share/dbus-1/system-services/org.freedesktop.PolicyKit1.service \
+     /usr/share/dbus-1/system-services/org.kde.powerdevil.*.service /run/x400-dbus-activation/ 2>/dev/null || true
   printf '%s\n' '// x400: the desktop user has sudo without a password; there is no authentication agent in this session' \
     'polkit.addRule(function(action, subject) { if (subject.user == "x400") return polkit.Result.YES; });' > /etc/polkit-1/rules.d/49-x400.rules
   chmod 644 /etc/polkit-1/rules.d/49-x400.rules
@@ -610,8 +611,8 @@ n=0; while [ $n -lt 50 ] && [ ! -S "$XDG_RUNTIME_DIR/wayland-x400" ]; do sleep 0
 export WAYLAND_DISPLAY=wayland-x400 QT_QPA_PLATFORM=wayland
 export X400_ROTATE=${X400_ROTATE:-${DISPLAY_AUTO_ROTATE:-1}}
 if [ "$SD_USER" = 1 ]; then
-  as_user systemctl --user import-environment WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP KDE_FULL_SESSION KDE_SESSION_VERSION VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER QSG_RHI_BACKEND QT_QUICK_CONTROLS_STYLE QT_QUICK_CONTROLS_MOBILE QT_QPA_PLATFORMTHEME PLASMA_PLATFORM PLASMA_DEFAULT_SHELL XDG_CONFIG_DIRS 2>/dev/null || true
-  command -v dbus-update-activation-environment >/dev/null && as_user dbus-update-activation-environment --systemd WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP KDE_FULL_SESSION KDE_SESSION_VERSION VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER QSG_RHI_BACKEND QT_QUICK_CONTROLS_STYLE QT_QUICK_CONTROLS_MOBILE QT_QPA_PLATFORMTHEME PLASMA_PLATFORM PLASMA_DEFAULT_SHELL XDG_CONFIG_DIRS 2>/dev/null || true
+  as_user systemctl --user import-environment WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_MENU_PREFIX KDE_FULL_SESSION KDE_SESSION_VERSION VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER QSG_RHI_BACKEND QT_QUICK_CONTROLS_STYLE QT_QUICK_CONTROLS_MOBILE QT_QPA_PLATFORMTHEME PLASMA_PLATFORM PLASMA_DEFAULT_SHELL XDG_CONFIG_DIRS 2>/dev/null || true
+  command -v dbus-update-activation-environment >/dev/null && as_user dbus-update-activation-environment --systemd WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_MENU_PREFIX KDE_FULL_SESSION KDE_SESSION_VERSION VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER QSG_RHI_BACKEND QT_QUICK_CONTROLS_STYLE QT_QUICK_CONTROLS_MOBILE QT_QPA_PLATFORMTHEME PLASMA_PLATFORM PLASMA_DEFAULT_SHELL XDG_CONFIG_DIRS 2>/dev/null || true
 fi
 
 if [ "${DISPLAY_BACKEND:-wlhost}" = drm ] && command -v kscreen-doctor >/dev/null; then

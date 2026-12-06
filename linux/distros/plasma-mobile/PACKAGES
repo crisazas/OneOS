@@ -26,13 +26,21 @@ xorg-xwayland
 kwin
 plasma-workspace
 plasma-mobile
+plasma-settings
 powerdevil
+bluedevil
+kscreenlocker
 plasma-keyboard
 plasma-nm
 plasma-pa
 kscreen
 kactivitymanagerd
 kde-cli-tools
+kio-extras
+kdegraphics-thumbnailers
+ffmpegthumbs
+xdg-user-dirs
+ocean-sound-theme
 qt6-tools
 breeze
 breeze-icons
@@ -40,10 +48,21 @@ noto-fonts
 noto-fonts-emoji
 ttf-dejavu
 
-# Mobile apps
+# Mobile apps (official KDE Plasma Mobile Kirigami suite + core tools)
 qmlkonsole
 dolphin
 firefox
+kclock
+kalk
+kweather
+koko
+krecorder
+plasma-camera
+marknote
+elisa
+ark
+discover
+plasma-systemmonitor
 
 # Audio / Power / Network / Bluetooth / Sensors
 pipewire

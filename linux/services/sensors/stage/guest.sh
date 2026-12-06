@@ -4,7 +4,9 @@ G=/tmp/x400/sensors
 ACT=/run/x400-dbus-activation
 mkdir -p /run/dbus "$ACT"
 rm -f "$ACT"/*.service
-cp /usr/share/dbus-1/system-services/org.freedesktop.PackageKit.service /usr/share/dbus-1/system-services/org.freedesktop.PolicyKit1.service "$ACT/" 2>/dev/null || true
+cp /usr/share/dbus-1/system-services/org.freedesktop.PackageKit.service \
+   /usr/share/dbus-1/system-services/org.freedesktop.PolicyKit1.service \
+   /usr/share/dbus-1/system-services/org.kde.powerdevil.*.service "$ACT/" 2>/dev/null || true
 # polkit has no agent here to ask anyone: the desktop user already has sudo without a password (x400/user/stage/setup.sh), so it may do what polkit guards (pkexec, Discover installing, KSystemLog's launcher)
 mkdir -p /etc/polkit-1/rules.d
 printf '%s\n' '// x400: the desktop user has sudo without a password; there is no authentication agent in this session' 'polkit.addRule(function(action, subject) { if (subject.user == "x400") return polkit.Result.YES; });' > /etc/polkit-1/rules.d/49-x400.rules
