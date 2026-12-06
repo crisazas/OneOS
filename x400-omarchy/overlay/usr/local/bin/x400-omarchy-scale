@@ -1,14 +1,14 @@
 #!/bin/bash
-# linux-x400: applies SM-X400 display scale (default 1.5 = 150%) on labwc's Wayland output (WL-1)
-# even when wlr-randr reports no discrete mode list for a nested Wayland output, while respecting
-# any scale saved by the user via Super+/ or Settings (~/.local/state/omarchy/monitors/settings).
+# linux-x400: applies SM-X400 display scale (default 2 = 200% integer 2:1 on 2112x1320) on labwc's
+# Wayland output (WL-1) even when wlr-randr reports no discrete mode list for a nested Wayland output,
+# while respecting any scale saved by the user via Super+/ or Settings (~/.local/state/omarchy/monitors/settings).
 set -euo pipefail
 command -v wlr-randr >/dev/null || exit 0
 state=$(wlr-randr 2>/dev/null || true)
 output=$(awk '/^[^[:space:]]/ { print $1; exit }' <<< "$state")
 [[ -n $output ]] || exit 0
 
-scale="${X400_SCALE:-1.5}"
+scale="${X400_SCALE:-2}"
 settings="${XDG_STATE_HOME:-${HOME:-}/.local/state}/omarchy/monitors/settings"
 if [[ -r $settings ]]; then
   saved=$(awk -F'\t' -v out="$output" '$NF == out { s = $3 } END { print s }' "$settings")

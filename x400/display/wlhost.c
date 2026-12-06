@@ -248,27 +248,34 @@ static uint32_t last_input_ms = 0;
 static int idle_hz = 30;
 static int touch_via_pointer = 1; /* cosmic-comp winit drops wl_touch; pointer mode gives instant 1-finger tap/drag + 2-finger scroll */
 
-/* ---- Exynos Mali-G68 touch-boost (lifts GPU min_clock one step during active input, zero idle drain) ---- */
+/* ---- Exynos Mali-G68 + Cortex-A78 big-core touch-boost (zero idle drain) ---- */
 static int gpu_boost_fd = -1;
-static int gpu_boosted = 0;
-static int gpu_boost_khz = 351000;
+static int cpu_boost_fd = -1;
+static int input_boosted = 0;
+static int gpu_boost_khz = 455000;
 static int gpu_base_khz = 221000;
+static int cpu_boost_khz = 1536000;
+static int cpu_base_khz = 533000;
 static struct wl_event_source *gpu_boost_timer = NULL;
 
-static void gpu_set_min_khz(int khz)
+static void sysfs_write_khz(int fd, int khz)
 {
-    if (gpu_boost_fd < 0) return;
+    if (fd < 0) return;
     char buf[32];
     int n = snprintf(buf, sizeof buf, "%d\n", khz);
-    if (n > 0) (void)pwrite(gpu_boost_fd, buf, (size_t)n, 0);
+    if (n > 0) {
+        ssize_t r = pwrite(fd, buf, (size_t)n, 0);
+        (void)r;
+    }
 }
 
 static int on_gpu_boost_timeout(void *data)
 {
     (void)data;
-    if (gpu_boosted) {
-        gpu_set_min_khz(gpu_base_khz);
-        gpu_boosted = 0;
+    if (input_boosted) {
+        sysfs_write_khz(gpu_boost_fd, gpu_base_khz);
+        sysfs_write_khz(cpu_boost_fd, cpu_base_khz);
+        input_boosted = 0;
     }
     return 0;
 }
@@ -276,17 +283,32 @@ static int on_gpu_boost_timeout(void *data)
 static void gpu_boost_init(void)
 {
     const char *en = getenv("X400_GPU_BOOST");
-    if (en && en[0] == '0') return;
-    const char *khz = getenv("X400_GPU_BOOST_KHZ");
-    if (khz && atoi(khz) >= 221000) gpu_boost_khz = atoi(khz);
-    gpu_boost_fd = open("/sys/kernel/gpu/gpu_min_clock", O_RDWR | O_CLOEXEC);
-    if (gpu_boost_fd >= 0) {
-        char buf[32] = {0};
-        if (pread(gpu_boost_fd, buf, sizeof(buf) - 1, 0) > 0 && atoi(buf) > 0)
-            gpu_base_khz = atoi(buf);
+    if (!(en && en[0] == '0')) {
+        const char *khz = getenv("X400_GPU_BOOST_KHZ");
+        if (khz && atoi(khz) >= 221000) gpu_boost_khz = atoi(khz);
+        gpu_boost_fd = open("/sys/kernel/gpu/gpu_min_clock", O_RDWR | O_CLOEXEC);
+        if (gpu_boost_fd >= 0) {
+            char buf[32] = {0};
+            if (pread(gpu_boost_fd, buf, sizeof(buf) - 1, 0) > 0 && atoi(buf) > 0)
+                gpu_base_khz = atoi(buf);
+        }
+    }
+    const char *cen = getenv("X400_CPU_BOOST");
+    if (!(cen && cen[0] == '0')) {
+        const char *ckhz = getenv("X400_CPU_BOOST_KHZ");
+        if (ckhz && atoi(ckhz) >= 533000) cpu_boost_khz = atoi(ckhz);
+        cpu_boost_fd = open("/sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq", O_RDWR | O_CLOEXEC);
+        if (cpu_boost_fd >= 0) {
+            char buf[32] = {0};
+            if (pread(cpu_boost_fd, buf, sizeof(buf) - 1, 0) > 0 && atoi(buf) > 0)
+                cpu_base_khz = atoi(buf);
+        }
+    }
+    if (gpu_boost_fd >= 0 || cpu_boost_fd >= 0) {
         gpu_boost_timer = wl_event_loop_add_timer(ev_loop, on_gpu_boost_timeout, NULL);
-        fprintf(stderr, "wlhost: GPU touch-boost enabled (%d -> %d kHz during input, 1.5s hold)\n",
-                gpu_base_khz, gpu_boost_khz);
+        fprintf(stderr, "wlhost: touch-boost enabled (GPU %d->%d kHz, A78 %d->%d kHz, 1.5s hold)\n",
+                gpu_base_khz, gpu_boost_fd >= 0 ? gpu_boost_khz : 0,
+                cpu_base_khz, cpu_boost_fd >= 0 ? cpu_boost_khz : 0);
     }
 }
 
@@ -295,10 +317,11 @@ static void note_input(void)
     uint32_t t = now_ms();
     int was_idle = (t - last_input_ms) >= 2500;
     last_input_ms = t;
-    if (gpu_boost_fd >= 0 && gpu_boost_timer) {
-        if (!gpu_boosted) {
-            gpu_set_min_khz(gpu_boost_khz);
-            gpu_boosted = 1;
+    if (gpu_boost_timer) {
+        if (!input_boosted) {
+            sysfs_write_khz(gpu_boost_fd, gpu_boost_khz);
+            sysfs_write_khz(cpu_boost_fd, cpu_boost_khz);
+            input_boosted = 1;
         }
         wl_event_source_timer_update(gpu_boost_timer, 1500);
     }
@@ -1524,8 +1547,12 @@ int main(int argc, char **argv)
             sock_name, W, H, HZ, idle_hz, touch_via_pointer ? "wl_pointer" : "wl_touch", fb_path);
     wl_display_run(wl_dpy);
 
-    if (gpu_boosted) gpu_set_min_khz(gpu_base_khz);
+    if (input_boosted) {
+        sysfs_write_khz(gpu_boost_fd, gpu_base_khz);
+        sysfs_write_khz(cpu_boost_fd, cpu_base_khz);
+    }
     if (gpu_boost_fd >= 0) close(gpu_boost_fd);
+    if (cpu_boost_fd >= 0) close(cpu_boost_fd);
     drop_client();
     if (ev_touch.fd >= 0) close(ev_touch.fd);
     if (ev_pen.fd >= 0) close(ev_pen.fd);

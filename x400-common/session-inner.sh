@@ -240,7 +240,11 @@ if [ "$DE" = omarchy ]; then
   fi
   export WLR_BACKENDS=wayland
   export WLR_NO_HARDWARE_CURSORS=1
-  export WLR_SCENE_DISABLE_DIRECT_SCANOUT=1
+  if [ "${X400_NO_DIRECT_SCANOUT:-0}" = 1 ]; then
+    export WLR_SCENE_DISABLE_DIRECT_SCANOUT=1
+  else
+    unset WLR_SCENE_DISABLE_DIRECT_SCANOUT
+  fi
   # wlroots nested Wayland backend (WL-1) reports refresh=0, causing Qt6's default
   # vsync animation driver to assume 60 Hz (16.67 ms) and quantize animations to
   # 45 fps with 3:2 judder on the 90 Hz panel. The simple QElapsedTimer driver
@@ -274,9 +278,15 @@ if [ "$DE" = omarchy ]; then
         as_user env WAYLAND_DISPLAY="$LWD" systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP OMARCHY_PATH OMARCHY_TOUCH_MODE QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME QT_QUICK_FRAME_SYNCHRONOUS_HOVER_INTERVAL QSG_USE_SIMPLE_ANIMATION_DRIVER 2>/dev/null || true
         command -v dbus-update-activation-environment >/dev/null && as_user env WAYLAND_DISPLAY="$LWD" dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP OMARCHY_PATH OMARCHY_TOUCH_MODE QSG_USE_SIMPLE_ANIMATION_DRIVER 2>/dev/null || true
       fi
-      # Ensure 150% default scale is applied on WL-1 once output management is up
+      # Apply default display scale (2.0x integer) on WL-1 once output management is up
       sleep 0.5
       as_user env WAYLAND_DISPLAY="$LWD" /usr/local/bin/x400-omarchy-scale > /tmp/x400-omarchy-scale.log 2>&1 || true
+      # Boost compositor + shell scheduler priority and keep zram VM tuning active
+      renice -n -10 -p $(pidof labwc 2>/dev/null) >/dev/null 2>&1 || true
+      if grep -q zram /proc/swaps 2>/dev/null; then
+        echo 100 > /proc/sys/vm/swappiness 2>/dev/null || true
+        echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
+      fi
       # Export Xwayland DISPLAY to systemd --user + D-Bus once X11 socket is created
       for xs in /tmp/.X11-unix/X[0-9]*; do
         [ -S "$xs" ] || continue
@@ -287,6 +297,9 @@ if [ "$DE" = omarchy ]; then
         fi
         break
       done
+      # Once Quickshell is running, boost its priority as well
+      sleep 2
+      renice -n -10 -p $(pidof qs 2>/dev/null) >/dev/null 2>&1 || true
     fi
   ) &
 
