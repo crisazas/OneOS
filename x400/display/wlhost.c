@@ -1027,6 +1027,171 @@ static int screen_is_off(void)
     return screen_off_cached;
 }
 
+/* ---- Bottom-edge swapped gesture (Omarchy): short swipe -> Launcher (live follow), long swipe -> Overview ---- */
+enum bs_state_t { BS_IDLE = 0, BS_ARMED, BS_ACTIVE };
+static int bs_enabled = 1;       /* opt-out: X400_BOTTOM_SWIPE_SWAP=0 */
+static enum bs_state_t bs_state = BS_IDLE;
+static int bs_slot = -1;
+static double bs_x0 = 0.0, bs_y0 = 0.0;
+static double bs_last_y = 0.0, bs_vel = 0.0; /* px/ms upward */
+static uint32_t bs_last_t = 0;
+static int bs_sock = -1;
+static double bs_last_p = -1.0;
+static char bs_rdir[256] = "";
+
+static void bs_init(void)
+{
+    const char *en = getenv("X400_BOTTOM_SWIPE_SWAP");
+    if (en && en[0] == '0') bs_enabled = 0;
+    const char *rd = getenv("XDG_RUNTIME_DIR");
+    if (rd && rd[0]) snprintf(bs_rdir, sizeof bs_rdir, "%s", rd);
+    if (bs_enabled && !touch_via_pointer && bs_rdir[0]) {
+        fprintf(stderr, "wlhost: bottom-swipe swapped enabled (short->launcher, long>=29%%->overview, dir=%s)\n", bs_rdir);
+    }
+}
+
+static int bs_file_exists(const char *name)
+{
+    if (!bs_rdir[0]) return 0;
+    char p[320];
+    snprintf(p, sizeof p, "%s/%s", bs_rdir, name);
+    return access(p, F_OK) == 0;
+}
+
+static int bs_overlay_open(void)
+{
+    return bs_file_exists("omarchy-control-center-open") ||
+           bs_file_exists("omarchy-notification-center-open") ||
+           bs_file_exists("omarchy-launcher-open") ||
+           bs_file_exists("omarchy-lock-open") ||
+           bs_file_exists("omarchy-overview-open");
+}
+
+static void bs_send_line(const char *line)
+{
+    if (bs_sock < 0) return;
+    size_t len = strlen(line);
+    (void)send(bs_sock, line, len, MSG_NOSIGNAL);
+}
+
+static void bs_connect_sock(void)
+{
+    if (bs_sock >= 0 || !bs_rdir[0]) return;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof sa.sun_path, "%s/omarchy-launcher-follow.sock", bs_rdir);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0 || errno == EINPROGRESS) {
+        bs_sock = fd;
+        bs_last_p = -1.0;
+    } else {
+        close(fd);
+    }
+}
+
+static void bs_close_sock(void)
+{
+    if (bs_sock >= 0) {
+        close(bs_sock);
+        bs_sock = -1;
+    }
+    bs_last_p = -1.0;
+}
+
+static void bs_try_arm(int slot, double x, double y, uint32_t t)
+{
+    if (!bs_enabled || !bs_rdir[0]) return;
+    if (y < (double)H - 44.0) return;
+    if (!bs_file_exists("omarchy-launcher-follow.sock")) return;
+    if (bs_overlay_open()) return;
+    bs_state = BS_ARMED;
+    bs_slot = slot;
+    bs_x0 = x;
+    bs_y0 = y;
+    bs_last_y = y;
+    bs_last_t = t;
+    bs_vel = 0.0;
+}
+
+static void bs_update_vel(double y, uint32_t t)
+{
+    if (t > bs_last_t) {
+        double v = (bs_last_y - y) / (double)(t - bs_last_t);
+        bs_vel = bs_vel * 0.5 + v * 0.5;
+    }
+    bs_last_y = y;
+    bs_last_t = t;
+}
+
+/* Returns: 1 = committed upward swipe, -1 = disarmed (horizontal/downward), 0 = still armed */
+static int bs_check_commit(double x, double y, uint32_t t)
+{
+    bs_update_vel(y, t);
+    double dy = bs_y0 - y;
+    double dx = fabs(x - bs_x0);
+    if (dx > 36.0 && dx > dy) return -1;
+    if (dy >= 24.0 && dy > dx * 1.15) return 1;
+    return 0;
+}
+
+static void bs_motion(double x, double y, uint32_t t)
+{
+    (void)x;
+    bs_update_vel(y, t);
+    bs_connect_sock();
+    if (bs_sock < 0) return;
+    double dy = bs_y0 - y;
+    double frac = dy / (double)(H > 0 ? H : 1320);
+    double p;
+    if (frac < 0.29) {
+        /* Short swipe zone: Launcher follows finger smoothly up to 1.0 by ~18% height */
+        p = (frac - 0.02) / 0.16;
+    } else {
+        /* Long swipe zone (>= 29%): Launcher recedes so user clearly sees Overview threshold */
+        p = 1.0 - (frac - 0.29) / 0.09;
+    }
+    if (p < 0.0) p = 0.0;
+    if (p > 1.0) p = 1.0;
+    if (bs_last_p < 0.0 || fabs(p - bs_last_p) >= 0.008 ||
+        (p == 0.0 && bs_last_p != 0.0) || (p == 1.0 && bs_last_p != 1.0)) {
+        char buf[32];
+        snprintf(buf, sizeof buf, "p %.3f\n", p);
+        bs_send_line(buf);
+        bs_last_p = p;
+    }
+}
+
+static void bs_abort(void)
+{
+    if (bs_state == BS_ACTIVE) {
+        bs_send_line("end 0\n");
+        bs_close_sock();
+    }
+    bs_state = BS_IDLE;
+    bs_slot = -1;
+}
+
+static void bs_finish(void)
+{
+    double dy = bs_y0 - bs_last_y;
+    double frac = dy / (double)(H > 0 ? H : 1320);
+    if (frac >= 0.29) {
+        /* Long swipe -> Multitasking (Overview) */
+        bs_send_line("overview\n");
+    } else if (frac >= 0.06 || (dy >= 40.0 && bs_vel >= 0.40)) {
+        /* Short swipe -> App Launcher */
+        bs_send_line("end 1\n");
+    } else {
+        /* Cancelled / dragged back to bottom edge */
+        bs_send_line("end 0\n");
+    }
+    bs_close_sock();
+    bs_state = BS_IDLE;
+    bs_slot = -1;
+}
+
 static int on_touch_ev(int fd, uint32_t mask, void *data)
 {
     (void)mask; (void)data;
@@ -1053,23 +1218,59 @@ static int on_touch_ev(int fd, uint32_t mask, void *data)
             uint32_t t = now_ms();
             int any = 0;
             if (!touch_via_pointer && touch_res) {
+                int ntrack = 0;
+                for (int i = 0; i < 16; i++)
+                    if (mt_slots[i].tracking && !mt_slots[i].ended) ntrack++;
+                if (ntrack > 1 && bs_state != BS_IDLE) bs_abort();
+
                 for (int i = 0; i < 16; i++) {
                     struct mt_slot *s = &mt_slots[i];
                     if (s->ended) {
+                        if (bs_state == BS_ACTIVE && i == bs_slot) {
+                            bs_finish();
+                            memset(s, 0, sizeof *s);
+                            continue;
+                        }
+                        if (bs_state == BS_ARMED && i == bs_slot) {
+                            bs_state = BS_IDLE;
+                            bs_slot = -1;
+                        }
                         if (s->active) { wl_touch_send_up(touch_res, next_serial(), t, i); any = 1; }
                         memset(s, 0, sizeof *s);
                     } else if (s->tracking && s->dirty) {
                         double x, y;
                         map_coords(s->x, s->y, ev_touch.xmax, ev_touch.ymax, &x, &y);
+                        if (bs_state == BS_ACTIVE && i == bs_slot) {
+                            bs_motion(x, y, t);
+                            s->dirty = 0;
+                            continue;
+                        }
                         if (!s->active) {
                             if (!touch_logged) {
                                 fprintf(stderr, "wlhost: first touch down slot=%d (%.0f,%.0f) via wl_touch\n", i, x, y);
                                 touch_logged = 1;
                             }
+                            if (bs_state == BS_IDLE && ntrack == 1)
+                                bs_try_arm(i, x, y, t);
                             wl_touch_send_down(touch_res, next_serial(), t, main_surf->res, i,
                                                wl_fixed_from_double(x), wl_fixed_from_double(y));
                             s->active = 1;
                         } else {
+                            if (bs_state == BS_ARMED && i == bs_slot) {
+                                int cr = bs_check_commit(x, y, t);
+                                if (cr == 1) {
+                                    bs_state = BS_ACTIVE;
+                                    wl_touch_send_cancel(touch_res);
+                                    wl_display_flush_clients(wl_dpy);
+                                    s->active = 0;
+                                    s->dirty = 0;
+                                    bs_motion(x, y, t);
+                                    continue;
+                                } else if (cr == -1) {
+                                    bs_state = BS_IDLE;
+                                    bs_slot = -1;
+                                }
+                            }
                             wl_touch_send_motion(touch_res, t, i, wl_fixed_from_double(x), wl_fixed_from_double(y));
                         }
                         s->dirty = 0;
@@ -1535,6 +1736,7 @@ int main(int argc, char **argv)
 
     setpriority(PRIO_PROCESS, 0, -10);
     gpu_boost_init();
+    bs_init();
     hotplug_timer = wl_event_loop_add_timer(ev_loop, on_hotplug_timer, NULL);
     wl_event_source_timer_update(hotplug_timer, 500);
     pad_hold_timer = wl_event_loop_add_timer(ev_loop, on_pad_hold_timer, NULL);
@@ -1551,6 +1753,7 @@ int main(int argc, char **argv)
     }
     if (gpu_boost_fd >= 0) close(gpu_boost_fd);
     if (cpu_boost_fd >= 0) close(cpu_boost_fd);
+    bs_close_sock();
     drop_client();
     if (ev_touch.fd >= 0) close(ev_touch.fd);
     if (ev_pen.fd >= 0) close(ev_pen.fd);

@@ -62,7 +62,7 @@ def main() -> int:
     }""",
             ),
             (
-                "launcher follow socket disconnect cleanup",
+                "launcher follow socket disconnect cleanup + overview action",
                 (
                     """    handler: Socket {
       parser: SplitParser {
@@ -93,6 +93,16 @@ def main() -> int:
         }
       }
     }""",
+                    """    handler: Socket {
+      onConnectedChanged: if (!connected && appGrid.following) appGrid.followEnd(appGrid.followProgress >= 0.5)
+      parser: SplitParser {
+        onRead: function(line) {
+          var parts = String(line).trim().split(" ")
+          if (parts[0] === "p") appGrid.follow(Number(parts[1]) || 0)
+          else if (parts[0] === "end") appGrid.followEnd(parts[1] === "1")
+        }
+      }
+    }""",
                 ),
                 """    handler: Socket {
       onConnectedChanged: if (!connected && appGrid.following) appGrid.followEnd(appGrid.followProgress >= 0.5)
@@ -101,6 +111,11 @@ def main() -> int:
           var parts = String(line).trim().split(" ")
           if (parts[0] === "p") appGrid.follow(Number(parts[1]) || 0)
           else if (parts[0] === "end") appGrid.followEnd(parts[1] === "1")
+          else if (parts[0] === "overview") {
+            appGrid.reveal = 0
+            appGrid.followEnd(false)
+            Quickshell.execDetached(["labwc", "--overview"])
+          }
         }
       }
     }""",
@@ -117,6 +132,30 @@ def main() -> int:
   readonly property real screenHeight: panel.height""",
                 """  readonly property real screenWidth: panel.width > 0 ? panel.width : (backdropScreen ? backdropScreen.width : 1408)
   readonly property real screenHeight: panel.height > 0 ? panel.height : (backdropScreen ? backdropScreen.height : 880)""",
+            ),
+            (
+                "publish omarchy-launcher-open runtime note for bottom-swipe pass-through",
+                """  property bool opened: false
+  // The search field has focus: the tabs make way for search.""",
+                """  property bool opened: false
+  readonly property string openNote: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/omarchy-launcher-open"
+  property bool openNoteWritten: true
+  function writeOpenNote() {
+    var want = root.opened && !root.following
+    if (launcherNoteWriter.running || root.openNoteWritten === want) return
+    launcherNoteWriter.writing = want
+    launcherNoteWriter.command = want ? ["touch", root.openNote] : ["rm", "-f", root.openNote]
+    launcherNoteWriter.running = true
+  }
+  Process {
+    id: launcherNoteWriter
+    property bool writing: false
+    Component.onCompleted: root.writeOpenNote()
+    onExited: { root.openNoteWritten = writing; root.writeOpenNote() }
+  }
+  onOpenedChanged: writeOpenNote()
+  onFollowingChanged: writeOpenNote()
+  // The search field has focus: the tabs make way for search.""",
             ),
             (
                 "defer open background probes",
@@ -435,6 +474,56 @@ def main() -> int:
         p = root / rel
         if p.exists():
             patch_file(p, [("fastfetch GPU label for libhybris", ff_old, ff_new)])
+    # Publish omarchy-lock-open runtime note so wlhost never hijacks gestures on the lock screen
+    lock_qml = root / "usr/share/omarchy/shell/plugins/lock/Service.qml"
+    if lock_qml.exists():
+        patch_file(
+            lock_qml,
+            [
+                (
+                    "publish omarchy-lock-open runtime note while locked",
+                    "  readonly property bool locked: lockRequested || sessionLock.locked || sessionLock.secure",
+                    """  readonly property bool locked: lockRequested || sessionLock.locked || sessionLock.secure
+  readonly property string lockNote: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/omarchy-lock-open"
+  property bool lockNoteWritten: true
+  function writeLockNote() {
+    var want = root.locked
+    if (lockNoteWriter.running || root.lockNoteWritten === want) return
+    lockNoteWriter.writing = want
+    lockNoteWriter.command = want ? ["touch", root.lockNote] : ["rm", "-f", root.lockNote]
+    lockNoteWriter.running = true
+  }
+  Process {
+    id: lockNoteWriter
+    property bool writing: false
+    Component.onCompleted: root.writeLockNote()
+    onExited: { root.lockNoteWritten = writing; root.writeLockNote() }
+  }
+  onLockedChanged: writeLockNote()""",
+                ),
+            ],
+        )
+
+    # Swap bottom-edge swipe via wlhost (short -> Launcher, long -> Overview):
+    # disable labwc's own bottomSwipeOverview so it doesn't race with wlhost.
+    rc_old = """  <touch mouseEmulation="no"
+    bottomSwipeCommand="omarchy-bottom-swipe"
+    bottomSwipeOverview="yes"
+    bottomSwipeFarCommand="omarchy-shell omarchy.dock openApps"
+    bottomSwipeFarSocket="omarchy-launcher-follow.sock"
+    bottomSwipeIgnoreNamespace="omarchy-notification-center,omarchy-control-center,omarchy-dock-apps" />"""
+    rc_new = """  <touch mouseEmulation="no"
+    bottomSwipeCommand=""
+    bottomSwipeOverview="no"
+    bottomSwipeIgnoreNamespace="omarchy-notification-center,omarchy-control-center,omarchy-dock-apps" />"""
+    for rel in (
+        "usr/share/omarchy/labwc-rc.xml",
+        "home/x400/.config/labwc/rc.xml",
+    ):
+        p = root / rel
+        if p.exists():
+            patch_file(p, [("delegate bottom-edge swipe to wlhost (short->launcher, long->overview)", rc_old, rc_new)])
+
     # Enable Firefox WebRender GPU acceleration on Mali-G68 in distribution policies.json
     ff_pol = root / "usr/lib/firefox/distribution/policies.json"
     if ff_pol.exists():
