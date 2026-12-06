@@ -52,7 +52,7 @@ apply_volume() {
 # the guest's /tmp: $R/tmp in guest_start.sh's mount namespace; from any other one it is the read-only mount point
 sockdir() {
     if touch "$R/tmp/.x400-audio-w" 2>/dev/null; then rm -f "$R/tmp/.x400-audio-w"; echo "$R/tmp"; return; fi
-    k=$(pidof kwin_wayland || pidof cosmic-comp); [ -n "$k" ] && echo "/proc/$k/root/tmp"
+    k=$(pidof kwin_wayland || pidof cosmic-comp || pidof labwc); [ -n "$k" ] && echo "/proc/$k/root/tmp"
 }
 
 start_audiod() {

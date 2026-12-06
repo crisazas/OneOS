@@ -14,15 +14,25 @@ as_user() { if [ "$U" = root ]; then "$@"; else setpriv --reuid="$U" --regid="$U
 
 DE=${X400_DE:-}
 [ -z "$DE" ] && [ -f /tmp/x400-de ] && DE=$(tr -d ' \r\n' < /tmp/x400-de)
+[ -z "$DE" ] && [ ! -x /usr/bin/kwin_wayland ] && [ -x /usr/bin/labwc ] && [ -d /usr/share/omarchy ] && DE=omarchy
 [ -z "$DE" ] && [ ! -x /usr/bin/kwin_wayland ] && [ -x /usr/bin/cosmic-session ] && DE=cosmic
 [ -z "$DE" ] && DE=kde
 
 LANG_DEF=C.UTF-8
 locale -a 2>/dev/null | grep -qi '^en_US\.utf-\?8$' && LANG_DEF=en_US.UTF-8
+export PATH=/usr/local/bin:/usr/bin:/bin
 export SHELL=/bin/bash HOME=$UH USER=$U LOGNAME=$U XDG_RUNTIME_DIR=/run/user/$UIDN LANG=${X400_LANG:-$LANG_DEF} XDG_SESSION_TYPE=wayland
 export XKB_DEFAULT_LAYOUT=${X400_KBD_LAYOUT:-es}
 export XDG_DATA_DIRS=/usr/share XDG_CONFIG_DIRS=/etc/xdg
-if [ "$DE" = cosmic ] && [ -x /usr/bin/cosmic-session ] && [ -x /tmp/wlhost ]; then
+if [ "$DE" = omarchy ] && [ -x /usr/bin/labwc ] && [ -x /tmp/wlhost ]; then
+  export OMARCHY_PATH=/usr/share/omarchy OMARCHY_TOUCH_MODE=1
+  export XDG_CURRENT_DESKTOP=labwc XDG_SESSION_DESKTOP=labwc
+  export QT_QPA_PLATFORM=wayland QT_QPA_PLATFORMTHEME=gtk3
+  export QT_QUICK_FRAME_SYNCHRONOUS_HOVER_INTERVAL=-1
+  export MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland,x11 _JAVA_AWT_WM_NONREPARENTING=1
+  [ "${X400_NO_LOCKSCREEN:-0}" = 0 ] && export OMARCHY_START_LOCKED=1
+  unset KDE_FULL_SESSION KDE_SESSION_VERSION XDG_MENU_PREFIX QSG_NO_DEPTH_BUFFER QSG_NO_STENCIL_BUFFER
+elif [ "$DE" = cosmic ] && [ -x /usr/bin/cosmic-session ] && [ -x /tmp/wlhost ]; then
   export XDG_CURRENT_DESKTOP=COSMIC XDG_SESSION_DESKTOP=COSMIC
   export _JAVA_AWT_WM_NONREPARENTING=1 GDK_BACKEND=wayland,x11 MOZ_ENABLE_WAYLAND=1
   export QT_QPA_PLATFORM="wayland;xcb" QT_AUTO_SCREEN_SCALE_FACTOR=1 QT_ENABLE_HIGHDPI_SCALING=1
@@ -63,6 +73,10 @@ hybris_env() {
   export LIBEGL=libGLES_mali.so
   export LIBGLESV2=libGLES_mali.so
   export HYBRIS_LD_LIBRARY_PATH=/vendor/lib64/egl:/vendor/lib64/hw:/vendor/lib64:/system/lib64:/apex/com.android.runtime/lib64/bionic:/opt/hybris/compat
+  # Rely on Mali kernel dma-buf implicit sync (dma_resv) instead of blocking CPU
+  # on sync_wait(fenceFd, -1) in WaylandNativeWindow::queueBuffer; removes GPU
+  # pipeline bubbles and locks full-screen 2112x1320 QML animations to 90.0 fps.
+  export HYBRIS_NO_SYNC_WAIT=${HYBRIS_NO_SYNC_WAIT:-1}
   export KWIN_PERSISTENT_VBO=0
   export KWIN_NO_TIMER_QUERY=1
   export KWIN_DISABLE_VULKAN=1
@@ -162,7 +176,7 @@ if [ "${X400_SYSTEMD_USER:-1}" != 0 ] && [ "$U" != root ] && [ -x /usr/lib/syste
   n=0; while [ $n -lt 50 ] && { [ ! -S "$XDG_RUNTIME_DIR/systemd/private" ] || [ ! -S "$XDG_RUNTIME_DIR/bus" ]; }; do sleep 0.1; n=$((n + 1)); done
   if [ -S "$XDG_RUNTIME_DIR/systemd/private" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
     SD_USER=1
-    as_user systemctl --user import-environment PATH HOME USER LOGNAME SHELL LANG XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP KDE_FULL_SESSION KDE_SESSION_VERSION XDG_MENU_PREFIX XDG_DATA_DIRS XDG_CONFIG_DIRS DCONF_PROFILE WGPU_BACKEND GDK_BACKEND _JAVA_AWT_WM_NONREPARENTING DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS __EGL_VENDOR_LIBRARY_FILENAMES VK_DRIVER_FILES GBM_BACKEND GBM_BACKENDS_PATH HYBRIS_LIBGLESV1 HYBRIS_LIBGLESV2 LIBEGL LIBGLESV2 HYBRIS_LD_LIBRARY_PATH QT_OPENGL QSG_RHI_BACKEND MOZ_ENABLE_WAYLAND 2>/dev/null || true
+    as_user systemctl --user import-environment PATH HOME USER LOGNAME SHELL LANG XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP OMARCHY_PATH OMARCHY_TOUCH_MODE OMARCHY_START_LOCKED QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME QT_QUICK_FRAME_SYNCHRONOUS_HOVER_INTERVAL QSG_NO_DEPTH_BUFFER QSG_NO_STENCIL_BUFFER KDE_FULL_SESSION KDE_SESSION_VERSION XDG_MENU_PREFIX XDG_DATA_DIRS XDG_CONFIG_DIRS DCONF_PROFILE WGPU_BACKEND GDK_BACKEND _JAVA_AWT_WM_NONREPARENTING DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS __EGL_VENDOR_LIBRARY_FILENAMES VK_DRIVER_FILES GBM_BACKEND GBM_BACKENDS_PATH HYBRIS_LIBGLESV1 HYBRIS_LIBGLESV2 LIBEGL LIBGLESV2 HYBRIS_LD_LIBRARY_PATH HYBRIS_NO_SYNC_WAIT QT_OPENGL QSG_RHI_BACKEND MOZ_ENABLE_WAYLAND 2>/dev/null || true
     command -v dbus-update-activation-environment >/dev/null && as_user dbus-update-activation-environment --systemd --all 2>/dev/null || true
     as_user systemctl --user start pipewire.service pipewire-pulse.service wireplumber.service > /tmp/pw-systemd.log 2>&1 &
     n=0; while [ $n -lt 30 ] && [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ]; do sleep 0.1; n=$((n + 1)); done
@@ -185,6 +199,93 @@ fi
 grp() { [ -f /tmp/x400/$1/guest.sh ] && { HOME=/root USER=root LOGNAME=root X400_HOME=$UH PATH=/usr/bin:/usr/sbin:/bin:/sbin sh /tmp/x400/$1/guest.sh > /tmp/x400-$1.log 2>&1 & }; }
 grp audio
 grp camera
+
+# Omarchy A (labwc + wlroots 0.20 + Quickshell) direct zero-copy Wayland path: wlhost --wl-touch -> X400Display
+if [ "$DE" = omarchy ]; then
+  echo "x400: desktop environment = Omarchy A (labwc + Quickshell, direct zero-copy wlhost --wl-touch -> X400Display)" >> /tmp/gpu-choice.txt
+  rm -f "$XDG_RUNTIME_DIR/wayland-host" "$XDG_RUNTIME_DIR/wayland-host.lock" /tmp/fb/fb.bin /tmp/fb/fb.bin.sock
+  # labwc is event-driven (0 idle commits), so --idle-hz 90 keeps video playback smooth while idle CPU stays near 0%.
+  /tmp/wlhost --socket wayland-host --fb /tmp/fb/fb.bin --width 2112 --height 1320 --hz "${X400_HZ:-90}" --idle-hz "${X400_HZ:-90}" \
+    --wl-touch --touch /dev/input/event8 --pen /dev/input/event10 --grab > /tmp/wlhost.log 2>&1 &
+  WLHOST_PID=$!
+  n=0; while [ $n -lt 50 ] && [ ! -S "$XDG_RUNTIME_DIR/wayland-host" ]; do sleep 0.1; n=$((n + 1)); done
+
+  grp sensors
+  grp radio
+  grp shortcuts
+  grp input
+
+  # Start upowerd on system D-Bus if installed so Omarchy's power/battery widget works
+  if [ -S /run/dbus/system_bus_socket ] && [ -x /usr/lib/upowerd ] && ! pidof upowerd >/dev/null 2>&1; then
+    /usr/lib/upowerd > /tmp/upowerd.log 2>&1 &
+  fi
+
+  # Runtime directories expected by Orchard's labwc handover & readiness helpers
+  mkdir -p /run/omarchy-handover /run/omarchy-session
+  chown "$UIDN:$UIDN" /run/omarchy-handover /run/omarchy-session 2>/dev/null || true
+  chmod 755 /run/omarchy-handover /run/omarchy-session
+
+  # First-run theme (Jade Horse + wallpaper symlink so LockView draws & lifts startup cover) and maximized windows default
+  as_user /usr/libexec/arch-ipad-first-theme > /tmp/omarchy-first-theme.log 2>&1 || true
+  as_user /usr/bin/omarchy-toggle-maximize-windows --apply > /tmp/omarchy-max.log 2>&1 || true
+  export XDG_CONFIG_DIRS="$UH/.local/state/omarchy/xdg-config:/etc/xdg"
+
+  if [ "$GPU_USED" = sw ]; then
+    export WLR_RENDERER=pixman QT_QUICK_BACKEND=software
+  else
+    export WLR_RENDERER=gles2
+    unset QT_QUICK_BACKEND LIBGL_ALWAYS_SOFTWARE
+    grep -q 'QT_QUICK_BACKEND=software' /usr/local/bin/qs 2>/dev/null && rm -f /usr/local/bin/qs
+  fi
+  export WLR_BACKENDS=wayland
+  export WLR_NO_HARDWARE_CURSORS=1
+  export WLR_SCENE_DISABLE_DIRECT_SCANOUT=1
+  # wlroots nested Wayland backend (WL-1) reports refresh=0, causing Qt6's default
+  # vsync animation driver to assume 60 Hz (16.67 ms) and quantize animations to
+  # 45 fps with 3:2 judder on the 90 Hz panel. The simple QElapsedTimer driver
+  # stays locked to wlhost+labwc's true 90 Hz (11.1 ms) frame callbacks.
+  export QSG_USE_SIMPLE_ANIMATION_DRIVER=1
+
+  LABWC_LOG=/tmp/labwc.log
+  LABWC_PRELOAD=""
+  if [ "$GPU_USED" = hybris ] && [ "${X400_WLR_RGBA:-1}" != 0 ] && [ -f /tmp/x400_wlr_rgba.so ]; then
+    LABWC_PRELOAD=/tmp/x400_wlr_rgba.so
+  fi
+  if [ -n "$LABWC_PRELOAD" ]; then
+    as_user env WAYLAND_DISPLAY=wayland-host LD_PRELOAD="$LABWC_PRELOAD" /usr/bin/labwc -m > "$LABWC_LOG" 2>&1 &
+  else
+    as_user env WAYLAND_DISPLAY=wayland-host /usr/bin/labwc -m > "$LABWC_LOG" 2>&1 &
+  fi
+  LABWC_PID=$!
+
+  # Wait for labwc's Wayland socket (wayland-0 / wayland-1) and export to systemd --user + D-Bus
+  (
+    n=0; LWD=""
+    while [ $n -lt 100 ] && [ -z "$LWD" ]; do
+      for s in "$XDG_RUNTIME_DIR"/wayland-[0-9]*; do
+        [ -S "$s" ] && { LWD=$(basename "$s"); break; }
+      done
+      [ -n "$LWD" ] || { sleep 0.1; n=$((n + 1)); }
+    done
+    if [ -n "$LWD" ]; then
+      if [ "$SD_USER" = 1 ]; then
+        as_user env WAYLAND_DISPLAY="$LWD" systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP OMARCHY_PATH OMARCHY_TOUCH_MODE QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME QT_QUICK_FRAME_SYNCHRONOUS_HOVER_INTERVAL QSG_USE_SIMPLE_ANIMATION_DRIVER 2>/dev/null || true
+        command -v dbus-update-activation-environment >/dev/null && as_user env WAYLAND_DISPLAY="$LWD" dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP OMARCHY_PATH OMARCHY_TOUCH_MODE QSG_USE_SIMPLE_ANIMATION_DRIVER 2>/dev/null || true
+      fi
+      # Ensure 150% default scale is applied on WL-1 once output management is up
+      sleep 0.5
+      as_user env WAYLAND_DISPLAY="$LWD" /usr/local/bin/x400-omarchy-scale > /tmp/x400-omarchy-scale.log 2>&1 || true
+    fi
+  ) &
+
+  if [ "${RUNSECS:-60}" = 0 ]; then
+    while kill -0 "$LABWC_PID" 2>/dev/null && kill -0 "$WLHOST_PID" 2>/dev/null; do sleep 5; done
+    echo "== labwc/wlhost ended"; tail -n 30 /tmp/labwc.log /tmp/wlhost.log
+    exit 1
+  fi
+  sleep "${RUNSECS:-60}"
+  exit 0
+fi
 
 # COSMIC (System76) direct zero-copy Wayland path: wlhost -> X400Display (no KWin, no PipeWire screencast)
 if [ "$DE" = cosmic ]; then

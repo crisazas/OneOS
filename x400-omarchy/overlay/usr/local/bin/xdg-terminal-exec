@@ -1,0 +1,45 @@
+#!/bin/sh
+# SM-X400 xdg-terminal-exec shim backed by foot (used by Omarchy Install > Package / AUR
+# and queried by omarchy-default-terminal via --print-id).
+APP_ID=""
+TITLE=""
+WORKDIR=""
+PRINT_MODE=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --print-id)   PRINT_MODE=id; shift ;;
+        --print-path) PRINT_MODE=path; shift ;;
+        --print-cmd)  PRINT_MODE=cmd; shift ;;
+        --app-id=*)   APP_ID="${1#--app-id=}"; shift ;;
+        --app-id)     APP_ID="$2"; shift 2 ;;
+        --title=*)    TITLE="${1#--title=}"; shift ;;
+        --title)      TITLE="$2"; shift 2 ;;
+        --dir=*)      WORKDIR="${1#--dir=}"; shift ;;
+        --dir)        WORKDIR="$2"; shift 2 ;;
+        --)           shift; break ;;
+        -*)           shift ;;
+        *)            break ;;
+    esac
+done
+
+# Resolve preferred desktop id from ~/.config/xdg-terminals.list (fallback foot.desktop)
+DESKTOP_ID="foot.desktop"
+TERM_BIN="foot"
+if [ -f "${HOME:-/home/x400}/.config/xdg-terminals.list" ]; then
+    CAND=$(grep -v '^[[:space:]]*#' "${HOME:-/home/x400}/.config/xdg-terminals.list" | grep -v '^[[:space:]]*$' | head -n1 | tr -d ' \r\n')
+    case "$CAND" in
+        Alacritty.desktop)               command -v alacritty >/dev/null 2>&1 && { DESKTOP_ID="$CAND"; TERM_BIN="alacritty"; } ;;
+        foot.desktop)                    command -v foot >/dev/null 2>&1 && { DESKTOP_ID="$CAND"; TERM_BIN="foot"; } ;;
+        com.mitchellh.ghostty.desktop)   command -v ghostty >/dev/null 2>&1 && { DESKTOP_ID="$CAND"; TERM_BIN="ghostty"; } ;;
+        kitty.desktop)                   command -v kitty >/dev/null 2>&1 && { DESKTOP_ID="$CAND"; TERM_BIN="kitty"; } ;;
+    esac
+fi
+
+case "$PRINT_MODE" in
+    id)   printf '%s\n' "$DESKTOP_ID"; exit 0 ;;
+    path) printf '/usr/share/applications/%s\n' "$DESKTOP_ID"; exit 0 ;;
+    cmd)  command -v "$TERM_BIN"; exit 0 ;;
+esac
+
+set -- ${APP_ID:+--app-id="$APP_ID"} ${TITLE:+--title="$TITLE"} ${WORKDIR:+--working-directory="$WORKDIR"} "$@"
+exec uwsm-app -- "$TERM_BIN" "$@"

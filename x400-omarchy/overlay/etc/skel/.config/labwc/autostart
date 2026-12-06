@@ -1,0 +1,5 @@
+#!/bin/sh
+# linux-x400 (Omarchy A): set SM-X400 logical scale (150% default) before mapping UI,
+# then run Omarchy A's upstream labwc autostart (HideCursor, wvkbd, Quickshell).
+/usr/local/bin/x400-omarchy-scale > "${XDG_RUNTIME_DIR:-/tmp}/x400-omarchy-scale.log" 2>&1 || true
+. /usr/share/omarchy/default/labwc/autostart

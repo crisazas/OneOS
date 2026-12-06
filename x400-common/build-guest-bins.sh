@@ -1,16 +1,17 @@
 #!/bin/sh
 # linux-x400: reproducibly cross-compiles ALL guest-side aarch64 binaries against a target distro's rootfs
 # into isolated out/<distro>/bins/ so distros never share or overwrite each other's binaries.
-# Usage: sh x400-common/build-guest-bins.sh <ubuntu|debian|arch> [rootfs_dir]
+# Usage: sh x400-common/build-guest-bins.sh <ubuntu|debian|arch|omarchy> [rootfs_dir]
 set -eu
 DISTRO=${1:-}
-[ -n "$DISTRO" ] || { echo "usage: $0 <ubuntu|debian|arch> [rootfs_dir]" >&2; exit 2; }
+[ -n "$DISTRO" ] || { echo "usage: $0 <ubuntu|debian|arch|omarchy> [rootfs_dir]" >&2; exit 2; }
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 case "$DISTRO" in
-    ubuntu) R=${2:-$ROOT/out/rootfs-plasma} ;;
-    debian) R=${2:-$ROOT/out/debian-rootfs} ;;
-    arch)   R=${2:-$ROOT/out/arch-rootfs} ;;
-    *)      echo "unknown distro: $DISTRO (expected ubuntu, debian, or arch)" >&2; exit 2 ;;
+    ubuntu)  R=${2:-$ROOT/out/rootfs-plasma} ;;
+    debian)  R=${2:-$ROOT/out/debian-rootfs} ;;
+    arch)    R=${2:-$ROOT/out/arch-rootfs} ;;
+    omarchy) R=${2:-$ROOT/out/omarchy-rootfs} ;;
+    *)       echo "unknown distro: $DISTRO (expected ubuntu, debian, arch, or omarchy)" >&2; exit 2 ;;
 esac
 [ -d "$R/usr/include" ] || { echo "ERROR: rootfs $R not found (build it first)" >&2; exit 1; }
 
@@ -37,13 +38,17 @@ else
     WS="qemu-aarch64-static -L $R $R/usr/bin/wayland-scanner"
 fi
 
-# Generate Wayland protocol glue from the target rootfs's plasma-wayland-protocols + wayland-protocols
+# Generate Wayland protocol glue from the target rootfs's plasma-wayland-protocols (KDE only) + wayland-protocols
 PWP="$R/usr/share/plasma-wayland-protocols"
 WP="$R/usr/share/wayland-protocols"
-$WS client-header "$PWP/zkde-screencast-unstable-v1.xml" "$GEN/zkde-screencast-unstable-v1-client-protocol.h"
-$WS private-code  "$PWP/zkde-screencast-unstable-v1.xml" "$GEN/zkde-screencast-unstable-v1-protocol.c"
-$WS client-header "$PWP/fake-input.xml" "$GEN/fake-input-client-protocol.h"
-$WS private-code  "$PWP/fake-input.xml" "$GEN/fake-input-protocol.c"
+HAS_PWP=0
+if [ -f "$PWP/zkde-screencast-unstable-v1.xml" ] && [ -f "$PWP/fake-input.xml" ]; then
+    HAS_PWP=1
+    $WS client-header "$PWP/zkde-screencast-unstable-v1.xml" "$GEN/zkde-screencast-unstable-v1-client-protocol.h"
+    $WS private-code  "$PWP/zkde-screencast-unstable-v1.xml" "$GEN/zkde-screencast-unstable-v1-protocol.c"
+    $WS client-header "$PWP/fake-input.xml" "$GEN/fake-input-client-protocol.h"
+    $WS private-code  "$PWP/fake-input.xml" "$GEN/fake-input-protocol.c"
+fi
 XDG_OUT_XML=""
 for c in "$WP/unstable/xdg-output/xdg-output-unstable-v1.xml" \
          "/usr/share/wayland-protocols/unstable/xdg-output/xdg-output-unstable-v1.xml" \
@@ -51,20 +56,23 @@ for c in "$WP/unstable/xdg-output/xdg-output-unstable-v1.xml" \
          "$ROOT/out/debian-mesabuild/usr/share/wayland-protocols/unstable/xdg-output/xdg-output-unstable-v1.xml"; do
     [ -f "$c" ] && { XDG_OUT_XML=$c; break; }
 done
-[ -n "$XDG_OUT_XML" ] || { echo "ERROR: xdg-output-unstable-v1.xml not found (install wayland-protocols)" >&2; exit 1; }
-$WS client-header "$XDG_OUT_XML" "$GEN/xdg-output-unstable-v1-client-protocol.h"
-$WS private-code  "$XDG_OUT_XML" "$GEN/xdg-output-unstable-v1-protocol.c"
+if [ -n "$XDG_OUT_XML" ]; then
+    $WS client-header "$XDG_OUT_XML" "$GEN/xdg-output-unstable-v1-client-protocol.h"
+    $WS private-code  "$XDG_OUT_XML" "$GEN/xdg-output-unstable-v1-protocol.c"
+fi
 
 COMMON_CF="-O2 -Wall --sysroot=$R -I$GEN -I$R/usr/include $INC_ARCH"
 COMMON_LD="-L$LIBDIR -Wl,-rpath-link,$LIBDIR -Wl,--unresolved-symbols=ignore-in-shared-libs"
 
-echo "== [$DISTRO] building capture"
-$CC $COMMON_CF -I"$ROOT/x400/display" -I"$R/usr/include/pipewire-0.3" -I"$R/usr/include/spa-0.2" \
-    "$ROOT/x400/display/capture.c" "$GEN/zkde-screencast-unstable-v1-protocol.c" \
-    -o "$OUT/capture" $COMMON_LD -lpipewire-0.3 -lwayland-client
+if [ "$HAS_PWP" = 1 ]; then
+    echo "== [$DISTRO] building capture"
+    $CC $COMMON_CF -I"$ROOT/x400/display" -I"$R/usr/include/pipewire-0.3" -I"$R/usr/include/spa-0.2" \
+        "$ROOT/x400/display/capture.c" "$GEN/zkde-screencast-unstable-v1-protocol.c" \
+        -o "$OUT/capture" $COMMON_LD -lpipewire-0.3 -lwayland-client
+fi
 
 if [ -f "$WP/stable/xdg-shell/xdg-shell.xml" ] && [ -f "$WP/unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml" ] && [ -f "$WP/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml" ] && [ -f "$R/usr/include/wayland-server-core.h" ]; then
-    echo "== [$DISTRO] building wlhost (direct zero-copy Wayland host for COSMIC / nested compositors)"
+    echo "== [$DISTRO] building wlhost (direct zero-copy Wayland host for labwc / COSMIC / nested compositors)"
     $WS server-header "$WP/stable/xdg-shell/xdg-shell.xml" "$GEN/xdg-shell-server-protocol.h"
     $WS private-code  "$WP/stable/xdg-shell/xdg-shell.xml" "$GEN/xdg-shell-protocol.c"
     $WS server-header "$WP/unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml" "$GEN/linux-dmabuf-unstable-v1-server-protocol.h"
@@ -77,15 +85,18 @@ if [ -f "$WP/stable/xdg-shell/xdg-shell.xml" ] && [ -f "$WP/unstable/linux-dmabu
         -o "$OUT/wlhost" $COMMON_LD -lwayland-server -lxkbcommon -lm
 fi
 
-echo "== [$DISTRO] building inputd, keys, pend"
-$CC $COMMON_CF -I"$ROOT/x400/display" "$ROOT/x400/display/inputd.c" \
-    "$GEN/fake-input-protocol.c" "$GEN/xdg-output-unstable-v1-protocol.c" \
-    -o "$OUT/inputd" $COMMON_LD -lwayland-client -lm
+echo "== [$DISTRO] building keys, pend$([ "$HAS_PWP" = 1 ] && echo ', inputd')"
+if [ "$HAS_PWP" = 1 ] && [ -n "$XDG_OUT_XML" ]; then
+    $CC $COMMON_CF -I"$ROOT/x400/display" "$ROOT/x400/display/inputd.c" \
+        "$GEN/fake-input-protocol.c" "$GEN/xdg-output-unstable-v1-protocol.c" \
+        -o "$OUT/inputd" $COMMON_LD -lwayland-client -lm
+fi
 $CC $COMMON_CF "$ROOT/x400/input/keys.c" -o "$OUT/keys" $COMMON_LD
 $CC $COMMON_CF "$ROOT/x400/input/pend.c" -o "$OUT/pend" $COMMON_LD -lm
 
-echo "== [$DISTRO] building distro-agnostic x400_kwin_input.so"
+echo "== [$DISTRO] building distro-agnostic x400_kwin_input.so and x400_wlr_rgba.so"
 $CC -O2 -Wall -shared -fPIC --sysroot="$R" "$ROOT/x400-common/kwin-input-shim.c" -o "$OUT/x400_kwin_input.so" -ldl
+$CC -O2 -Wall -shared -fPIC --sysroot="$R" "$ROOT/x400-common/wlr-rgba-shim.c" -o "$OUT/x400_wlr_rgba.so" -ldl
 
 echo "== [$DISTRO] building Vulkan layer libVkLayer_x400_drmid.so"
 VK_INC=""

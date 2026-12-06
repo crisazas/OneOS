@@ -152,6 +152,6 @@ else
         echo "Persistent layer: $(du -sk "$PMNT/up" | cut -f1) KB written so far, $(df -k "$PMNT" | tail -n 1 | tr -s ' ' | cut -d' ' -f4) KB free in it"
     fi
 fi
-[ -x "$ROOTFS/usr/bin/kwin_wayland" ] || { echo "ERROR: $ROOTFS has no kwin_wayland: not the Linux desktop image"; exit 3; }
+[ -x "$ROOTFS/usr/bin/kwin_wayland" ] || [ -x "$ROOTFS/usr/bin/cosmic-comp" ] || [ -x "$ROOTFS/usr/bin/labwc" ] || { echo "ERROR: $ROOTFS has no kwin_wayland/cosmic-comp/labwc: not the Linux desktop image"; exit 3; }
 echo "Linux guest image mounted at $ROOTFS ($(. "$ROOTFS/etc/os-release" 2>/dev/null; echo "$PRETTY_NAME"); $(grep -q " $ROOTFS overlay" /proc/mounts && echo "persistent overlay" || (grep -q " $ROOTFS ext4 .*rw" /proc/mounts && echo "direct RW ext4" || echo "read-only, nothing kept")))"
 exit 0

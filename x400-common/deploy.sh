@@ -1,9 +1,9 @@
 #!/bin/sh
 # linux-x400 (unified multi-distro): deploys OneOS + unified x400-common scripts + distro-specific image/binaries.
-# Usage: sh x400-common/deploy.sh <ubuntu|debian|arch> [--scripts-only]
+# Usage: sh x400-common/deploy.sh <ubuntu|debian|arch|omarchy> [--scripts-only]
 set -eu
 DISTRO=${1:-}
-[ -n "$DISTRO" ] || { echo "usage: $0 <ubuntu|debian|arch> [--scripts-only]" >&2; exit 2; }
+[ -n "$DISTRO" ] || { echo "usage: $0 <ubuntu|debian|arch|omarchy> [--scripts-only]" >&2; exit 2; }
 SCRIPTS_ONLY=0
 [ "${2:-}" = "--scripts-only" ] && SCRIPTS_ONLY=1
 
@@ -50,14 +50,29 @@ X400_VULKAN_ICD=/usr/share/vulkan/icd.d/virtio_icd.aarch64.json
 X400_MAXFR=90
 X400_NEED_SYNCFD_SHIM=0"
         ;;
+    omarchy)
+        IMG="$ROOT/out/omarchy-rootfs.erofs"; [ -f "$IMG" ] || IMG="$ROOT/out/omarchy-rootfs.ext4"
+        BINS="$ROOT/out/omarchy/bins"
+        VIRTIO_SO=""
+        USE_MESA25=0
+        DISTRO_ENV="X400_DISTRO=omarchy
+X400_DE=omarchy
+X400_LIBDIR=/usr/lib
+X400_MAXFR=90
+X400_NEED_SYNCFD_SHIM=0"
+        ;;
     *) echo "unknown distro: $DISTRO" >&2; exit 2 ;;
 esac
 
 VT=${X400_VT:-$ROOT/out/venus-build-import/virgl_test_server}
 [ -f "$VT" ] || VT="$ROOT/out/venus-build/virgl_test_server"
-for f in "$ROOT/out/display/x400-display.dex" "$ROOT/out/display/libx400display.so" "$VT" \
-         "$BINS/capture" "$BINS/inputd" "$BINS/keys" "$BINS/pend" "$BINS/x400_kwin_input.so" \
-         "$BINS/libVkLayer_x400_drmid.so" "$BINS/VkLayer_x400_drmid.json"; do
+REQ_BINS="$BINS/keys $BINS/pend $BINS/x400_kwin_input.so $BINS/libVkLayer_x400_drmid.so $BINS/VkLayer_x400_drmid.json"
+if [ "$DISTRO" = omarchy ]; then
+    REQ_BINS="$REQ_BINS $BINS/wlhost"
+else
+    REQ_BINS="$REQ_BINS $BINS/capture $BINS/inputd"
+fi
+for f in "$ROOT/out/display/x400-display.dex" "$ROOT/out/display/libx400display.so" "$VT" $REQ_BINS; do
     [ -f "$f" ] || { echo "missing $f (run build scripts first)" >&2; exit 1; }
 done
 
@@ -97,9 +112,11 @@ TMPENV=$(mktemp)
 printf '%s\n' "$DISTRO_ENV" > "$TMPENV"
 adb_ push "$COM/guest_prepare.sh" "$COM/guest_start.sh" "$ROOT/x400/oneos/persist-reset.sh" \
          "$COM/session-inner.sh" "$ROOT/out/display/x400-display.dex" "$ROOT/out/display/libx400display.so" \
-         "$ROOT/x400/display/display.sh" "$BINS/capture" "$BINS/inputd" "$BINS/keys" "$BINS/pend" \
+         "$ROOT/x400/display/display.sh" "$BINS/keys" "$BINS/pend" \
          "$BINS/x400_kwin_input.so" "$INC/" >/dev/null
-[ -f "$BINS/wlhost" ] && adb_ push "$BINS/wlhost" "$INC/wlhost" >/dev/null
+for optb in capture inputd wlhost x400_wlr_rgba.so; do
+    [ -f "$BINS/$optb" ] && adb_ push "$BINS/$optb" "$INC/$optb" >/dev/null
+done
 adb_ push "$TMPENV" "$INC/distro.env" >/dev/null
 rm -f "$TMPENV"
 adb_ push "$VT" "$INC/x400vt" >/dev/null
@@ -132,8 +149,8 @@ else
     su_ "rm -rf $STAGE/x400/mesa25"
 fi
 
-# Optional native Mali-G68 libhybris stack (Arch / compatible distros)
-if [ "$DISTRO" = arch ] && [ -f "$ROOT/out/hybris/install/opt/hybris/lib/libEGL_libhybris.so.0" ]; then
+# Optional native Mali-G68 libhybris stack (Arch / Omarchy)
+if { [ "$DISTRO" = arch ] || [ "$DISTRO" = omarchy ]; } && [ -f "$ROOT/out/hybris/install/opt/hybris/lib/libEGL_libhybris.so.0" ]; then
     tar -C "$ROOT/out/hybris/install/opt/hybris" --exclude='*.c' --exclude='*.sh' --exclude='gdb.cmd' --exclude='*.py' -cf /tmp/x400-hybris.tar .
     adb_ push /tmp/x400-hybris.tar /data/local/tmp/x400-hybris.tar >/dev/null
     rm -f /tmp/x400-hybris.tar

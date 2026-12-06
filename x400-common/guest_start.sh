@@ -37,7 +37,7 @@ for sig in TERM KILL; do
 done
 [ "$OLD" -gt 0 ] && say "ended $OLD process(es) of an earlier x400 session"
 $BB mount --make-rprivate / || { say "FATAL: could not make the mounts private"; exit 1; }
-[ -x "$R/usr/bin/kwin_wayland" ] || [ -x "$R/usr/bin/cosmic-comp" ] || { say "FATAL: $R is not the Linux image (guest_prepare.sh mounts it)"; exit 1; }
+[ -x "$R/usr/bin/kwin_wayland" ] || [ -x "$R/usr/bin/cosmic-comp" ] || [ -x "$R/usr/bin/labwc" ] || { say "FATAL: $R is not the Linux image (guest_prepare.sh mounts it)"; exit 1; }
 
 # Guest virtual filesystems (bounded /tmp and /dev/shm to avoid unbounded tmpfs growth in long sessions)
 mkdir -p "$D/fb" "$D/logs"
@@ -113,7 +113,7 @@ if [ -f "$STAGE/x400/screencast.so" ]; then
     [ -f "$SC" ] && $BB mount --bind "$STAGE/x400/screencast.so" "$SC" && say "screencast.so bound over $SC"
 fi
 
-for f in capture wlhost inputd keys pend x400_kwin_input.so x400_kwin_hz.so session-inner.sh cpu-sample.sh; do
+for f in capture wlhost inputd keys pend x400_kwin_input.so x400_kwin_hz.so x400_wlr_rgba.so session-inner.sh cpu-sample.sh; do
     [ -f "$STAGE/x400/$f" ] || continue
     : > "$R/tmp/$f"; $BB mount --bind "$STAGE/x400/$f" "$R/tmp/$f"
 done
@@ -197,6 +197,16 @@ if [ -c /dev/fuse ]; then
     OLD_FUSE_MODE=$($BB stat -c '%a' /dev/fuse 2>/dev/null || echo "")
     chmod 0666 /dev/fuse 2>/dev/null || true
 fi
+# Allow desktop user to adjust panel backlight (e.g. Omarchy Control Center / brightness keys); restored on return
+OLD_BL_PATH=""
+OLD_BL_MODE=""
+for bl in /sys/class/backlight/*/brightness; do
+    [ -e "$bl" ] || continue
+    OLD_BL_PATH="$bl"
+    OLD_BL_MODE=$($BB stat -c '%a' "$bl" 2>/dev/null || echo "")
+    chmod 0666 "$bl" 2>/dev/null || true
+    break
+done
 
 # Lift One UI's leftover CPU frequency cap
 if [ "${X400_CPU_FULL:-1}" != 0 ]; then
@@ -273,9 +283,10 @@ rm -f "$STAGE/data/oneos_rec_stop" 2>/dev/null
       [ -n "${OLD_SWAP:-}" ] && [ -w /proc/sys/vm/swappiness ] && echo "$OLD_SWAP" > /proc/sys/vm/swappiness 2>/dev/null
       [ -n "${OLD_VFS:-}" ] && [ -w /proc/sys/vm/vfs_cache_pressure ] && echo "$OLD_VFS" > /proc/sys/vm/vfs_cache_pressure 2>/dev/null
       [ -n "${OLD_FUSE_MODE:-}" ] && [ -c /dev/fuse ] && chmod "$OLD_FUSE_MODE" /dev/fuse 2>/dev/null || true
+      [ -n "${OLD_BL_MODE:-}" ] && [ -n "${OLD_BL_PATH:-}" ] && [ -e "$OLD_BL_PATH" ] && chmod "$OLD_BL_MODE" "$OLD_BL_PATH" 2>/dev/null || true
       say "radio and camera groups stopped"
   fi ) &
 
 while kill -0 $DESK 2>/dev/null; do sleep 5; done
-for f in kwin.log wlhost.log cosmic-session.log; do [ -f "$R/tmp/$f" ] && cp "$R/tmp/$f" "$D/logs/$f" 2>/dev/null; done
+for f in kwin.log wlhost.log cosmic-session.log labwc.log; do [ -f "$R/tmp/$f" ] && cp "$R/tmp/$f" "$D/logs/$f" 2>/dev/null; done
 say "desktop session ended"

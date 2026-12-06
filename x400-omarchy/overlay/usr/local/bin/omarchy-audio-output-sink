@@ -1,0 +1,3 @@
+#!/bin/sh
+# SM-X400 helper for Omarchy shell audio panel: print default PipeWire sink name.
+exec pactl get-default-sink 2>/dev/null || true

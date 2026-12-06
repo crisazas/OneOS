@@ -1,0 +1,16 @@
+#!/bin/bash
+# linux-x400 override for Omarchy A's omarchy-system:
+# Maps Reboot / Shutdown in Omarchy's System menu cleanly to OneOS's in-place Return to One UI,
+# while keeping Logout (re-locking labwc) delegated to upstream /usr/bin/omarchy-system.
+set -euo pipefail
+case "${1:-}" in
+  reboot|shutdown)
+    if [[ -x /tmp/x400/shortcuts/return-oneui.sh ]]; then
+      exec /tmp/x400/shortcuts/return-oneui.sh
+    elif [[ -d /run/x400-return ]]; then
+      touch /run/x400-return/oneos_return
+      exit 0
+    fi
+    ;;
+esac
+exec /usr/bin/omarchy-system "$@"

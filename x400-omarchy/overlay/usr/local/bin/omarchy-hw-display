@@ -1,0 +1,6 @@
+#!/bin/sh
+# SM-X400 helper for Omarchy shell BrightnessKeys: print internal backlight device name.
+for d in /sys/class/backlight/*; do
+    [ -e "$d/brightness" ] && { basename "$d"; exit 0; }
+done
+exit 0

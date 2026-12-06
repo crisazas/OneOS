@@ -1,0 +1,60 @@
+# linux-x400 (Omarchy A): Arch Linux ARM base packages installed BEFORE enabling [orchard].
+# Stock Arch `mesa` is installed here and protected via IgnorePkg so [orchard]'s Apple-GPU Mesa fork
+# is never pulled in; SM-X400 runs native Mali-G68 acceleration through /opt/hybris (libhybris).
+# Zero KDE or COSMIC packages.
+
+# Core system, D-Bus (dbus-daemon, no systemd PID 1), networking, diagnostics
+dbus
+dbus-daemon-units
+polkit
+sudo
+util-linux
+procps-ng
+iproute2
+iputils
+ca-certificates
+python
+libcap
+usbutils
+evtest
+iw
+rfkill
+wireless-regdb
+networkmanager
+wpa_supplicant
+bluez
+bluez-utils
+git
+curl
+nano
+
+# Graphics base & headers (stock Arch mesa + libglvnd + Vulkan loader + Wayland/PipeWire headers for build-guest-bins.sh)
+mesa
+libglvnd
+vulkan-icd-loader
+vulkan-tools
+vulkan-headers
+mesa-utils
+libinput
+wayland-protocols
+
+# Audio & camera bridges
+pipewire
+pipewire-pulse
+pipewire-alsa
+pipewire-v4l2
+wireplumber
+gstreamer
+gst-plugins-base
+gst-plugins-good
+gst-plugins-bad
+gst-plugin-pipewire
+v4l-utils
+ffmpeg
+
+# Desktop helpers, XWayland & emoji font
+xorg-xwayland
+xdg-utils
+fzf
+zenity
+noto-fonts-emoji

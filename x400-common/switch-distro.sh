@@ -1,12 +1,12 @@
 #!/bin/sh
-# linux-x400: cleanly switches the active parked distro on the tablet (ubuntu | debian | arch)
+# linux-x400: cleanly switches the active parked distro on the tablet (ubuntu | debian | arch | omarchy)
 # without manual mv commands. Parks current system.raw + persist.img under .<cur> and activates .<target>.
-# Usage: sh x400-common/switch-distro.sh <ubuntu|debian|arch>
+# Usage: sh x400-common/switch-distro.sh <ubuntu|debian|arch|omarchy>
 set -eu
 TARGET=${1:-}
 case "$TARGET" in
-    ubuntu|debian|arch) ;;
-    *) echo "usage: $0 <ubuntu|debian|arch>" >&2; exit 2 ;;
+    ubuntu|debian|arch|omarchy) ;;
+    *) echo "usage: $0 <ubuntu|debian|arch|omarchy>" >&2; exit 2 ;;
 esac
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 STAGE=/data/local/tmp/oneos

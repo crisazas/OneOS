@@ -1,0 +1,10 @@
+# linux-x400 (Omarchy A): packages from [orchard] and [omarchy] aarch64 repositories.
+# Installed AFTER PACKAGES.base (with IgnorePkg = mesa so Arch mesa stays in place for SM-X400 libhybris).
+wlroots0.20
+labwc
+omarchy-a
+omafox
+omactivity
+folio-touch
+omarchy-keyring
+omacalc

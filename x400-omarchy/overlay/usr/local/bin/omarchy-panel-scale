@@ -1,0 +1,11 @@
+#!/bin/bash
+# linux-x400 override for Omarchy A's omarchy-panel-scale:
+# Adds Samsung Galaxy Tab S10 Lite (SM-X400, 2112x1320) -> 1.5 (150% UI scale).
+set -euo pipefail
+[[ ${1:-} =~ ^([0-9]+)x([0-9]+)$ ]] || { echo "Usage: omarchy-panel-scale WIDTHxHEIGHT" >&2; exit 2; }
+w=${BASH_REMATCH[1]} h=${BASH_REMATCH[2]}
+(( w <= h )) || { t=$w; w=$h; h=$t; }
+case ${w}x$h in
+  1320x2112) echo "${X400_SCALE:-1.5}" ;;
+  *) exec /usr/bin/omarchy-panel-scale "$1" ;;
+esac
