@@ -32,8 +32,8 @@
 
 static int is_supported_afbc(uint64_t mod)
 {
-    return mod == DRM_FORMAT_MOD_ARM_AFBC_16X16_YTR_SPLIT_SPARSE ||
-           mod == DRM_FORMAT_MOD_ARM_AFBC_16X16_SPARSE;
+    /* Use 16x16|SPARSE (0x41); YTR|SPLIT (0x71) drops untouched tiles on wlroots partial-damage FBO repaints */
+    return mod == DRM_FORMAT_MOD_ARM_AFBC_16X16_SPARSE;
 }
 
 static int hybris_afbc_enabled(void)
@@ -143,21 +143,17 @@ static struct gbm_bo *hybris_bo_create(struct gbm_device *gbm,
     }
     uint64_t chosen_mod = DRM_FORMAT_MOD_LINEAR;
     if (count > 0 && modifiers) {
-        int have_afbc_ytr = 0, have_afbc = 0, have_linear = 0;
+        int have_afbc = 0, have_linear = 0;
         for (unsigned int i = 0; i < count; i++) {
             if (hybris_afbc_enabled() && bpp == 4 && width >= 64 && height >= 64 &&
-                !(usage & GBM_BO_USE_LINEAR)) {
-                if (modifiers[i] == DRM_FORMAT_MOD_ARM_AFBC_16X16_YTR_SPLIT_SPARSE)
-                    have_afbc_ytr = 1;
-                else if (modifiers[i] == DRM_FORMAT_MOD_ARM_AFBC_16X16_SPARSE)
-                    have_afbc = 1;
+                !(usage & GBM_BO_USE_LINEAR) && is_supported_afbc(modifiers[i])) {
+                have_afbc = 1;
             }
             if (modifiers[i] == DRM_FORMAT_MOD_LINEAR || modifiers[i] == DRM_FORMAT_MOD_INVALID) {
                 have_linear = 1;
             }
         }
-        if (have_afbc_ytr) chosen_mod = DRM_FORMAT_MOD_ARM_AFBC_16X16_YTR_SPLIT_SPARSE;
-        else if (have_afbc) chosen_mod = DRM_FORMAT_MOD_ARM_AFBC_16X16_SPARSE;
+        if (have_afbc) chosen_mod = DRM_FORMAT_MOD_ARM_AFBC_16X16_SPARSE;
         else if (have_linear) chosen_mod = DRM_FORMAT_MOD_LINEAR;
         else {
             errno = EINVAL;

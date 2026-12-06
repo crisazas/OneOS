@@ -511,12 +511,10 @@ static void bind_dmabuf(struct wl_client *c, void *data, uint32_t ver, uint32_t 
         DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR8888,
         DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888,
     };
-    const uint64_t afbc_ytr = DRM_FORMAT_MOD_ARM_AFBC_16X16_YTR_SPLIT_SPARSE;
     const uint64_t afbc = DRM_FORMAT_MOD_ARM_AFBC_16X16_SPARSE;
     for (size_t i = 0; i < sizeof(fmts) / sizeof(fmts[0]); i++) {
         zwp_linux_dmabuf_v1_send_format(r, fmts[i]);
         if (ver >= 3) {
-            zwp_linux_dmabuf_v1_send_modifier(r, fmts[i], (uint32_t)(afbc_ytr >> 32), (uint32_t)(afbc_ytr & 0xffffffffu));
             zwp_linux_dmabuf_v1_send_modifier(r, fmts[i], (uint32_t)(afbc >> 32), (uint32_t)(afbc & 0xffffffffu));
             zwp_linux_dmabuf_v1_send_modifier(r, fmts[i], 0, 0);
         }
