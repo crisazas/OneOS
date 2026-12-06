@@ -87,8 +87,13 @@ sudo chroot "$R" /usr/bin/env LC_ALL=C sh -c '
         --with-default-egl-platform=wayland \
         --with-android-headers=/tmp/hybris-build/android-headers \
         --with-default-hybris-ld-library-path=/vendor/lib64/egl:/vendor/lib64/hw:/vendor/lib64:/system/lib64:/apex/com.android.runtime/lib64/bionic:/opt/hybris/compat
-    make -j$(nproc)
-    make DESTDIR=/tmp/hybris-dest install
+    HYBRIS_SUBDIRS="include common properties hardware ui gralloc libsync platforms egl glesv1 glesv2 vulkan"
+    for d in $HYBRIS_SUBDIRS; do
+        make -C "$d" -j$(nproc)
+    done
+    for d in $HYBRIS_SUBDIRS; do
+        make -C "$d" DESTDIR=/tmp/hybris-dest install
+    done
     # Use full library path in GLVND ICD JSON so LD_LIBRARY_PATH is never needed (avoids shadowing libvulkan.so.1)
     sed -i "s|\"libEGL_libhybris.so.0\"|\"/opt/hybris/lib/libEGL_libhybris.so.0\"|" /tmp/hybris-dest/opt/hybris/share/glvnd/egl_vendor.d/10_libhybris.json
     # Build minimal dma-heap GBM backend for KWin 6.x

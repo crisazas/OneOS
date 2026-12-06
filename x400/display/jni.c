@@ -141,17 +141,27 @@ static int vk_init(ANativeWindow *win, int width, int height)
   return 0;
 }
 
-// imports a dma-buf (linear BGRA or RGBA, one plane) as a VkImage; takes ownership of nothing: it dups fd
+// imports a dma-buf (linear or AFBC 16x16|SPARSE, BGRA or RGBA, one plane) as a VkImage; takes ownership of nothing: it dups fd
 static int vk_import(struct fdbuf *fb, int fd, const struct fd_msg *m)
 {
   VkFormat fmt = (m->flags & FDF_RGBA) ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
+  uint64_t mod = (m->flags & FDF_AFBC) ? 0x0800000000000041ULL : 0ULL;
   VkSubresourceLayout pl = { .offset = m->offset, .size = 0, .rowPitch = m->stride };
-  VkImageDrmFormatModifierExplicitCreateInfoEXT dmi = { VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, NULL, 0 /* LINEAR */, 1, &pl };
+  VkImageDrmFormatModifierExplicitCreateInfoEXT dmi = { VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, NULL, mod, 1, &pl };
   VkExternalMemoryImageCreateInfo emi = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, &dmi, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
   VkImageCreateInfo ic = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &emi, 0, VK_IMAGE_TYPE_2D, fmt, { m->width, m->height, 1 }, 1, 1, VK_SAMPLE_COUNT_1_BIT,
                            VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
   VKC(vkCreateImage(vk.dev, &ic, NULL, &fb->img));
   fb->fmt = fmt;
+  static int logged_path = 0;
+  if (!logged_path) {
+    logged_path = 1;
+    fprintf(stderr, "x400-display: vulkan import %ux%u %s %s (path=%s)\n",
+            m->width, m->height,
+            (m->flags & FDF_RGBA) ? "RGBA" : "BGRA",
+            (m->flags & FDF_AFBC) ? "AFBC" : "linear",
+            (fmt == vk.fmt) ? "vkCmdCopyImage" : "vkCmdBlitImage");
+  }
   VkMemoryRequirements mr; vkGetImageMemoryRequirements(vk.dev, fb->img, &mr);
   VkMemoryFdPropertiesKHR fdp = { VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR };
   VKC(vk.getFdProps(vk.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fdp));

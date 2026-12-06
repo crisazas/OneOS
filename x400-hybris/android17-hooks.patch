@@ -44,7 +44,7 @@
      HOOK_DIRECT(mmap),
 --- a/hybris/common/q/linker.cpp	2026-12-03 22:50:56.004574355 -0600
 +++ b/hybris/common/q/linker.cpp	2026-12-04 01:33:23.540210785 -0600
-@@ -1912,6 +1912,105 @@
+@@ -1912,6 +1912,213 @@
              !get_cfi_shadow()->AfterLoad(si, solist_get_head())) {
            return false;
          }
@@ -95,54 +95,162 @@
 +            }
 +          }
 +          patch_addr(set_errno_addr, _get_hooked_symbol("__hybris_set_errno_internal", rp));
-+        } else if (rp != nullptr && strstr(rp, "libGLES_mali") != nullptr) {
-+          /* Redirect Bionic TLS_SLOT_OPENGL_API ([tpidr_el0 + 24]) to glibc
-+           * aarch64 tcbhead_t.__private ([tpidr_el0 + 8]), which is unused and
-+           * zero-initialized per thread. Avoids colliding with static PT_TLS
-+           * variables of Linux executables like Firefox (which start at +16). */
-+          for (size_t pi = 0; pi < si->phnum; ++pi) {
-+            const ElfW(Phdr)* ph = &si->phdr[pi];
-+            if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
-+            uintptr_t seg_start = static_cast<uintptr_t>(si->load_bias + ph->p_vaddr);
-+            size_t n_insns = ph->p_filesz / 4;
-+            uint32_t* code = reinterpret_cast<uint32_t*>(seg_start);
-+            uintptr_t cur_page = 0;
-+            for (size_t idx = 0; idx < n_insns; ++idx) {
-+              uint32_t insn = code[idx];
-+              if ((insn & 0xffffffe0U) != 0xd53bd040U) continue; /* mrs xR, tpidr_el0 */
-+              uint32_t rn = insn & 0x1fU;
-+              if (rn == 31) continue;
-+              size_t lim = (idx + 9 < n_insns) ? (idx + 9) : n_insns;
-+              for (size_t j = idx + 1; j < lim; ++j) {
-+                uint32_t insn2 = code[j];
-+                if ((insn2 & 0xffbfffe0U) == (0xf9000c00U | (rn << 5))) {
-+                  uintptr_t addr = reinterpret_cast<uintptr_t>(&code[j]);
-+                  uintptr_t page = addr & ~static_cast<uintptr_t>(4095);
-+                  if (page != cur_page) {
-+                    if (cur_page) {
-+                      __builtin___clear_cache(reinterpret_cast<char*>(cur_page),
-+                                              reinterpret_cast<char*>(cur_page + 4096));
-+                      mprotect(reinterpret_cast<void*>(cur_page), 4096, PROT_READ | PROT_EXEC);
-+                    }
-+                    if (mprotect(reinterpret_cast<void*>(page), 4096, PROT_READ | PROT_WRITE) != 0) {
-+                      cur_page = 0;
-+                      break;
-+                    }
-+                    cur_page = page;
-+                  }
-+                  code[j] = (insn2 & ~0x003ffc00U) | (1U << 10);
++        }
++        if (rp != nullptr && si->phdr != nullptr) {
++          /* 1. Disable Bionic -fstack-protector epilogue branches to __stack_chk_fail in ALL
++           *    Bionic libs. On AArch64 glibc, static PT_TLS starts at [tpidr_el0 + 16], so
++           *    executables/libs with initial-exec TLS (e.g. libjemalloc in Quickshell) mutate
++           *    [tpidr_el0 + 40] (Bionic TLS_SLOT_STACK_GUARD), causing false aborts.
++           *    Glibc's own __stack_chk_fail (using __stack_chk_guard) stays fully active.
++           * 2. Redirect Bionic TLS_SLOT_OPENGL_API ([tpidr_el0 + 24]) -> [tpidr_el0 + 8]
++           *    in libGLES_mali (avoids colliding with Firefox/Linux static PT_TLS). */
++          const bool is_mali = (strstr(rp, "libGLES_mali") != nullptr);
++          uintptr_t scf_got = 0;
++          if (si->dynamic != nullptr) {
++            uintptr_t jmprel = 0, symtab_va = 0, strtab_va = 0;
++            size_t pltrelsz = 0;
++            for (const ElfW(Dyn)* d = si->dynamic; d->d_tag != DT_NULL; ++d) {
++              if (d->d_tag == DT_JMPREL) jmprel = si->load_bias + d->d_un.d_ptr;
++              else if (d->d_tag == DT_PLTRELSZ) pltrelsz = d->d_un.d_val;
++              else if (d->d_tag == DT_SYMTAB) symtab_va = si->load_bias + d->d_un.d_ptr;
++              else if (d->d_tag == DT_STRTAB) strtab_va = si->load_bias + d->d_un.d_ptr;
++            }
++            if (jmprel && pltrelsz && symtab_va && strtab_va) {
++              const ElfW(Rela)* relas = reinterpret_cast<const ElfW(Rela)*>(jmprel);
++              const ElfW(Sym)* syms = reinterpret_cast<const ElfW(Sym)*>(symtab_va);
++              const char* strs = reinterpret_cast<const char*>(strtab_va);
++              size_t cnt = pltrelsz / sizeof(ElfW(Rela));
++              for (size_t ri = 0; ri < cnt; ++ri) {
++                size_t si_idx = ELF64_R_SYM(relas[ri].r_info);
++                if (strcmp(strs + syms[si_idx].st_name, "__stack_chk_fail") == 0) {
++                  scf_got = si->load_bias + relas[ri].r_offset;
 +                  break;
 +                }
-+                if ((insn2 & 0xffffffe0U) == (0xf9401400U | (rn << 5))) {
-+                  /* ldr xT, [xR, #40] (stack canary) - not TLS_SLOT_OPENGL_API */
-+                  break;
++              }
++            }
++          }
++          uintptr_t scf_targets[8];
++          size_t n_scf = 0;
++          {
++            const ElfW(Sym)* scf_sym = nullptr;
++            SymbolName scf_sname("__stack_chk_fail");
++            if (si->find_symbol_by_name(scf_sname, nullptr, &scf_sym) &&
++                scf_sym != nullptr && scf_sym->st_shndx != SHN_UNDEF) {
++              scf_targets[n_scf++] = si->resolve_symbol_address(scf_sym);
++            }
++          }
++          for (size_t pi = 0; pi < si->phnum; ++pi) {
++            const ElfW(Phdr)* ph = &si->phdr[pi];
++            if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X) || !(ph->p_flags & PF_R)) continue;
++            uintptr_t seg_start = static_cast<uintptr_t>(si->load_bias + ph->p_vaddr);
++            size_t n_insns = ph->p_filesz / 4;
++            uintptr_t seg_end = seg_start + n_insns * 4;
++            uint32_t* code = reinterpret_cast<uint32_t*>(seg_start);
++            const int restore_prot = PROT_READ | PROT_EXEC | ((ph->p_flags & PF_W) ? PROT_WRITE : 0);
++            uintptr_t cur_page = 0;
++            auto patch_insn = [&](size_t j, uint32_t new_insn) -> bool {
++              uintptr_t addr = reinterpret_cast<uintptr_t>(&code[j]);
++              uintptr_t page = addr & ~static_cast<uintptr_t>(4095);
++              if (page != cur_page) {
++                if (cur_page) {
++                  __builtin___clear_cache(reinterpret_cast<char*>(cur_page),
++                                          reinterpret_cast<char*>(cur_page + 4096));
++                  mprotect(reinterpret_cast<void*>(cur_page), 4096, restore_prot);
++                }
++                if (mprotect(reinterpret_cast<void*>(page), 4096, PROT_READ | PROT_WRITE) != 0) {
++                  cur_page = 0;
++                  return false;
++                }
++                cur_page = page;
++              }
++              code[j] = new_insn;
++              return true;
++            };
++            if (scf_got && n_insns >= 3) {
++              for (size_t idx = 0; idx + 2 < n_insns; ++idx) {
++                uint32_t ins0 = code[idx], ins1 = code[idx + 1];
++                if ((ins0 & 0x9f00001fU) == 0x90000010U && (ins1 & 0xffc003ffU) == 0xf9400211U) {
++                  int32_t imm = static_cast<int32_t>((((ins0 >> 5) & 0x7ffffU) << 2) | ((ins0 >> 29) & 3U));
++                  if (imm & (1 << 20)) imm -= (1 << 21);
++                  uintptr_t here = seg_start + idx * 4;
++                  uintptr_t got_va = ((here & ~static_cast<uintptr_t>(4095)) +
++                                      static_cast<intptr_t>(imm) * 4096) +
++                                     static_cast<uintptr_t>(((ins1 >> 10) & 0xfffU) * 8);
++                  if (got_va == scf_got) {
++                    if (n_scf < 8) scf_targets[n_scf++] = here;
++                    if (idx >= 1 && n_scf < 8) scf_targets[n_scf++] = here - 4;
++                    if (idx >= 2 && n_scf < 8) scf_targets[n_scf++] = here - 8;
++                    break;
++                  }
++                }
++              }
++            }
++            if (n_scf > 0) {
++              auto is_bl_scf = [&](uintptr_t addr) -> bool {
++                if (addr < seg_start || addr + 4 > seg_end || (addr & 3U)) return false;
++                uint32_t ins = *reinterpret_cast<const uint32_t*>(addr);
++                if ((ins & 0x7c000000U) != 0x14000000U) return false; /* b or bl */
++                int32_t imm26 = static_cast<int32_t>(ins & 0x03ffffffU);
++                if (imm26 & (1 << 25)) imm26 -= (1 << 26);
++                uintptr_t tgt = addr + static_cast<intptr_t>(imm26) * 4;
++                for (size_t k = 0; k < n_scf; ++k) {
++                  if (tgt == scf_targets[k]) return true;
++                }
++                return false;
++              };
++              auto is_scf_fail = [&](uintptr_t addr) -> bool {
++                for (int hop = 0; hop < 3; ++hop) {
++                  if (is_bl_scf(addr)) return true;
++                  if (addr < seg_start || addr + 4 > seg_end || (addr & 3U)) return false;
++                  uint32_t ins = *reinterpret_cast<const uint32_t*>(addr);
++                  if ((ins & 0xfc000000U) != 0x14000000U) return false; /* follow unconditional b */
++                  int32_t imm26 = static_cast<int32_t>(ins & 0x03ffffffU);
++                  if (imm26 & (1 << 25)) imm26 -= (1 << 26);
++                  addr = addr + static_cast<intptr_t>(imm26) * 4;
++                }
++                return is_bl_scf(addr);
++              };
++              for (size_t idx = 0; idx < n_insns; ++idx) {
++                uint32_t ins = code[idx];
++                uintptr_t here = seg_start + idx * 4;
++                if ((ins & 0xff00001fU) == 0x54000001U || (ins & 0x7f000000U) == 0x35000000U) {
++                  int32_t imm19 = static_cast<int32_t>((ins >> 5) & 0x7ffffU);
++                  if (imm19 & (1 << 18)) imm19 -= (1 << 19);
++                  if (is_scf_fail(here + static_cast<intptr_t>(imm19) * 4)) {
++                    patch_insn(idx, 0xd503201fU); /* nop */
++                  }
++                } else if ((ins & 0xff00001fU) == 0x54000000U || (ins & 0x7f000000U) == 0x34000000U) {
++                  if (is_scf_fail(here + 4)) {
++                    int32_t imm19 = static_cast<int32_t>((ins >> 5) & 0x7ffffU);
++                    if (imm19 & (1 << 18)) imm19 -= (1 << 19);
++                    patch_insn(idx, 0x14000000U | (static_cast<uint32_t>(imm19) & 0x03ffffffU)); /* b tgt */
++                  }
++                }
++              }
++            }
++            if (is_mali) {
++              for (size_t idx = 0; idx < n_insns; ++idx) {
++                uint32_t insn = code[idx];
++                if ((insn & 0xffffffe0U) != 0xd53bd040U) continue; /* mrs xR, tpidr_el0 */
++                uint32_t rn = insn & 0x1fU;
++                if (rn == 31) continue;
++                size_t lim = (idx + 9 < n_insns) ? (idx + 9) : n_insns;
++                for (size_t j = idx + 1; j < lim; ++j) {
++                  uint32_t insn2 = code[j];
++                  if ((insn2 & 0xffbfffe0U) == (0xf9000c00U | (rn << 5))) {
++                    patch_insn(j, (insn2 & ~0x003ffc00U) | (1U << 10));
++                    break;
++                  }
++                  if ((insn2 & 0xffffffe0U) == (0xf9401400U | (rn << 5))) {
++                    break;
++                  }
 +                }
 +              }
 +            }
 +            if (cur_page) {
 +              __builtin___clear_cache(reinterpret_cast<char*>(cur_page),
 +                                      reinterpret_cast<char*>(cur_page + 4096));
-+              mprotect(reinterpret_cast<void*>(cur_page), 4096, PROT_READ | PROT_EXEC);
++              mprotect(reinterpret_cast<void*>(cur_page), 4096, restore_prot);
 +            }
 +          }
 +        }

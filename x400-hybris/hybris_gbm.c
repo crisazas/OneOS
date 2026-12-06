@@ -22,6 +22,16 @@
 #ifndef DRM_FORMAT_MOD_INVALID
 #define DRM_FORMAT_MOD_INVALID ((1ULL << 56) - 1)
 #endif
+/* ARM Mali-G68 AFBC 16x16 | SPARSE (matches Exynos Gralloc4 + Vulkan VK_EXT_image_drm_format_modifier) */
+#ifndef DRM_FORMAT_MOD_ARM_AFBC_16X16_SPARSE
+#define DRM_FORMAT_MOD_ARM_AFBC_16X16_SPARSE 0x0800000000000041ULL
+#endif
+
+static int hybris_afbc_enabled(void)
+{
+    const char *v = getenv("HYBRIS_GBM_LINEAR");
+    return !(v && v[0] == '1');
+}
 
 static const struct gbm_core *g_core;
 
@@ -105,6 +115,8 @@ static int hybris_get_format_modifier_plane_count(struct gbm_device *gbm, uint32
     if (fmt_bpp(format) <= 0) return -1;
     if (modifier == DRM_FORMAT_MOD_LINEAR || modifier == DRM_FORMAT_MOD_INVALID)
         return 1;
+    if (hybris_afbc_enabled() && modifier == DRM_FORMAT_MOD_ARM_AFBC_16X16_SPARSE && fmt_bpp(format) == 4)
+        return 1;
     return -1;
 }
 
@@ -114,33 +126,47 @@ static struct gbm_bo *hybris_bo_create(struct gbm_device *gbm,
                                        const uint64_t *modifiers,
                                        const unsigned int count)
 {
-    (void)usage;
     struct hybris_gbm_device *dev = (struct hybris_gbm_device *)gbm;
     int bpp = fmt_bpp(format);
     if (bpp <= 0 || width == 0 || height == 0) {
         errno = EINVAL;
         return NULL;
     }
+    uint64_t chosen_mod = DRM_FORMAT_MOD_LINEAR;
     if (count > 0 && modifiers) {
-        int ok = 0;
+        int have_afbc = 0, have_linear = 0;
         for (unsigned int i = 0; i < count; i++) {
-            if (modifiers[i] == DRM_FORMAT_MOD_LINEAR || modifiers[i] == DRM_FORMAT_MOD_INVALID) {
-                ok = 1;
-                break;
+            if (hybris_afbc_enabled() && bpp == 4 && width >= 64 && height >= 64 &&
+                !(usage & GBM_BO_USE_LINEAR) &&
+                modifiers[i] == DRM_FORMAT_MOD_ARM_AFBC_16X16_SPARSE) {
+                have_afbc = 1;
+            } else if (modifiers[i] == DRM_FORMAT_MOD_LINEAR || modifiers[i] == DRM_FORMAT_MOD_INVALID) {
+                have_linear = 1;
             }
         }
-        if (!ok) {
+        if (have_afbc) chosen_mod = DRM_FORMAT_MOD_ARM_AFBC_16X16_SPARSE;
+        else if (have_linear) chosen_mod = DRM_FORMAT_MOD_LINEAR;
+        else {
             errno = EINVAL;
             return NULL;
         }
     }
 
     /* 64-byte aligned stride + 16-row tile height + 4 KiB guard page
-     * (matches Exynos Gralloc 4 padding required by Mali-G68 linear prefetch) */
+     * (matches Exynos Gralloc 4 padding required by Mali-G68 linear & AFBC 16x16) */
     uint32_t raw_stride = width * (uint32_t)bpp;
     uint32_t stride = (raw_stride + 63U) & ~63U;
     uint32_t aligned_h = (height + 15U) & ~15U;
-    size_t sz = (size_t)stride * (size_t)aligned_h + 4096U;
+    size_t sz;
+    if (chosen_mod == DRM_FORMAT_MOD_ARM_AFBC_16X16_SPARSE) {
+        size_t mb_w = (width + 15U) / 16U;
+        size_t mb_h = (height + 15U) / 16U;
+        size_t hdr_sz = (mb_w * mb_h * 16U + 4095U) & ~(size_t)4095U;
+        size_t body_sz = (mb_w * mb_h * 256U * (size_t)bpp + 4095U) & ~(size_t)4095U;
+        sz = hdr_sz + body_sz + 4096U;
+    } else {
+        sz = (size_t)stride * (size_t)aligned_h + 4096U;
+    }
     sz = (sz + 4095U) & ~(size_t)4095U;
 
     struct dma_heap_allocation_data alloc;
@@ -165,7 +191,7 @@ static struct gbm_bo *hybris_bo_create(struct gbm_device *gbm,
     bo->dmabuf_fd = (int)alloc.fd;
     bo->size = sz;
     bo->offset = 0;
-    bo->modifier = DRM_FORMAT_MOD_LINEAR;
+    bo->modifier = chosen_mod;
     return &bo->base;
 }
 
@@ -320,7 +346,12 @@ static void hybris_device_destroy(struct gbm_device *gbm)
 
 static struct gbm_device *hybris_create_device(int fd, uint32_t gbm_backend_version)
 {
-    int heap_fd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+    /* Prefer system-uncached (GPU write-combined, zero CPU cache coherency overhead on Exynos Mali-G68) */
+    int heap_fd = open("/dev/dma_heap/system-uncached", O_RDONLY | O_CLOEXEC);
+    if (heap_fd < 0)
+        heap_fd = open("/dev/dma_heap/system-uncached", O_RDWR | O_CLOEXEC);
+    if (heap_fd < 0)
+        heap_fd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
     if (heap_fd < 0)
         heap_fd = open("/dev/dma_heap/system", O_RDWR | O_CLOEXEC);
     if (heap_fd < 0)

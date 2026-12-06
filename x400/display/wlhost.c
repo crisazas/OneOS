@@ -36,6 +36,7 @@
 #define DRM_FORMAT_ARGB8888 0x34325241u /* 'AR24' = BGRA8888 in memory */
 #define DRM_FORMAT_XRGB8888 0x34325258u /* 'XR24' = BGRx8888 in memory */
 #endif
+#define DRM_FORMAT_MOD_ARM_AFBC_16X16_SPARSE 0x0800000000000041ULL
 
 static int W = 2112, H = 1320, HZ = 90, ROT = 1, GRAB = 0;
 static const char *sock_name = "wayland-host";
@@ -133,6 +134,7 @@ static int send_fd_frame(struct dmabuf_buf *b)
 {
     if (csock < 0 || !b || b->fd < 0) return -1;
     int is_rgba = (b->format == DRM_FORMAT_ABGR8888 || b->format == DRM_FORMAT_XBGR8888);
+    int is_afbc = (b->modifier == DRM_FORMAT_MOD_ARM_AFBC_16X16_SPARSE);
     struct fd_msg m = {
         .type = FDM_FRAME,
         .id = b->id,
@@ -143,7 +145,7 @@ static int send_fd_frame(struct dmabuf_buf *b)
         .offset = b->offset,
         .mapoffset = 0,
         .maxsize = (b->stride ? b->stride : b->width * 4) * b->height,
-        .flags = FDF_DMABUF | (is_rgba ? FDF_RGBA : 0),
+        .flags = FDF_DMABUF | (is_rgba ? FDF_RGBA : 0) | (is_afbc ? FDF_AFBC : 0),
         .seq = ++frame_seq,
     };
     struct iovec iov = { &m, sizeof m };
@@ -170,9 +172,10 @@ static int send_fd_frame(struct dmabuf_buf *b)
         clock_gettime(CLOCK_MONOTONIC, &now);
         double dt = (now.tv_sec - t_last_log.tv_sec) + (now.tv_nsec - t_last_log.tv_nsec) / 1e9;
         if (dt > 0.0) {
-            fprintf(stderr, "wlhost: %llu frames, %.1f fps (%.1fs, replaced %llu, direct dma-buf %ux%u %s)\n",
+            fprintf(stderr, "wlhost: %llu frames, %.1f fps (%.1fs, replaced %llu, direct dma-buf %ux%u %s %s)\n",
                     (unsigned long long)sent_frames, log_frames / dt, dt,
-                    (unsigned long long)replaced_frames, b->width, b->height, is_rgba ? "RGBA" : "BGRA");
+                    (unsigned long long)replaced_frames, b->width, b->height,
+                    is_rgba ? "RGBA" : "BGRA", is_afbc ? "AFBC" : "linear");
         }
         t_last_log = now;
         log_frames = 0;
@@ -425,13 +428,19 @@ static void bind_dmabuf(struct wl_client *c, void *data, uint32_t ver, uint32_t 
     if (ver > 3) ver = 3;
     struct wl_resource *r = wl_resource_create(c, &zwp_linux_dmabuf_v1_interface, ver, id);
     wl_resource_set_implementation(r, &dmabuf_impl, NULL, NULL);
+    /* Advertise both RGBA (ABGR8888/XBGR8888) and BGRA (ARGB8888/XRGB8888 — required by
+     * wlroots wlr_output default render_format XRGB8888) with ARM AFBC 16x16|SPARSE + LINEAR. */
     static const uint32_t fmts[] = {
         DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR8888,
         DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888,
     };
+    const uint64_t afbc = DRM_FORMAT_MOD_ARM_AFBC_16X16_SPARSE;
     for (size_t i = 0; i < sizeof(fmts) / sizeof(fmts[0]); i++) {
         zwp_linux_dmabuf_v1_send_format(r, fmts[i]);
-        if (ver >= 3) zwp_linux_dmabuf_v1_send_modifier(r, fmts[i], 0, 0);
+        if (ver >= 3) {
+            zwp_linux_dmabuf_v1_send_modifier(r, fmts[i], (uint32_t)(afbc >> 32), (uint32_t)(afbc & 0xffffffffu));
+            zwp_linux_dmabuf_v1_send_modifier(r, fmts[i], 0, 0);
+        }
     }
 }
 
@@ -1354,6 +1363,9 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--touch") && i + 1 < argc) touch_path = argv[++i];
         else if (!strcmp(argv[i], "--pen") && i + 1 < argc) pen_path = argv[++i];
         else if (!strcmp(argv[i], "--grab")) GRAB = 1;
+        else if (!strcmp(argv[i], "--wl-touch") || !strcmp(argv[i], "--native-touch")) touch_via_pointer = 0;
+        else if (!strcmp(argv[i], "--pointer-touch")) touch_via_pointer = 1;
+        else if (!strcmp(argv[i], "--idle-hz") && i + 1 < argc) idle_hz = atoi(argv[++i]);
     }
     if (HZ < 30 || HZ > 144) HZ = 90;
     clock_gettime(CLOCK_MONOTONIC, &t_start);
@@ -1431,7 +1443,8 @@ int main(int argc, char **argv)
     wl_event_loop_add_signal(ev_loop, SIGTERM, on_sig, NULL);
     wl_event_loop_add_signal(ev_loop, SIGINT, on_sig, NULL);
 
-    fprintf(stderr, "wlhost: listening on %s (%dx%d @ %d Hz) -> %s.sock\n", sock_name, W, H, HZ, fb_path);
+    fprintf(stderr, "wlhost: listening on %s (%dx%d @ %d Hz, idle=%d Hz, touch=%s) -> %s.sock\n",
+            sock_name, W, H, HZ, idle_hz, touch_via_pointer ? "wl_pointer" : "wl_touch", fb_path);
     wl_display_run(wl_dpy);
 
     drop_client();
