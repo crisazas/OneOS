@@ -4,6 +4,11 @@
 # while keeping Logout (re-locking labwc) delegated to upstream /usr/bin/omarchy-system.
 set -euo pipefail
 case "${1:-}" in
+  suspend)
+    if [[ -r /tmp/keys.pid ]]; then
+      exec sudo kill -USR1 "$(cat /tmp/keys.pid)"
+    fi
+    ;;
   reboot|shutdown)
     if [[ -x /tmp/x400/shortcuts/return-oneui.sh ]]; then
       exec /tmp/x400/shortcuts/return-oneui.sh

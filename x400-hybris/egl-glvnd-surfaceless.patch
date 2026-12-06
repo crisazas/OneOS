@@ -219,7 +219,7 @@
  }
  
  static EGLSurface _my_eglCreatePlatformWindowSurfaceEXT(EGLDisplay dpy, EGLConfig config,
-@@ -396,7 +569,20 @@
+@@ -396,7 +569,26 @@
  	return result;
  }
  
@@ -228,12 +228,18 @@
 +
 +EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface surface, EGLint attribute, EGLint *value)
 +{
-+	/* BaseNativeWindow hardcodes NATIVE_WINDOW_BUFFER_AGE=2 regardless of true
-+	 * swapchain age (3 buffers / newly allocated / resized), corrupting partial
-+	 * update clients like Firefox. Returning 0 forces safe full-buffer redraws. */
++	/* Real per-buffer swapchain age is tracked in WaylandNativeWindow::bufferAge().
++	 * Set HYBRIS_NO_BUFFER_AGE=1 to force full-buffer redraws (age=0) if needed. */
 +	if (attribute == EGL_BUFFER_AGE_KHR && value != NULL && egl_helper_has_mapping(surface)) {
-+		*value = 0;
-+		return EGL_TRUE;
++		static int no_age = -1;
++		if (no_age < 0) {
++			const char *v = getenv("HYBRIS_NO_BUFFER_AGE");
++			no_age = (v && v[0] == '1') ? 1 : 0;
++		}
++		if (no_age) {
++			*value = 0;
++			return EGL_TRUE;
++		}
 +	}
 +	HYBRIS_DLSYSM(egl, &_eglQuerySurface, "eglQuerySurface");
 +	return (*_eglQuerySurface)(dpy, surface, attribute, value);

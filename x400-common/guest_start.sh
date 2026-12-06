@@ -77,6 +77,12 @@ if [ -d "$STAGE/x400/lib" ]; then
     mkdir -p "$R/tmp/x400/lib" && $BB mount --bind "$STAGE/x400/lib" "$R/tmp/x400/lib" && say "x400 Vulkan layer bound at /tmp/x400/lib" || say "!!! x400 Vulkan layer could not be bound"
 fi
 
+# Tune VM for zram swap (keeps file/executable cache in RAM and avoids swap readahead stalls)
+if grep -q zram /proc/swaps 2>/dev/null; then
+    echo 100 > /proc/sys/vm/swappiness 2>/dev/null || true
+    echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
+fi
+
 # Native Mali-G68 libhybris stack (runs in our already-private mount namespace after --make-rprivate /)
 USE_HYBRIS=0
 if [ "${X400_GPU:-auto}" != zink ] && [ "${X400_GPU:-auto}" != sw ] && [ -f "$STAGE/x400/hybris/lib/libEGL_libhybris.so.0" ]; then

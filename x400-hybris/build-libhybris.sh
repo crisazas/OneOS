@@ -52,6 +52,7 @@ sudo cp "$ROOT/x400-hybris/test_mali_egl.c" "$WORK/"
 sudo cp "$ROOT/x400-hybris/android17-hooks.patch" "$WORK/"
 sudo cp "$ROOT/x400-hybris/egl-glvnd-surfaceless.patch" "$WORK/"
 sudo cp "$ROOT/x400-hybris/wayland-dmabuf.patch" "$WORK/"
+sudo cp "$ROOT/x400-hybris/wayland-buffer-age.patch" "$WORK/"
 sudo cp "$ROOT/x400-hybris/hybris_gbm.c" "$ROOT/x400-hybris/gbm_backend_abi.h" "$WORK/"
 sudo cp "$ROOT/x400-hybris/hybris_vk_icd.c" "$WORK/"
 
@@ -63,6 +64,7 @@ sudo chroot "$R" /usr/bin/env LC_ALL=C sh -c '
     patch -p1 < /tmp/hybris-build/android17-hooks.patch
     patch -p1 < /tmp/hybris-build/egl-glvnd-surfaceless.patch
     patch -p1 < /tmp/hybris-build/wayland-dmabuf.patch
+    patch -p1 < /tmp/hybris-build/wayland-buffer-age.patch
     cd hybris
     # Generate zwp_linux_dmabuf_v1 client protocol for eglplatform_wayland and vulkanplatform_wayland
     wayland-scanner client-header /usr/share/wayland-protocols/unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml platforms/wayland/linux-dmabuf-unstable-v1-client-protocol.h

@@ -1,0 +1,160 @@
+--- a/hybris/platforms/common/nativewindowbase.h	2026-12-03 22:50:56.022073066 -0600
++++ b/hybris/platforms/common/nativewindowbase.h	2026-12-05 23:00:26.879172836 -0600
+@@ -86,6 +86,7 @@
+ 	virtual unsigned int queueLength() const = 0;
+ 	virtual unsigned int transformHint() const = 0;
+ 	virtual unsigned int getUsage() const = 0;
++	virtual int bufferAge() const { return 0; }
+ 	//perform interfaces
+ 	virtual int setBuffersFormat(int format) = 0;
+ 	virtual int setBuffersDimensions(int width, int height) = 0;
+--- a/hybris/platforms/common/nativewindowbase.cpp	2026-12-03 22:50:56.022073066 -0600
++++ b/hybris/platforms/common/nativewindowbase.cpp	2026-12-05 23:00:26.879320425 -0600
+@@ -349,8 +349,7 @@
+ 			*value = 1;
+ 			return NO_ERROR;
+ 		case NATIVE_WINDOW_BUFFER_AGE:
+-			// sure :)
+-			*value = 2;
++			*value = self->bufferAge();
+ 			return NO_ERROR;
+ #endif
+ #if ANDROID_VERSION_MAJOR>=9
+--- a/hybris/platforms/wayland/wayland_window_common.h	2026-12-05 23:00:26.875852127 -0600
++++ b/hybris/platforms/wayland/wayland_window_common.h	2026-12-05 23:00:26.881625315 -0600
+@@ -45,6 +45,7 @@
+         : wlbuffer(0)
+         , busy(0)
+         , youngest(0)
++        , age(0)
+         , other(0)
+         , creation_callback(0)
+     {}
+@@ -58,14 +59,17 @@
+         ANativeWindowBuffer::stride = other->stride;
+         this->wlbuffer = NULL;
+         this->creation_callback = NULL;
++        this->age = 0;
+         this->busy = 0;
+         this->other = other;
+         this->youngest = 0;
++        this->age = 0;
+     }
+ 
+     struct wl_buffer *wlbuffer;
+     int busy;
+     int youngest;
++    int age;
+     ANativeWindowBuffer *other;
+     struct wl_callback *creation_callback;
+ 
+--- a/hybris/platforms/wayland/wayland_window_common.cpp	2026-12-05 23:00:26.875681512 -0600
++++ b/hybris/platforms/wayland/wayland_window_common.cpp	2026-12-05 23:00:26.882968525 -0600
+@@ -250,6 +250,7 @@
+     pthread_cond_init(&cond, NULL);
+     m_queueReads = 0;
+     m_freeBufs = 0;
++    m_lastDequeued = NULL;
+     m_damage_rects = NULL;
+     m_damage_n_rects = 0;
+     WaylandNativeWindow::setBufferCount(3);
+@@ -398,6 +399,7 @@
+     }
+     assert(it != m_bufList.end());
+ 
++    if (m_lastDequeued == wnb) m_lastDequeued = NULL;
+     wnb->busy = 0;
+     ++m_freeBufs;
+     HYBRIS_TRACE_COUNTER("wayland-platform", "m_freeBufs", "%i", m_freeBufs);
+@@ -474,12 +476,17 @@
+     return m_usage;
+ }
+ 
++int WaylandNativeWindow::bufferAge() const {
++    return m_lastDequeued ? m_lastDequeued->age : 0;
++}
++
+ int WaylandNativeWindow::setBuffersFormat(int format) {
+     lock();
+     if (format != m_format)
+     {
+         TRACE("old-format:x%x new-format:x%x", m_format, format);
+         m_format = format;
++        for (auto it = m_bufList.begin(); it != m_bufList.end(); ++it) (*it)->age = 0;
+         /* Buffers will be re-allocated when dequeued */
+     } else {
+         TRACE("format:x%x", format);
+@@ -521,6 +528,7 @@
+     }
+     m_bufList.clear();
+     m_freeBufs = 0;
++    m_lastDequeued = NULL;
+ }
+ 
+ WaylandNativeWindowBuffer *WaylandNativeWindow::addBuffer() {
+@@ -582,6 +590,7 @@
+         TRACE("old-size:%ix%i new-size:%ix%i", m_width, m_height, width, height);
+         m_width = width;
+         m_height = height;
++        for (auto it = m_bufList.begin(); it != m_bufList.end(); ++it) (*it)->age = 0;
+         /* Buffers will be re-allocated when dequeued */
+     } else {
+         TRACE("size:%ix%i", width, height);
+--- a/hybris/egl/platforms/wayland/wayland_window.h	2026-12-05 23:00:26.875457213 -0600
++++ b/hybris/egl/platforms/wayland/wayland_window.h	2026-12-05 23:00:26.881884295 -0600
+@@ -81,6 +81,7 @@
+     virtual unsigned int queueLength() const;
+     virtual unsigned int transformHint() const;
+     virtual unsigned int getUsage() const;
++    virtual int bufferAge() const;
+     // perform calls
+     virtual int setUsage(uint64_t usage);
+     virtual int setBuffersFormat(int format);
+@@ -111,6 +112,7 @@
+     pthread_cond_t cond;
+     int m_queueReads;
+     int m_freeBufs;
++    WaylandNativeWindowBuffer *m_lastDequeued;
+     EGLint *m_damage_rects, m_damage_n_rects;
+     struct wl_callback *frame_callback;
+     int m_swap_interval;
+--- a/hybris/egl/platforms/wayland/wayland_window.cpp	2026-12-05 23:00:26.875290705 -0600
++++ b/hybris/egl/platforms/wayland/wayland_window.cpp	2026-12-05 23:00:26.883210563 -0600
+@@ -128,6 +128,7 @@
+     }
+ 
+     wnb->busy = 1;
++    m_lastDequeued = wnb;
+     *buffer = wnb;
+     queue.push_back(wnb);
+     --m_freeBufs;
+@@ -198,6 +199,11 @@
+         m_window->attached_width = wnb->width;
+         m_window->attached_height = wnb->height;
+ 
++        for (auto it = m_bufList.begin(); it != m_bufList.end(); ++it) {
++            if (*it == wnb) (*it)->age = 1;
++            else if ((*it)->age > 0) (*it)->age++;
++        }
++        if (m_lastDequeued == wnb) m_lastDequeued = NULL;
+         fronted.push_back(wnb);
+     }
+ 
+--- a/hybris/vulkan/platforms/wayland/wayland_window.h	2026-12-05 23:00:26.876084622 -0600
++++ b/hybris/vulkan/platforms/wayland/wayland_window.h	2026-12-05 23:00:26.882150814 -0600
+@@ -77,6 +77,7 @@
+     virtual unsigned int queueLength() const;
+     virtual unsigned int transformHint() const;
+     virtual unsigned int getUsage() const;
++    virtual int bufferAge() const;
+     // perform calls
+     virtual int setUsage(uint64_t usage);
+     virtual int setBuffersFormat(int format);
+@@ -107,6 +108,7 @@
+     pthread_cond_t cond;
+     int m_queueReads;
+     int m_freeBufs;
++    WaylandNativeWindowBuffer *m_lastDequeued;
+     // TODO damage rects
+     struct android_native_rect_t *m_damage_rects;
+     size_t m_damage_n_rects;

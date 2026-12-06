@@ -394,6 +394,29 @@ def main() -> int:
             ],
         )
 
+    # Skip useless hyprctl spawns in Style.qml when not running on Hyprland (e.g. labwc)
+    style_qml = root / "usr/share/omarchy/shell/Commons/Style.qml"
+    if style_qml.exists():
+        patch_file(
+            style_qml,
+            [
+                (
+                    "skip hyprctl refresh outside Hyprland",
+                    """  function refresh() {
+    hyprctlProc.running = true
+    gapsOutProc.running = true
+    animationsProc.running = true
+  }""",
+                    """  function refresh() {
+    if (!Quickshell.env("HYPRLAND_INSTANCE_SIGNATURE")) return
+    hyprctlProc.running = true
+    gapsOutProc.running = true
+    animationsProc.running = true
+  }""",
+                ),
+            ],
+        )
+
     # Patch fastfetch GPU label so About reports native libhybris Mali-G68 instead of hardcoded Zink
     ff_old = (
         '"text": "case ${WLR_RENDERER:-} in gles2) echo \'GPU: OpenGL ES through Zink on Vulkan\' ;; '
@@ -412,6 +435,18 @@ def main() -> int:
         p = root / rel
         if p.exists():
             patch_file(p, [("fastfetch GPU label for libhybris", ff_old, ff_new)])
+    # Enable Firefox WebRender GPU acceleration on Mali-G68 in distribution policies.json
+    ff_pol = root / "usr/lib/firefox/distribution/policies.json"
+    if ff_pol.exists():
+        import json
+        data = json.loads(ff_pol.read_text(encoding="utf-8"))
+        prefs = data.setdefault("policies", {}).setdefault("Preferences", {})
+        if prefs.get("gfx.webrender.all", {}).get("Value") is not True:
+            prefs["gfx.webrender.all"] = {"Value": True, "Status": "default"}
+            ff_pol.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            print(f"patched {ff_pol}")
+        else:
+            print(f"already patched {ff_pol}")
     return 0
 
 

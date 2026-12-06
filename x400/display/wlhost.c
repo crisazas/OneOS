@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
@@ -36,7 +37,8 @@
 #define DRM_FORMAT_ARGB8888 0x34325241u /* 'AR24' = BGRA8888 in memory */
 #define DRM_FORMAT_XRGB8888 0x34325258u /* 'XR24' = BGRx8888 in memory */
 #endif
-#define DRM_FORMAT_MOD_ARM_AFBC_16X16_SPARSE 0x0800000000000041ULL
+#define DRM_FORMAT_MOD_ARM_AFBC_16X16_SPARSE           0x0800000000000041ULL
+#define DRM_FORMAT_MOD_ARM_AFBC_16X16_YTR_SPLIT_SPARSE 0x0800000000000071ULL
 
 static int W = 2112, H = 1320, HZ = 90, ROT = 1, GRAB = 0;
 static const char *sock_name = "wayland-host";
@@ -134,6 +136,7 @@ static int send_fd_frame(struct dmabuf_buf *b)
 {
     if (csock < 0 || !b || b->fd < 0) return -1;
     int is_rgba = (b->format == DRM_FORMAT_ABGR8888 || b->format == DRM_FORMAT_XBGR8888);
+    int is_afbc_ytr = (b->modifier == DRM_FORMAT_MOD_ARM_AFBC_16X16_YTR_SPLIT_SPARSE);
     int is_afbc = (b->modifier == DRM_FORMAT_MOD_ARM_AFBC_16X16_SPARSE);
     struct fd_msg m = {
         .type = FDM_FRAME,
@@ -145,7 +148,8 @@ static int send_fd_frame(struct dmabuf_buf *b)
         .offset = b->offset,
         .mapoffset = 0,
         .maxsize = (b->stride ? b->stride : b->width * 4) * b->height,
-        .flags = FDF_DMABUF | (is_rgba ? FDF_RGBA : 0) | (is_afbc ? FDF_AFBC : 0),
+        .flags = FDF_DMABUF | (is_rgba ? FDF_RGBA : 0) |
+                 (is_afbc_ytr ? FDF_AFBC_YTR_SPLIT : (is_afbc ? FDF_AFBC : 0)),
         .seq = ++frame_seq,
     };
     struct iovec iov = { &m, sizeof m };
@@ -175,7 +179,8 @@ static int send_fd_frame(struct dmabuf_buf *b)
             fprintf(stderr, "wlhost: %llu frames, %.1f fps (%.1fs, replaced %llu, direct dma-buf %ux%u %s %s)\n",
                     (unsigned long long)sent_frames, log_frames / dt, dt,
                     (unsigned long long)replaced_frames, b->width, b->height,
-                    is_rgba ? "RGBA" : "BGRA", is_afbc ? "AFBC" : "linear");
+                    is_rgba ? "RGBA" : "BGRA",
+                    is_afbc_ytr ? "AFBC-YTR-SPLIT" : (is_afbc ? "AFBC" : "linear"));
         }
         t_last_log = now;
         log_frames = 0;
@@ -243,11 +248,60 @@ static uint32_t last_input_ms = 0;
 static int idle_hz = 30;
 static int touch_via_pointer = 1; /* cosmic-comp winit drops wl_touch; pointer mode gives instant 1-finger tap/drag + 2-finger scroll */
 
+/* ---- Exynos Mali-G68 touch-boost (lifts GPU min_clock one step during active input, zero idle drain) ---- */
+static int gpu_boost_fd = -1;
+static int gpu_boosted = 0;
+static int gpu_boost_khz = 351000;
+static int gpu_base_khz = 221000;
+static struct wl_event_source *gpu_boost_timer = NULL;
+
+static void gpu_set_min_khz(int khz)
+{
+    if (gpu_boost_fd < 0) return;
+    char buf[32];
+    int n = snprintf(buf, sizeof buf, "%d\n", khz);
+    if (n > 0) (void)pwrite(gpu_boost_fd, buf, (size_t)n, 0);
+}
+
+static int on_gpu_boost_timeout(void *data)
+{
+    (void)data;
+    if (gpu_boosted) {
+        gpu_set_min_khz(gpu_base_khz);
+        gpu_boosted = 0;
+    }
+    return 0;
+}
+
+static void gpu_boost_init(void)
+{
+    const char *en = getenv("X400_GPU_BOOST");
+    if (en && en[0] == '0') return;
+    const char *khz = getenv("X400_GPU_BOOST_KHZ");
+    if (khz && atoi(khz) >= 221000) gpu_boost_khz = atoi(khz);
+    gpu_boost_fd = open("/sys/kernel/gpu/gpu_min_clock", O_RDWR | O_CLOEXEC);
+    if (gpu_boost_fd >= 0) {
+        char buf[32] = {0};
+        if (pread(gpu_boost_fd, buf, sizeof(buf) - 1, 0) > 0 && atoi(buf) > 0)
+            gpu_base_khz = atoi(buf);
+        gpu_boost_timer = wl_event_loop_add_timer(ev_loop, on_gpu_boost_timeout, NULL);
+        fprintf(stderr, "wlhost: GPU touch-boost enabled (%d -> %d kHz during input, 1.5s hold)\n",
+                gpu_base_khz, gpu_boost_khz);
+    }
+}
+
 static void note_input(void)
 {
     uint32_t t = now_ms();
     int was_idle = (t - last_input_ms) >= 2500;
     last_input_ms = t;
+    if (gpu_boost_fd >= 0 && gpu_boost_timer) {
+        if (!gpu_boosted) {
+            gpu_set_min_khz(gpu_boost_khz);
+            gpu_boosted = 1;
+        }
+        wl_event_source_timer_update(gpu_boost_timer, 1500);
+    }
     if (was_idle && vsync_armed && main_surf && !wl_list_empty(&main_surf->active_cbs)) {
         /* Wake immediately from 30 Hz idle pacing back to 90 Hz on first input event */
         struct itimerspec off = { {0, 0}, {0, 0} };
@@ -434,10 +488,12 @@ static void bind_dmabuf(struct wl_client *c, void *data, uint32_t ver, uint32_t 
         DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR8888,
         DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888,
     };
+    const uint64_t afbc_ytr = DRM_FORMAT_MOD_ARM_AFBC_16X16_YTR_SPLIT_SPARSE;
     const uint64_t afbc = DRM_FORMAT_MOD_ARM_AFBC_16X16_SPARSE;
     for (size_t i = 0; i < sizeof(fmts) / sizeof(fmts[0]); i++) {
         zwp_linux_dmabuf_v1_send_format(r, fmts[i]);
         if (ver >= 3) {
+            zwp_linux_dmabuf_v1_send_modifier(r, fmts[i], (uint32_t)(afbc_ytr >> 32), (uint32_t)(afbc_ytr & 0xffffffffu));
             zwp_linux_dmabuf_v1_send_modifier(r, fmts[i], (uint32_t)(afbc >> 32), (uint32_t)(afbc & 0xffffffffu));
             zwp_linux_dmabuf_v1_send_modifier(r, fmts[i], 0, 0);
         }
@@ -932,12 +988,31 @@ static int touch_btn_down = 0;
 static int touch_scroll_have = 0;
 static double touch_scroll_lx = 0.0, touch_scroll_ly = 0.0;
 
+static char power_path[256] = "/tmp/fb/power";
+static uint32_t power_check_ms = 0;
+static int screen_off_cached = 0;
+
+static int screen_is_off(void)
+{
+    uint32_t t = now_ms();
+    if (t - power_check_ms < 60) return screen_off_cached;
+    power_check_ms = t;
+    int fd = open(power_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { screen_off_cached = 0; return 0; }
+    char c = '2';
+    ssize_t n = read(fd, &c, 1);
+    close(fd);
+    screen_off_cached = (n == 1 && c == '0') ? 1 : 0;
+    return screen_off_cached;
+}
+
 static int on_touch_ev(int fd, uint32_t mask, void *data)
 {
     (void)mask; (void)data;
     struct input_event evs[64];
     ssize_t n = read(fd, evs, sizeof evs);
     if (n <= 0) return 0;
+    if (screen_is_off()) return 0;
     note_input();
     int cnt = (int)(n / sizeof evs[0]);
     for (int k = 0; k < cnt; k++) {
@@ -1437,6 +1512,8 @@ int main(int argc, char **argv)
     if (pen_path && strcmp(pen_path, "none") != 0 && open_evdev(pen_path, GRAB, &ev_pen) == 0)
         ev_pen.src = wl_event_loop_add_fd(ev_loop, ev_pen.fd, WL_EVENT_READABLE, on_pen_ev, NULL);
 
+    setpriority(PRIO_PROCESS, 0, -10);
+    gpu_boost_init();
     hotplug_timer = wl_event_loop_add_timer(ev_loop, on_hotplug_timer, NULL);
     wl_event_source_timer_update(hotplug_timer, 500);
     pad_hold_timer = wl_event_loop_add_timer(ev_loop, on_pad_hold_timer, NULL);
@@ -1447,6 +1524,8 @@ int main(int argc, char **argv)
             sock_name, W, H, HZ, idle_hz, touch_via_pointer ? "wl_pointer" : "wl_touch", fb_path);
     wl_display_run(wl_dpy);
 
+    if (gpu_boosted) gpu_set_min_khz(gpu_base_khz);
+    if (gpu_boost_fd >= 0) close(gpu_boost_fd);
     drop_client();
     if (ev_touch.fd >= 0) close(ev_touch.fd);
     if (ev_pen.fd >= 0) close(ev_pen.fd);

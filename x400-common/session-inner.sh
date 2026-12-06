@@ -253,9 +253,9 @@ if [ "$DE" = omarchy ]; then
     LABWC_PRELOAD=/tmp/x400_wlr_rgba.so
   fi
   if [ -n "$LABWC_PRELOAD" ]; then
-    as_user env WAYLAND_DISPLAY=wayland-host LD_PRELOAD="$LABWC_PRELOAD" /usr/bin/labwc -m > "$LABWC_LOG" 2>&1 &
+    nice -n -10 as_user env WAYLAND_DISPLAY=wayland-host LD_PRELOAD="$LABWC_PRELOAD" /usr/bin/labwc -m > "$LABWC_LOG" 2>&1 &
   else
-    as_user env WAYLAND_DISPLAY=wayland-host /usr/bin/labwc -m > "$LABWC_LOG" 2>&1 &
+    nice -n -10 as_user env WAYLAND_DISPLAY=wayland-host /usr/bin/labwc -m > "$LABWC_LOG" 2>&1 &
   fi
   LABWC_PID=$!
 

@@ -18,6 +18,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -141,11 +142,12 @@ static int vk_init(ANativeWindow *win, int width, int height)
   return 0;
 }
 
-// imports a dma-buf (linear or AFBC 16x16|SPARSE, BGRA or RGBA, one plane) as a VkImage; takes ownership of nothing: it dups fd
+// imports a dma-buf (linear or AFBC 16x16|SPARSE or AFBC 16x16|YTR|SPLIT|SPARSE, BGRA or RGBA, one plane) as a VkImage; takes ownership of nothing: it dups fd
 static int vk_import(struct fdbuf *fb, int fd, const struct fd_msg *m)
 {
   VkFormat fmt = (m->flags & FDF_RGBA) ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
-  uint64_t mod = (m->flags & FDF_AFBC) ? 0x0800000000000041ULL : 0ULL;
+  uint64_t mod = (m->flags & FDF_AFBC_YTR_SPLIT) ? 0x0800000000000071ULL
+               : ((m->flags & FDF_AFBC) ? 0x0800000000000041ULL : 0ULL);
   VkSubresourceLayout pl = { .offset = m->offset, .size = 0, .rowPitch = m->stride };
   VkImageDrmFormatModifierExplicitCreateInfoEXT dmi = { VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, NULL, mod, 1, &pl };
   VkExternalMemoryImageCreateInfo emi = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, &dmi, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
@@ -156,10 +158,12 @@ static int vk_import(struct fdbuf *fb, int fd, const struct fd_msg *m)
   static int logged_path = 0;
   if (!logged_path) {
     logged_path = 1;
+    const char *mstr = (m->flags & FDF_AFBC_YTR_SPLIT) ? "AFBC-YTR-SPLIT"
+                     : ((m->flags & FDF_AFBC) ? "AFBC" : "linear");
     fprintf(stderr, "x400-display: vulkan import %ux%u %s %s (path=%s)\n",
             m->width, m->height,
             (m->flags & FDF_RGBA) ? "RGBA" : "BGRA",
-            (m->flags & FDF_AFBC) ? "AFBC" : "linear",
+            mstr,
             (fmt == vk.fmt) ? "vkCmdCopyImage" : "vkCmdBlitImage");
   }
   VkMemoryRequirements mr; vkGetImageMemoryRequirements(vk.dev, fb->img, &mr);
@@ -293,6 +297,7 @@ static int sock_frame(int s, ANativeWindow *win, int width, int height, uint64_t
 JNIEXPORT jint JNICALL Java_X400Display_nRun(JNIEnv *env, jclass type, jobject surface, jstring file, jint width, jint height)
 {
   (void)type;
+  setpriority(PRIO_PROCESS, 0, -10);
   struct sigaction sa = { .sa_handler = on_signal };
   sigemptyset(&sa.sa_mask);
   sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL); sigaction(SIGHUP, &sa, NULL);

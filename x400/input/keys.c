@@ -17,8 +17,80 @@
 #include <unistd.h>
 
 static volatile int stopping;
+static volatile int suspend_req;
 static void on_sig(int n) { (void)n; stopping = 1; }
+static void on_usr1(int n) { (void)n; suspend_req = 1; }
 static void on_chld(int n) { (void)n; while (waitpid(-1, NULL, WNOHANG) > 0) {} }
+
+static void write_str_file(const char *path, const char *s)
+{
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+  if (fd < 0) return;
+  (void)write(fd, s, strlen(s));
+  close(fd);
+}
+
+static void lock_desktop(void)
+{
+  /* Lock Omarchy shell if running (non-blocking, best-effort). */
+  if (access("/usr/bin/omarchy-shell", X_OK) != 0) return;
+  pid_t p = fork();
+  if (p == 0) {
+    setsid();
+    int z = open("/dev/null", O_RDWR);
+    if (z >= 0) { dup2(z, 0); dup2(z, 1); dup2(z, 2); if (z > 2) close(z); }
+    execl("/bin/sh", "sh", "-c",
+          "XDG_RUNTIME_DIR=/run/user/$(id -u x400 2>/dev/null || echo 12000) "
+          "OMARCHY_PATH=/usr/share/omarchy "
+          "setpriv --reuid=x400 --regid=x400 --init-groups /usr/bin/omarchy-shell -q omarchy.lock lock",
+          (char *)NULL);
+    _exit(127);
+  }
+}
+
+static int try_mem_suspend(void)
+{
+  const char *no = getenv("X400_NO_SUSPEND");
+  if (no && no[0] == '1') return -1;
+  int fd = open("/sys/power/state", O_WRONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  ssize_t n = write(fd, "mem", 3);
+  int err = errno;
+  close(fd);
+  if (n == 3) return 0;
+  errno = err;
+  return -1;
+}
+
+static int bl_read(const char *dir, const char *name);
+static int bl_write(const char *dir, int v);
+
+static void do_sleep(const char *bl, struct pollfd pf[2], int quiet, int *off, int *saved, int *power)
+{
+  lock_desktop();
+  *saved = bl_read(bl, "brightness");
+  if (*saved <= 0) *saved = bl_read(bl, "max_brightness") / 4;
+  write_str_file("/tmp/fb/power", "0\n");
+  bl_write(bl, 0);
+  *off = 1;
+  if (!quiet) fprintf(stderr, "keys: power -> screen off + lock, attempting mem suspend\n");
+  usleep(180000);
+  if (try_mem_suspend() == 0) {
+    /* Woke up from real deep sleep via hardware IRQ (e.g. Power button):
+     * drain wakeup key events briefly, then bring panel + backlight right back. */
+    usleep(220000);
+    struct input_event drain;
+    for (int j = 0; j < 2; j++)
+      if (pf[j].fd >= 0) while (read(pf[j].fd, &drain, sizeof drain) == sizeof drain) {}
+    *power = 0;
+    write_str_file("/tmp/fb/power", "2\n");
+    bl_write(bl, *saved > 0 ? *saved : 1);
+    *off = 0;
+    if (!quiet) fprintf(stderr, "keys: resumed from mem suspend -> screen on\n");
+  } else if (!quiet) {
+    fprintf(stderr, "keys: mem suspend skipped/busy (%s), staying in panel-off\n", strerror(errno));
+  }
+}
 
 static long now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000 + t.tv_nsec / 1000000; }
 
@@ -57,7 +129,14 @@ int main(int argc, char **argv)
   }
   struct sigaction sa = { .sa_handler = on_sig }; sigemptyset(&sa.sa_mask);
   sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL); sigaction(SIGHUP, &sa, NULL);
+  struct sigaction su = { .sa_handler = on_usr1 }; sigemptyset(&su.sa_mask);
+  sigaction(SIGUSR1, &su, NULL);
   struct sigaction sc = { .sa_handler = on_chld, .sa_flags = SA_RESTART }; sigemptyset(&sc.sa_mask); sigaction(SIGCHLD, &sc, NULL);
+  {
+    char pids[32]; snprintf(pids, sizeof pids, "%d\n", (int)getpid());
+    write_str_file("/tmp/keys.pid", pids);
+    write_str_file("/tmp/fb/power", "2\n");
+  }
   struct pollfd pf[2];
   for (int i = 0; i < 2; i++) {
     if (i && !strcmp(dev[0], dev[1])) { pf[i].fd = -1; continue; }
@@ -68,7 +147,17 @@ int main(int argc, char **argv)
   char pct_up[16], pct_down[16]; snprintf(pct_up, sizeof pct_up, "%d%%+", step); snprintf(pct_down, sizeof pct_down, "%d%%-", step);
   if (!quiet) fprintf(stderr, "keys: reading %s and %s without grab, backlight %s\n", dev[0], dev[1], bl);
   while (!stopping) {
+    if (suspend_req && !off) {
+      suspend_req = 0;
+      do_sleep(bl, pf, quiet, &off, &saved, &power);
+      continue;
+    }
     if (poll(pf, 2, 500) < 0 && errno != EINTR) break;
+    if (suspend_req && !off) {
+      suspend_req = 0;
+      do_sleep(bl, pf, quiet, &off, &saved, &power);
+      continue;
+    }
     for (int i = 0; i < 2; i++) {
       if (!(pf[i].revents & POLLIN)) continue;
       struct input_event e;
@@ -85,15 +174,21 @@ int main(int argc, char **argv)
           else if (e.value == 0 && power) {
             power = 0;
             if (now_ms() - pdown > shortms) continue;
-            if (!off) { saved = bl_read(bl, "brightness"); if (saved <= 0) saved = bl_read(bl, "max_brightness") / 4; if (bl_write(bl, 0) == 0) off = 1; }
-            else { bl_write(bl, saved > 0 ? saved : 1); off = 0; }
-            if (!quiet) fprintf(stderr, "keys: power -> screen %s\n", off ? "off" : "on");
+            if (!off) {
+              do_sleep(bl, pf, quiet, &off, &saved, &power);
+            } else {
+              write_str_file("/tmp/fb/power", "2\n");
+              bl_write(bl, saved > 0 ? saved : 1);
+              off = 0;
+              if (!quiet) fprintf(stderr, "keys: power -> screen on\n");
+            }
           }
         }
       }
     }
   }
-  if (off && saved > 0) bl_write(bl, saved);
+  if (off) { write_str_file("/tmp/fb/power", "2\n"); if (saved > 0) bl_write(bl, saved); }
+  unlink("/tmp/keys.pid");
   for (int i = 0; i < 2; i++) if (pf[i].fd >= 0) close(pf[i].fd);
   return 0;
 }

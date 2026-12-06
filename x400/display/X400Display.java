@@ -36,7 +36,10 @@ public final class X400Display {
         // stays dark though the layer is composed.
         if (power) powerOn();
         setProjection(w, h);
-        if (!System.getenv().containsKey("X400_HZ_AUTO")) lockRefresh(Float.parseFloat(System.getenv().getOrDefault("X400_HZ", "90")));
+        float wantHz = Float.parseFloat(System.getenv().getOrDefault("X400_HZ", "90"));
+        boolean hzAuto = System.getenv().containsKey("X400_HZ_AUTO");
+        if (!hzAuto) lockRefresh(wantHz);
+        if (power) startPowerWatcher(file, hzAuto ? 0f : wantHz);
         Object layer = null, queue = null, surface = null;
         int result;
         try {
@@ -88,13 +91,46 @@ public final class X400Display {
         }
     }
 
-    private static void powerOn() {
+    private static void setPowerMode(int mode) {
         try {
-            SC.getMethod("setDisplayPowerMode", Class.forName("android.os.IBinder"), int.class).invoke(null, displayToken(), 2);
-            log("panel powered on (POWER_MODE_NORMAL)");
+            SC.getMethod("setDisplayPowerMode", Class.forName("android.os.IBinder"), int.class).invoke(null, displayToken(), mode);
+            log("panel power mode -> " + (mode == 0 ? "POWER_MODE_OFF" : "POWER_MODE_NORMAL"));
         } catch (Throwable refused) {
-            log("the panel could not be powered on (" + refused + ")");
+            log("setDisplayPowerMode(" + mode + ") refused (" + refused + ")");
         }
+    }
+
+    private static void powerOn() {
+        setPowerMode(2);
+    }
+
+    // Watches <fb_dir>/power written by guest keys daemon: "0" = POWER_MODE_OFF (sleep), "2" = POWER_MODE_NORMAL (wake)
+    private static void startPowerWatcher(final String fbFile, final float wantHz) {
+        final java.io.File pf = new java.io.File(new java.io.File(fbFile).getParentFile(), "power");
+        Thread t = new Thread(new Runnable() {
+            public void run() {
+                int cur = 2;
+                while (true) {
+                    try {
+                        Thread.sleep(60);
+                        if (!pf.exists()) continue;
+                        java.io.FileInputStream fis = new java.io.FileInputStream(pf);
+                        byte[] buf = new byte[8];
+                        int n = fis.read(buf);
+                        fis.close();
+                        if (n <= 0) continue;
+                        int want = (buf[0] == '0') ? 0 : 2;
+                        if (want != cur) {
+                            cur = want;
+                            setPowerMode(want);
+                            if (want == 2 && wantHz > 0f) lockRefresh(wantHz);
+                        }
+                    } catch (Throwable ignored) { }
+                }
+            }
+        }, "x400-power");
+        t.setDaemon(true);
+        t.start();
     }
 
     // One UI's framework (stopped) is what normally gives the panel its landscape projection; our own surfaceflinger starts with the panel's native
