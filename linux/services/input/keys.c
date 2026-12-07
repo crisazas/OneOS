@@ -65,7 +65,7 @@ static int try_mem_suspend(void)
 static int bl_read(const char *dir, const char *name);
 static int bl_write(const char *dir, int v);
 
-static void do_sleep(const char *bl, struct pollfd pf[2], int quiet, int *off, int *saved, int *power)
+static void do_sleep(const char *bl, struct pollfd pf[3], int quiet, int *off, int *saved, int *power)
 {
   lock_desktop();
   *saved = bl_read(bl, "brightness");
@@ -80,7 +80,7 @@ static void do_sleep(const char *bl, struct pollfd pf[2], int quiet, int *off, i
      * drain wakeup key events briefly, then bring panel + backlight right back. */
     usleep(220000);
     struct input_event drain;
-    for (int j = 0; j < 2; j++)
+    for (int j = 0; j < 3; j++)
       if (pf[j].fd >= 0) while (read(pf[j].fd, &drain, sizeof drain) == sizeof drain) {}
     *power = 0;
     write_str_file("/tmp/fb/power", "2\n");
@@ -116,16 +116,17 @@ static int bl_write(const char *dir, int v)
 
 int main(int argc, char **argv)
 {
-  const char *dev[2] = { "/dev/input/event0", "/dev/input/event1" }, *bl = "/sys/class/backlight/panel";
+  const char *dev[3] = { "/dev/input/event0", "/dev/input/event1", NULL }, *bl = "/sys/class/backlight/panel";
   int step = 5, shortms = 800, quiet = 0;
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--step") && i + 1 < argc) step = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--short") && i + 1 < argc) shortms = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--up") && i + 1 < argc) dev[0] = argv[++i];
     else if (!strcmp(argv[i], "--down") && i + 1 < argc) dev[1] = argv[++i];
+    else if (!strcmp(argv[i], "--pwr") && i + 1 < argc) dev[2] = argv[++i];
     else if (!strcmp(argv[i], "--bl") && i + 1 < argc) bl = argv[++i];
     else if (!strcmp(argv[i], "--quiet")) quiet = 1;
-    else { fprintf(stderr, "usage: keys [--step N] [--short MS] [--up DEV] [--down DEV] [--bl DIR] [--quiet]\n"); return 2; }
+    else { fprintf(stderr, "usage: keys [--step N] [--short MS] [--up DEV] [--down DEV] [--pwr DEV] [--bl DIR] [--quiet]\n"); return 2; }
   }
   struct sigaction sa = { .sa_handler = on_sig }; sigemptyset(&sa.sa_mask);
   sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL); sigaction(SIGHUP, &sa, NULL);
@@ -137,29 +138,33 @@ int main(int argc, char **argv)
     write_str_file("/tmp/keys.pid", pids);
     write_str_file("/tmp/fb/power", "2\n");
   }
-  struct pollfd pf[2];
-  for (int i = 0; i < 2; i++) {
-    if (i && !strcmp(dev[0], dev[1])) { pf[i].fd = -1; continue; }
-    pf[i].fd = open(dev[i], O_RDONLY | O_CLOEXEC | O_NONBLOCK); pf[i].events = POLLIN;
+  struct pollfd pf[3];
+  for (int i = 0; i < 3; i++) {
+    pf[i].fd = -1; pf[i].events = POLLIN;
+    if (!dev[i] || !dev[i][0]) continue;
+    int dup = 0;
+    for (int j = 0; j < i; j++) if (dev[j] && !strcmp(dev[j], dev[i])) dup = 1;
+    if (dup) continue;
+    pf[i].fd = open(dev[i], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (pf[i].fd < 0) { fprintf(stderr, "keys: %s: %s\n", dev[i], strerror(errno)); return 1; }
   }
   int held[2] = { 0, 0 }, repeated[2] = { 0, 0 }, combo = 0, power = 0, off = 0, saved = -1; long pdown = 0;
   char pct_up[16], pct_down[16]; snprintf(pct_up, sizeof pct_up, "%d%%+", step); snprintf(pct_down, sizeof pct_down, "%d%%-", step);
-  if (!quiet) fprintf(stderr, "keys: reading %s and %s without grab, backlight %s\n", dev[0], dev[1], bl);
+  if (!quiet) fprintf(stderr, "keys: reading %s, %s%s%s without grab, backlight %s\n", dev[0], dev[1], dev[2] ? ", " : "", dev[2] ? dev[2] : "", bl);
   while (!stopping) {
     if (suspend_req && !off) {
       suspend_req = 0;
       do_sleep(bl, pf, quiet, &off, &saved, &power);
       continue;
     }
-    if (poll(pf, 2, 500) < 0 && errno != EINTR) break;
+    if (poll(pf, 3, 500) < 0 && errno != EINTR) break;
     if (suspend_req && !off) {
       suspend_req = 0;
       do_sleep(bl, pf, quiet, &off, &saved, &power);
       continue;
     }
-    for (int i = 0; i < 2; i++) {
-      if (!(pf[i].revents & POLLIN)) continue;
+    for (int i = 0; i < 3; i++) {
+      if (pf[i].fd < 0 || !(pf[i].revents & POLLIN)) continue;
       struct input_event e;
       while (read(pf[i].fd, &e, sizeof e) == sizeof e) {
         if (e.type != EV_KEY) continue;
@@ -189,6 +194,6 @@ int main(int argc, char **argv)
   }
   if (off) { write_str_file("/tmp/fb/power", "2\n"); if (saved > 0) bl_write(bl, saved); }
   unlink("/tmp/keys.pid");
-  for (int i = 0; i < 2; i++) if (pf[i].fd >= 0) close(pf[i].fd);
+  for (int i = 0; i < 3; i++) if (pf[i].fd >= 0) close(pf[i].fd);
   return 0;
 }
