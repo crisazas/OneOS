@@ -635,9 +635,39 @@ n=0; while [ $n -lt 50 ] && [ ! -S "$XDG_RUNTIME_DIR/wayland-x400" ]; do sleep 0
 [ "${DISPLAY_BACKEND:-wlhost}" = drm ] && [ -S "$XDG_RUNTIME_DIR/wayland-x400" ] && : > /tmp/linux-drm-ready
 export WAYLAND_DISPLAY=wayland-x400 QT_QPA_PLATFORM=wayland
 export X400_ROTATE=${X400_ROTATE:-${DISPLAY_AUTO_ROTATE:-1}}
+# Enable Qualcomm msm_vidc hardware VPU (/dev/video32 decoder, /dev/video33 encoder)
+# transparently for all V4L2-M2M processes (FFmpeg, GStreamer, mpv, VLC, browsers).
+VPU_SHIM=""
+if [ -c /dev/video32 ]; then
+  for vd in /dev/video32 /dev/video33; do [ -e "$vd" ] && chmod 0666 "$vd" 2>/dev/null || true; done
+  if [ -f /tmp/libv4l2_msm_vidc.so ]; then
+    if [ -w /usr/lib ] 2>/dev/null; then
+      cp -f /tmp/libv4l2_msm_vidc.so /usr/lib/libv4l2_msm_vidc.so 2>/dev/null && chmod 755 /usr/lib/libv4l2_msm_vidc.so 2>/dev/null || true
+    fi
+    if [ -r /usr/lib/libv4l2_msm_vidc.so ]; then
+      VPU_SHIM=/usr/lib/libv4l2_msm_vidc.so
+    else
+      VPU_SHIM=/tmp/libv4l2_msm_vidc.so
+    fi
+  elif [ -r /usr/lib/libv4l2_msm_vidc.so ]; then
+    VPU_SHIM=/usr/lib/libv4l2_msm_vidc.so
+  fi
+  if [ -n "$VPU_SHIM" ]; then
+    case ":${LD_PRELOAD:-}:" in
+      *":$VPU_SHIM:"*) ;;
+      *) export LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD:}$VPU_SHIM" ;;
+    esac
+    if [ -d /etc/profile.d ] && [ -w /etc/profile.d ] 2>/dev/null; then
+      printf 'if [ -c /dev/video32 ] && [ -r "%s" ]; then\n  case ":${LD_PRELOAD:-}:" in *":%s:"*) ;; *) export LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD:}%s" ;; esac\nfi\n' \
+        "$VPU_SHIM" "$VPU_SHIM" "$VPU_SHIM" > /etc/profile.d/oneos-vpu.sh
+      chmod 644 /etc/profile.d/oneos-vpu.sh 2>/dev/null || true
+    fi
+    echo "oneos-linux: hardware VPU enabled ($VPU_SHIM -> /dev/video32)" >> /tmp/gpu-choice.txt
+  fi
+fi
 if [ "$SD_USER" = 1 ]; then
-  as_user systemctl --user import-environment WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_MENU_PREFIX KDE_FULL_SESSION KDE_SESSION_VERSION VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER QSG_RHI_BACKEND QT_QUICK_CONTROLS_STYLE QT_QUICK_CONTROLS_MOBILE QT_QPA_PLATFORMTHEME PLASMA_PLATFORM PLASMA_DEFAULT_SHELL XDG_CONFIG_DIRS MOZ_ENABLE_WAYLAND MOZ_USE_XINPUT2 MOZ_DISABLE_RDD_SANDBOX 2>/dev/null || true
-  command -v dbus-update-activation-environment >/dev/null && as_user dbus-update-activation-environment --systemd WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_MENU_PREFIX KDE_FULL_SESSION KDE_SESSION_VERSION VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER QSG_RHI_BACKEND QT_QUICK_CONTROLS_STYLE QT_QUICK_CONTROLS_MOBILE QT_QPA_PLATFORMTHEME PLASMA_PLATFORM PLASMA_DEFAULT_SHELL XDG_CONFIG_DIRS MOZ_ENABLE_WAYLAND MOZ_USE_XINPUT2 MOZ_DISABLE_RDD_SANDBOX 2>/dev/null || true
+  as_user systemctl --user import-environment WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_MENU_PREFIX KDE_FULL_SESSION KDE_SESSION_VERSION VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER QSG_RHI_BACKEND QT_QUICK_CONTROLS_STYLE QT_QUICK_CONTROLS_MOBILE QT_QPA_PLATFORMTHEME PLASMA_PLATFORM PLASMA_DEFAULT_SHELL XDG_CONFIG_DIRS MOZ_ENABLE_WAYLAND MOZ_USE_XINPUT2 MOZ_DISABLE_RDD_SANDBOX ${VPU_SHIM:+LD_PRELOAD} 2>/dev/null || true
+  command -v dbus-update-activation-environment >/dev/null && as_user dbus-update-activation-environment --systemd WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_MENU_PREFIX KDE_FULL_SESSION KDE_SESSION_VERSION VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER QSG_RHI_BACKEND QT_QUICK_CONTROLS_STYLE QT_QUICK_CONTROLS_MOBILE QT_QPA_PLATFORMTHEME PLASMA_PLATFORM PLASMA_DEFAULT_SHELL XDG_CONFIG_DIRS MOZ_ENABLE_WAYLAND MOZ_USE_XINPUT2 MOZ_DISABLE_RDD_SANDBOX ${VPU_SHIM:+LD_PRELOAD} 2>/dev/null || true
 fi
 
 if [ "${DISPLAY_BACKEND:-wlhost}" = drm ] && command -v kscreen-doctor >/dev/null; then
@@ -686,9 +716,9 @@ as_user kded6 > /tmp/kded.log 2>&1 &
 [ -x "$L/org_kde_powerdevil" ] && { as_user "$L/org_kde_powerdevil" > /tmp/powerdevil.log 2>&1 & }
 sleep 0.5
 if ls "$UH/.cache"/ksycoca6_* >/dev/null 2>&1; then
-  as_user kbuildsycoca6 > /tmp/syc.log 2>&1 &
+  as_user kbuildsycoca6 > /tmp/syc.log 2>&1 || true
 else
-  as_user kbuildsycoca6 --noincremental > /tmp/syc.log 2>&1
+  as_user kbuildsycoca6 --noincremental > /tmp/syc.log 2>&1 || true
 fi
 
 QDBUS=$(command -v qdbus6 || command -v qdbus || true)

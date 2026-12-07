@@ -95,11 +95,14 @@ fi
 $CC $COMMON_CF "$ROOT/linux/services/input/keys.c" -o "$OUT/keys" $COMMON_LD
 $CC $COMMON_CF "$ROOT/linux/services/input/pend.c" -o "$OUT/pend" $COMMON_LD -lm
 
-echo "== [$DISTRO] building distro-agnostic x400_kwin_input.so, x400_wlr_rgba.so, and drm_filter_virtual.so"
+echo "== [$DISTRO] building distro-agnostic x400_kwin_input.so, x400_wlr_rgba.so, drm_filter_virtual.so, and libv4l2_msm_vidc.so"
 $CC -O2 -Wall -shared -fPIC --sysroot="$R" "$ROOT/linux/common/kwin-input-shim.c" -o "$OUT/x400_kwin_input.so" -ldl
 $CC -O2 -Wall -shared -fPIC --sysroot="$R" "$ROOT/linux/common/wlr-rgba-shim.c" -o "$OUT/x400_wlr_rgba.so" -ldl
 if [ -f "$R/usr/include/xf86drmMode.h" ]; then
     $CC -O2 -Wall -shared -fPIC --sysroot="$R" -I"$R/usr/include/libdrm" "$ROOT/linux/common/drm-filter-virtual.c" -o "$OUT/drm_filter_virtual.so" -ldl
+fi
+if [ -f "$ROOT/linux/vpu/v4l2_msm_vidc.c" ]; then
+    $CC -O2 -Wall -Wextra -shared -fPIC --sysroot="$R" "$ROOT/linux/vpu/v4l2_msm_vidc.c" -o "$OUT/libv4l2_msm_vidc.so" -ldl -lpthread
 fi
 
 echo "== [$DISTRO] building Vulkan layer libVkLayer_x400_drmid.so"

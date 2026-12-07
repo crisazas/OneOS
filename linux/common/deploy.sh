@@ -153,7 +153,7 @@ adb_ push "$COM/guest_prepare.sh" "$COM/guest_start.sh" "$COM/persist-reset.sh" 
          "$ROOT/out/display/x400-display.dex" "$ROOT/out/display/libx400display.so" \
          "$ROOT/linux/display/display.sh" "$BINS/keys" "$BINS/pend" \
          "$BINS/x400_kwin_input.so" "$INC/" >/dev/null
-for optb in capture inputd wlhost x400_wlr_rgba.so drm_filter_virtual.so; do
+for optb in capture inputd wlhost x400_wlr_rgba.so drm_filter_virtual.so libv4l2_msm_vidc.so; do
     [ -f "$BINS/$optb" ] && adb_ push "$BINS/$optb" "$INC/$optb" >/dev/null
 done
 adb_ push "$TMPENV" "$INC/distro.env" >/dev/null
