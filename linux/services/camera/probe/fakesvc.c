@@ -36,6 +36,7 @@ static struct svc_entry svcs[] = {
 	{ "media.camera.proxy", "android.hardware.ICameraServiceProxy" },
 	{ "media.camera.worker", "com.samsung.android.camera.ICameraServiceWorker" },
 	{ "edmnativehelper", "mdm.edmnativehelperservice" },
+	{ "CustomFrequencyManagerService", "android.os.ICustomFrequencyManager" },
 	{ "permission", "android.os.IPermissionController" },
 	{ "processinfo", "android.os.IProcessInfoService" },
 	{ "batterystats", "com.android.internal.app.IBatteryStats" },
@@ -94,6 +95,18 @@ static binder_status_t on_transact(AIBinder *binder, transaction_code_t code,
 		AParcel_writeInt32(out, EX_UNSUPPORTED_OPERATION);
 		AParcel_writeInt32(out, -1);	/* null String16 message */
 		AParcel_writeInt32(out, 0);	/* no remote stack trace header */
+		return STATUS_OK;
+	}
+	if (!strcmp(svc, "media.camera.worker")) {
+		/* ICameraServiceWorker (Samsung): 3=queryPackageName(uid,pid)->String16, 4=acquireRequestInjector->null,
+		 * 6=getDeviceOrientation->0, 7=getDeviceInjectorOverride->false, others void. */
+		AParcel_writeInt32(out, 0);	/* binder exception: none */
+		if (code == 3)
+			AParcel_writeInt32(out, -1);	/* null String16 */
+		else if (code == 4)
+			AParcel_writeStrongBinder(out, NULL);
+		else if (code == 6 || code == 7)
+			AParcel_writeInt32(out, 0);
 		return STATUS_OK;
 	}
 	AParcel_writeInt32(out, 0);	/* binder exception: none */

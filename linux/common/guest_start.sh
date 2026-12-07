@@ -185,6 +185,22 @@ if [ -d "$LSTAGE/vpu-ffmpeg/lib" ] && [ -c /dev/video32 ]; then
     fi
     [ "$VFF_BOUND" -gt 0 ] && say "patched VPU FFmpeg bound ($VFF_BOUND libs over $LIBDIR)"
 fi
+# Bind OneOS native libcamera (oneos pipeline handler) over matching SONAME targets in $R$LIBDIR
+if [ -d "$LSTAGE/libcamera/lib" ]; then
+    LC_BOUND=0
+    for sl in "$LSTAGE/libcamera/lib"/libcamera*.so.[0-9]*; do
+        [ -f "$sl" ] && [ ! -L "$sl" ] || continue
+        bn=$(basename "$sl")
+        soname=$(printf '%s\n' "$bn" | $BB sed 's/^\(.*\.so\.[0-9][0-9]*\.[0-9][0-9]*\)\..*$/\1/')
+        [ -e "$R$LIBDIR/$soname" ] || continue
+        tgt=$($BB readlink "$R$LIBDIR/$soname" 2>/dev/null || echo "$soname")
+        case "$tgt" in /*) dst="$R$tgt" ;; *) dst="$R$LIBDIR/$tgt" ;; esac
+        if [ -f "$dst" ] && $BB mount --bind "$sl" "$dst"; then
+            LC_BOUND=$((LC_BOUND + 1))
+        fi
+    done
+    [ "$LC_BOUND" -gt 0 ] && say "OneOS libcamera bound ($LC_BOUND libs over $LIBDIR)"
+fi
 
 for f in capture wlhost inputd keys pend x400_kwin_input.so x400_kwin_hz.so x400_wlr_rgba.so drm_filter_virtual.so libv4l2_msm_vidc.so session-inner.sh cpu-sample.sh; do
     [ -f "$LSTAGE/$f" ] || continue

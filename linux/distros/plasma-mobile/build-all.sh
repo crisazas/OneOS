@@ -16,16 +16,18 @@ ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 SKIP_ROOTFS=0
 REBUILD_TURNIP=0
 REBUILD_FFMPEG=0
+REBUILD_LIBCAMERA=0
 IMG_OPT=""
 while [ $# -gt 0 ]; do
     case "$1" in
-        --skip-rootfs)    SKIP_ROOTFS=1 ;;
-        --rebuild-turnip) REBUILD_TURNIP=1 ;;
-        --rebuild-ffmpeg) REBUILD_FFMPEG=1 ;;
-        --erofs)          IMG_OPT="--erofs" ;;
-        --ext4)           IMG_OPT="--ext4" ;;
+        --skip-rootfs)       SKIP_ROOTFS=1 ;;
+        --rebuild-turnip)    REBUILD_TURNIP=1 ;;
+        --rebuild-ffmpeg)    REBUILD_FFMPEG=1 ;;
+        --rebuild-libcamera) REBUILD_LIBCAMERA=1 ;;
+        --erofs)             IMG_OPT="--erofs" ;;
+        --ext4)              IMG_OPT="--ext4" ;;
         -h|--help)
-            echo "usage: $0 [--skip-rootfs] [--rebuild-turnip] [--rebuild-ffmpeg] [--erofs|--ext4]" >&2
+            echo "usage: $0 [--skip-rootfs] [--rebuild-turnip] [--rebuild-ffmpeg] [--rebuild-libcamera] [--erofs|--ext4]" >&2
             exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
@@ -46,37 +48,45 @@ find_ndk() {
 }
 
 if [ "$SKIP_ROOTFS" = 0 ]; then
-    echo "== [1/7] Building Plasma Mobile Arch Linux ARM rootfs + image"
+    echo "== [1/8] Building Plasma Mobile Arch Linux ARM rootfs + image"
     sh "$ROOT/linux/distros/plasma-mobile/build-rootfs.sh" $IMG_OPT
 else
-    echo "== [1/7] Skipping rootfs build (--skip-rootfs)"
+    echo "== [1/8] Skipping rootfs build (--skip-rootfs)"
 fi
 
-echo "== [2/7] Building Plasma Mobile guest binaries (out/plasma-mobile/bins/)"
+echo "== [2/8] Building Plasma Mobile guest binaries (out/plasma-mobile/bins/)"
 sh "$ROOT/linux/common/build-guest-bins.sh" plasma-mobile
 
 if [ "$REBUILD_TURNIP" = 1 ] || [ ! -f "$ROOT/out/turnip/install/opt/turnip/lib/libvulkan_freedreno.so" ]; then
-    echo "== [3/7] Building Mesa Turnip KGSL Vulkan driver"
+    echo "== [3/8] Building Mesa Turnip KGSL Vulkan driver"
     sh "$ROOT/linux/turnip/build-turnip.sh"
 else
-    echo "== [3/7] Mesa Turnip KGSL already built (pass --rebuild-turnip to force)"
+    echo "== [3/8] Mesa Turnip KGSL already built (pass --rebuild-turnip to force)"
 fi
 
 if [ "$REBUILD_FFMPEG" = 1 ] || ! ls "$ROOT/out/plasma-mobile/ffmpeg-v4l2/usr/lib"/libavcodec.so.* >/dev/null 2>&1; then
-    echo "== [4/7] Building patched VPU FFmpeg (V4L2-M2M DRM_PRIME + PTS + AV1)"
+    echo "== [4/8] Building patched VPU FFmpeg (V4L2-M2M DRM_PRIME + PTS + AV1)"
     bash "$ROOT/linux/vpu/build-ffmpeg-v4l2.sh" "$ROOT/out/plasma-mobile-rootfs"
 else
-    echo "== [4/7] Patched VPU FFmpeg already built (pass --rebuild-ffmpeg to force)"
+    echo "== [4/8] Patched VPU FFmpeg already built (pass --rebuild-ffmpeg to force)"
 fi
 
-echo "== [5/7] Building Android Bluetooth AIDL HCI bridge (oneos_bthci + bthci-pty)"
+echo "== [5/8] Building Android Bluetooth AIDL HCI bridge (oneos_bthci + bthci-pty)"
 sh "$ROOT/linux/bluetooth/build.sh"
 
-echo "== [6/7] Building Android Camera (AIDL/HIDL) & Audio daemons"
+echo "== [6/8] Building Android Camera (AIDL/HIDL) & Audio daemons"
 sh "$ROOT/linux/services/camera/build.sh" android
 sh "$ROOT/linux/services/audio/build-android.sh"
 
-echo "== [7/7] Building Android Direct-IO loop helper (x400-loopdio)"
+if [ "$REBUILD_LIBCAMERA" = 1 ] || ! ls "$ROOT/out/plasma-mobile/libcamera/usr/lib"/libcamera.so.* >/dev/null 2>&1 || \
+   [ "$ROOT/linux/services/camera/libcamera-oneos/oneos.cpp" -nt "$ROOT/out/plasma-mobile/libcamera/usr/lib/libcamera.so.0.7.2" ]; then
+    echo "== [7/8] Building OneOS native libcamera pipeline handler"
+    sh "$ROOT/linux/services/camera/build-libcamera.sh" plasma-mobile "$ROOT/out/plasma-mobile-rootfs"
+else
+    echo "== [7/8] OneOS native libcamera already built (pass --rebuild-libcamera to force)"
+fi
+
+echo "== [8/8] Building Android Direct-IO loop helper (x400-loopdio)"
 NDK_DIR=$(find_ndk) || { echo "ERROR: Android NDK not found (set ANDROID_NDK_HOME)" >&2; exit 1; }
 mkdir -p "$ROOT/out/display"
 "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang" \
@@ -90,6 +100,7 @@ sha256sum \
     "$ROOT/out/plasma-mobile/bins/x400-pwbridge" \
     "$ROOT/out/plasma-mobile/bins/drm_filter_virtual.so" \
     "$ROOT/out/turnip/install/opt/turnip/lib/libvulkan_freedreno.so" \
+    "$ROOT/out/plasma-mobile/libcamera/usr/lib/libcamera.so.0.7.2" \
     "$ROOT/out/bluetooth/oneos_bthci" \
     "$ROOT/out/camera/x400-camd" \
     "$ROOT/out/camera/fakesvc" \

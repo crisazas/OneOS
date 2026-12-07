@@ -226,6 +226,18 @@ else
     su_ "rm -rf $LSTAGE/vpu-ffmpeg"
 fi
 
+# Optional OneOS native libcamera pipeline handler (enables plasma-camera & libcamera apps over x400-camd)
+ONEOS_LIBCAM="$ROOT/out/$DISTRO/libcamera/usr"
+if [ -d "$ONEOS_LIBCAM/lib" ] && ls "$ONEOS_LIBCAM/lib"/libcamera.so.* >/dev/null 2>&1; then
+    tar -C "$ONEOS_LIBCAM" -cf /tmp/linux-libcamera.tar lib
+    adb_ push /tmp/linux-libcamera.tar /data/local/tmp/linux-libcamera.tar >/dev/null
+    rm -f /tmp/linux-libcamera.tar
+    su_ "rm -rf $LSTAGE/libcamera && mkdir -p $LSTAGE/libcamera && /data/adb/ksu/bin/busybox tar -C $LSTAGE/libcamera -xf /data/local/tmp/linux-libcamera.tar && rm -f /data/local/tmp/linux-libcamera.tar && chown -R 0:0 $LSTAGE/libcamera && chmod -R a+rX $LSTAGE/libcamera"
+    echo "OneOS native libcamera (oneos pipeline handler) staged ($DISTRO)"
+else
+    su_ "rm -rf $LSTAGE/libcamera"
+fi
+
 # Optional native libhybris stack (Arch / Omarchy on non-Turnip devices)
 if [ "${GPU_BACKEND:-}" != turnip ] && { [ "$DISTRO" = arch ] || [ "$DISTRO" = omarchy ]; } && [ -f "$ROOT/out/hybris/install/opt/hybris/lib/libEGL_libhybris.so.0" ]; then
     tar -C "$ROOT/out/hybris/install/opt/hybris" --exclude='*.c' --exclude='*.sh' --exclude='gdb.cmd' --exclude='*.py' -cf /tmp/x400-hybris.tar .

@@ -310,14 +310,61 @@ static void on_quit(void *data, int sig)
 	pw_main_loop_quit(loop);
 }
 
+static int load_cam_list(struct cam *cams, int maxn, const char *which)
+{
+	FILE *f = fopen("/tmp/x400-cam-list", "r");
+	int n = 0;
+
+	if (f) {
+		char line[256];
+		while (n < maxn && fgets(line, sizeof line, f)) {
+			unsigned int id = 0;
+			int rot = 0;
+			float focal = 0.0f;
+			char facing[16] = { 0 };
+			int pos = 0;
+			if (sscanf(line, "%u %15s %d %f %n", &id, facing, &rot, &focal, &pos) < 4)
+				continue;
+			int is_back = !strcmp(facing, "back");
+			if (!strcmp(which, "back") && !is_back) continue;
+			if (!strcmp(which, "front") && is_back) continue;
+			char *lbl = line + pos;
+			size_t l = strlen(lbl);
+			while (l > 0 && (lbl[l - 1] == '\n' || lbl[l - 1] == '\r')) lbl[--l] = '\0';
+			char *nstr = malloc(48);
+			snprintf(nstr, 48, "x400-camera-%u", id);
+			if (id == 0) snprintf(nstr, 48, "x400-camera-back");
+			else if (id == 1) snprintf(nstr, 48, "x400-camera-front");
+			cams[n].name = nstr;
+			cams[n].desc = strdup(l > 0 ? lbl : (is_back ? "Rear Camera" : "Front Camera"));
+			cams[n].id = id;
+			n++;
+		}
+		fclose(f);
+	}
+	if (n == 0) {
+		if (strcmp(which, "front") != 0 && n < maxn) {
+			cams[n].name = "x400-camera-back";
+			cams[n].desc = "Rear Camera";
+			cams[n].id = 0;
+			n++;
+		}
+		if (strcmp(which, "back") != 0 && n < maxn) {
+			cams[n].name = "x400-camera-front";
+			cams[n].desc = "Front Camera";
+			cams[n].id = 1;
+			n++;
+		}
+	}
+	return n;
+}
+
 int main(int argc, char **argv)
 {
-	static struct cam cams[2] = {
-		{ .name = "x400-camera-back",  .desc = "Rear Camera",  .id = 0 },
-		{ .name = "x400-camera-front", .desc = "Front Camera", .id = 1 },
-	};
+	static struct cam cams[8];
 	const char *which = argc > 1 ? argv[1] : "both";
 	const char *pm = getenv("X400_CAM_PORTRAIT");
+	int ncams = 0;
 
 	if (getenv("X400_CAM_SOCK")) sockpath = getenv("X400_CAM_SOCK");
 	if (pm && atoi(pm) > 0) portrait_mode = 1;
@@ -326,14 +373,19 @@ int main(int argc, char **argv)
 	loop = pw_main_loop_new(NULL);
 	pw_loop_add_signal(pw_main_loop_get_loop(loop), SIGINT, on_quit, NULL);
 	pw_loop_add_signal(pw_main_loop_get_loop(loop), SIGTERM, on_quit, NULL);
-	for (int i = 0; i < 2; i++) {
-		if (!strcmp(which, "back") && cams[i].id != 0) continue;
-		if (!strcmp(which, "front") && cams[i].id != 1) continue;
+
+	/* Wait briefly for x400-camd to write /tmp/x400-cam-list on session boot */
+	for (int w = 0; w < 20 && access("/tmp/x400-cam-list", R_OK) != 0; w++)
+		usleep(250000);
+	ncams = load_cam_list(cams, 8, which);
+
+	for (int i = 0; i < ncams; i++) {
 		if (cam_publish(&cams[i]) < 0) { fprintf(stderr, "camsrc: cannot publish %s\n", cams[i].name); return 1; }
-		fprintf(stderr, "camsrc: published %s (Android camera %u, portrait=%d)\n", cams[i].name, cams[i].id, portrait_mode);
+		fprintf(stderr, "camsrc: published %s '%s' (Android camera %u, portrait=%d)\n",
+			cams[i].name, cams[i].desc, cams[i].id, portrait_mode);
 	}
 	pw_main_loop_run(loop);
-	for (int i = 0; i < 2; i++)
+	for (int i = 0; i < ncams; i++)
 		if (cams[i].stream) { stop_reader(&cams[i]); pw_stream_destroy(cams[i].stream); }
 	pw_main_loop_destroy(loop);
 	pw_deinit();

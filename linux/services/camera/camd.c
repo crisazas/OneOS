@@ -135,12 +135,180 @@ static void cam_close(struct cam *c)
 	free(c);
 }
 
+static int find_parent_logical(ACameraManager *mgr, const char *phys_id, char *out, size_t outsz)
+{
+	ACameraIdList *list = NULL;
+	if (ACameraManager_getCameraIdList(mgr, &list) != ACAMERA_OK || !list)
+		return 0;
+	int found = 0;
+	for (int i = 0; i < list->numCameras && !found; i++) {
+		ACameraMetadata *md = NULL;
+		if (ACameraManager_getCameraCharacteristics(mgr, list->cameraIds[i], &md) != ACAMERA_OK || !md)
+			continue;
+		ACameraMetadata_const_entry e;
+		if (ACameraMetadata_getConstEntry(md, ACAMERA_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS, &e) == ACAMERA_OK && e.count > 0) {
+			const char *p = (const char *)e.data.u8;
+			const char *end = p + e.count;
+			while (p < end) {
+				size_t len = strnlen(p, (size_t)(end - p));
+				if (len > 0 && strlen(phys_id) == len && memcmp(p, phys_id, len) == 0) {
+					snprintf(out, outsz, "%s", list->cameraIds[i]);
+					found = 1;
+					break;
+				}
+				p += len + 1;
+			}
+		}
+		ACameraMetadata_free(md);
+	}
+	ACameraManager_deleteCameraIdList(list);
+	return found;
+}
+
+struct cam_desc {
+	uint32_t id;
+	int facing;		/* 0=front, 1=back */
+	int rotation;
+	float focal;
+	char label[64];
+};
+
+static int add_unique_cam(struct cam_desc *arr, int *n, int maxn, ACameraManager *mgr, const char *id_str)
+{
+	if (*n >= maxn) return 0;
+	char *endp = NULL;
+	unsigned long id = strtoul(id_str, &endp, 10);
+	if (!endp || *endp != '\0') return 0;
+	for (int i = 0; i < *n; i++)
+		if (arr[i].id == (uint32_t)id) return 0;
+
+	ACameraMetadata *md = NULL;
+	if (ACameraManager_getCameraCharacteristics(mgr, id_str, &md) != ACAMERA_OK || !md)
+		return 0;
+	ACameraMetadata_const_entry e;
+	int facing = -1, rot = 0;
+	float focal = 0.0f;
+	if (ACameraMetadata_getConstEntry(md, ACAMERA_LENS_FACING, &e) == ACAMERA_OK)
+		facing = (e.data.u8[0] == ACAMERA_LENS_FACING_BACK) ? 1 : 0;
+	if (ACameraMetadata_getConstEntry(md, ACAMERA_SENSOR_ORIENTATION, &e) == ACAMERA_OK)
+		rot = e.data.i32[0];
+	if (ACameraMetadata_getConstEntry(md, ACAMERA_LENS_INFO_AVAILABLE_FOCAL_LENGTHS, &e) == ACAMERA_OK && e.count > 0)
+		focal = e.data.f[0];
+	ACameraMetadata_free(md);
+	if (facing < 0) return 0;
+
+	/* Deduplicate sensors with identical facing + focal length (e.g. Samsung logical 0 vs physical 5, front 1 vs cropped 3). */
+	for (int i = 0; i < *n; i++) {
+		float df = arr[i].focal - focal;
+		if (df < 0) df = -df;
+		if (arr[i].facing == facing && df < 0.05f)
+			return 0;
+	}
+	arr[*n].id = (uint32_t)id;
+	arr[*n].facing = facing;
+	arr[*n].rotation = rot;
+	arr[*n].focal = focal;
+	arr[*n].label[0] = '\0';
+	(*n)++;
+	return 1;
+}
+
+static void write_camera_list(const char *sockpath)
+{
+	struct cam_desc cams[16];
+	int n = 0;
+	ACameraManager *mgr = ACameraManager_create();
+	ACameraIdList *list = NULL;
+
+	if (mgr && ACameraManager_getCameraIdList(mgr, &list) == ACAMERA_OK && list) {
+		/* Pass 1: public logical/standalone cameras (keeps main id=0 and front id=1 first) */
+		for (int i = 0; i < list->numCameras; i++)
+			add_unique_cam(cams, &n, 16, mgr, list->cameraIds[i]);
+		/* Pass 2: physical subcameras of logical multi-cameras (e.g. S25 3x telephoto id=6) */
+		for (int i = 0; i < list->numCameras; i++) {
+			ACameraMetadata *md = NULL;
+			if (ACameraManager_getCameraCharacteristics(mgr, list->cameraIds[i], &md) != ACAMERA_OK || !md)
+				continue;
+			ACameraMetadata_const_entry e;
+			if (ACameraMetadata_getConstEntry(md, ACAMERA_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS, &e) == ACAMERA_OK && e.count > 0) {
+				const char *p = (const char *)e.data.u8;
+				const char *end = p + e.count;
+				while (p < end) {
+					size_t len = strnlen(p, (size_t)(end - p));
+					if (len > 0 && len < 16) {
+						char pid[16];
+						memcpy(pid, p, len);
+						pid[len] = '\0';
+						add_unique_cam(cams, &n, 16, mgr, pid);
+					}
+					p += len + 1;
+				}
+			}
+			ACameraMetadata_free(md);
+		}
+		ACameraManager_deleteCameraIdList(list);
+	}
+	if (mgr) ACameraManager_delete(mgr);
+	if (n == 0) return;
+
+	/* Assign descriptive human-readable lens labels */
+	int nback = 0, nfront = 0;
+	float min_bf = 1e9f, max_bf = -1.0f;
+	for (int i = 0; i < n; i++) {
+		if (cams[i].facing == 1) {
+			nback++;
+			if (cams[i].focal < min_bf) min_bf = cams[i].focal;
+			if (cams[i].focal > max_bf) max_bf = cams[i].focal;
+		} else {
+			nfront++;
+		}
+	}
+	for (int i = 0; i < n; i++) {
+		if (cams[i].facing == 0) {
+			if (nfront == 1) snprintf(cams[i].label, sizeof cams[i].label, "Front Camera");
+			else snprintf(cams[i].label, sizeof cams[i].label, "Front Camera (%.1fmm)", cams[i].focal);
+		} else if (nback == 1) {
+			snprintf(cams[i].label, sizeof cams[i].label, "Rear Camera");
+		} else if (cams[i].focal <= min_bf + 0.05f && cams[i].focal < 3.5f) {
+			snprintf(cams[i].label, sizeof cams[i].label, "Rear Camera (Ultrawide)");
+		} else if (cams[i].focal >= max_bf - 0.05f && cams[i].focal > 6.2f) {
+			snprintf(cams[i].label, sizeof cams[i].label, "Rear Camera (Telephoto)");
+		} else {
+			snprintf(cams[i].label, sizeof cams[i].label, "Rear Camera (Wide)");
+		}
+	}
+
+	char dir[256], tmp[320], dst[320];
+	snprintf(dir, sizeof dir, "%s", sockpath);
+	char *slash = strrchr(dir, '/');
+	if (slash) *slash = '\0'; else snprintf(dir, sizeof dir, "/tmp");
+	snprintf(tmp, sizeof tmp, "%s/x400-cam-list.tmp", dir);
+	snprintf(dst, sizeof dst, "%s/x400-cam-list", dir);
+
+	FILE *f = fopen(tmp, "w");
+	if (!f) return;
+	for (int i = 0; i < n; i++) {
+		fprintf(f, "%u %s %d %.2f %s\n",
+			cams[i].id, cams[i].facing ? "back" : "front",
+			cams[i].rotation, cams[i].focal, cams[i].label);
+		say("discovered camera %u (%s, rot=%d, %.2fmm): %s",
+			cams[i].id, cams[i].facing ? "back" : "front",
+			cams[i].rotation, cams[i].focal, cams[i].label);
+	}
+	fclose(f);
+	chmod(tmp, 0644);
+	rename(tmp, dst);
+}
+
 static struct cam *cam_open(const char *id, uint32_t w, uint32_t h, uint32_t fps, frame_fn cb, void *user, camera_status_t *err)
 {
 	struct cam *c = calloc(1, sizeof *c);
 	camera_status_t st;
 	ACameraMetadata *md = NULL;
 	ACameraMetadata_const_entry e;
+	char parent_id[16] = { 0 };
+	const char *open_id = id;
+	const char *phys_id = NULL;
 
 	c->w = w; c->h = h; c->cb = cb; c->user = user; c->notify_fd = -1;
 	c->buf = malloc((size_t)w * h * 3 / 2);
@@ -151,14 +319,24 @@ static struct cam *cam_open(const char *id, uint32_t w, uint32_t h, uint32_t fps
 		ACameraMetadata_free(md);
 	}
 	ACameraDevice_StateCallbacks dcb = { .context = c, .onDisconnected = on_disc, .onError = on_err };
-	st = ACameraManager_openCamera(c->mgr, id, &dcb, &c->dev);
-	if (st != ACAMERA_OK) { say("openCamera %s: %d", id, st); goto fail; }
+	st = ACameraManager_openCamera(c->mgr, open_id, &dcb, &c->dev);
+	if ((st == ACAMERA_ERROR_INVALID_PARAMETER || st == ACAMERA_ERROR_CAMERA_DISCONNECTED) &&
+	    find_parent_logical(c->mgr, id, parent_id, sizeof parent_id)) {
+		say("camera %s is physical subcamera of logical %s", id, parent_id);
+		open_id = parent_id;
+		phys_id = id;
+		st = ACameraManager_openCamera(c->mgr, open_id, &dcb, &c->dev);
+	}
+	if (st != ACAMERA_OK) { say("openCamera %s: %d", open_id, st); goto fail; }
 	if (AImageReader_new(w, h, AIMAGE_FORMAT_YUV_420_888, 4, &c->reader) != AMEDIA_OK) { st = ACAMERA_ERROR_UNKNOWN; goto fail; }
 	AImageReader_ImageListener il = { c, on_image };
 	AImageReader_setImageListener(c->reader, &il);
 	AImageReader_getWindow(c->reader, &c->win);
 	ACaptureSessionOutputContainer_create(&c->outs);
-	ACaptureSessionOutput_create(c->win, &c->out);
+	if (phys_id)
+		ACaptureSessionPhysicalOutput_create(c->win, phys_id, &c->out);
+	else
+		ACaptureSessionOutput_create(c->win, &c->out);
 	ACaptureSessionOutputContainer_add(c->outs, c->out);
 	if ((st = ACameraDevice_createCaptureRequest(c->dev, TEMPLATE_PREVIEW, &c->req)) != ACAMERA_OK) { say("createCaptureRequest: %d", st); goto fail; }
 	ACameraOutputTarget_create(c->win, &c->target);
@@ -251,6 +429,43 @@ static int test_mode(const char *id, uint32_t w, uint32_t h, const char *out, in
 // ---- serve mode ----
 struct sctx { int fd; volatile int fail; uint32_t rot, facing; };
 
+/* Serialize Android camera ownership across client threads so rapid camera switching
+ * (e.g. plasma-camera switching Wide -> Front -> Ultrawide -> Telephoto) never races
+ * against the previous camera's cam_close() and hits ACAMERA_ERROR_MAX_CAMERA_IN_USE (-10011). */
+static pthread_mutex_t g_cam_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cam_cv = PTHREAD_COND_INITIALIZER;
+static int g_active_fd = -1;
+static int g_active_busy = 0;
+
+static void active_release(int fd)
+{
+	pthread_mutex_lock(&g_cam_mtx);
+	if (g_active_fd == fd) {
+		g_active_fd = -1;
+		g_active_busy = 0;
+		pthread_cond_broadcast(&g_cam_cv);
+	}
+	pthread_mutex_unlock(&g_cam_mtx);
+}
+
+static void active_claim(int fd)
+{
+	struct timespec dl;
+
+	pthread_mutex_lock(&g_cam_mtx);
+	if (g_active_busy && g_active_fd >= 0 && g_active_fd != fd)
+		shutdown(g_active_fd, SHUT_RDWR);
+	clock_gettime(CLOCK_REALTIME, &dl);
+	dl.tv_sec += 3;
+	while (g_active_busy && g_active_fd != fd) {
+		if (pthread_cond_timedwait(&g_cam_cv, &g_cam_mtx, &dl) != 0)
+			break;
+	}
+	g_active_fd = fd;
+	g_active_busy = 1;
+	pthread_mutex_unlock(&g_cam_mtx);
+}
+
 static int write_all(int fd, const void *b, size_t n)
 {
 	const char *p = b;
@@ -282,16 +497,23 @@ static void serve_client(int fd)
 	for (;;) {
 		ssize_t r = recv(fd, &rq, sizeof rq, MSG_WAITALL);
 		if (r != (ssize_t)sizeof rq || rq.magic != CAM_MAGIC) break;
-		if (c) { cam_close(c); c = NULL; }
+		if (c) { cam_close(c); c = NULL; active_release(fd); }
 		if (rq.cmd != CAM_REQ_OPEN) continue;
 		char id[16];
-		camera_status_t st;
+		camera_status_t st = ACAMERA_OK;
 		snprintf(id, sizeof id, "%u", rq.id);
 		say("client opens camera %s %ux%u@%u", id, rq.width, rq.height, rq.fps);
+		active_claim(fd);
 		s.fail = 0;
-		c = cam_open(id, rq.width, rq.height, rq.fps, s_frame, &s, &st);
+		for (int attempt = 0; attempt < 3; attempt++) {
+			c = cam_open(id, rq.width, rq.height, rq.fps, s_frame, &s, &st);
+			if (c || (st != ACAMERA_ERROR_CAMERA_IN_USE && st != ACAMERA_ERROR_MAX_CAMERA_IN_USE))
+				break;
+			usleep(200000);
+		}
 		struct cam_hdr hd = { .magic = CAM_MAGIC, .width = rq.width, .height = rq.height, .stride = rq.width, .pixfmt = CAM_PIX_NV12 };
 		if (!c) {
+			active_release(fd);
 			hd.type = CAM_ERROR; hd.error = st;
 			write_all(fd, &hd, sizeof hd);
 			continue;
@@ -301,7 +523,8 @@ static void serve_client(int fd)
 		hd.type = CAM_FORMAT;
 		write_all(fd, &hd, sizeof hd);
 	}
-	if (c) cam_close(c);
+	if (c) { cam_close(c); active_release(fd); }
+	else active_release(fd);
 	say("client gone, camera closed");
 }
 
@@ -324,6 +547,7 @@ static int serve_mode(const char *path)
 	unlink(path);
 	if (bind(ls, (struct sockaddr *)&sa, sizeof sa) || listen(ls, 4)) { perror("x400-camd: bind"); return 1; }
 	chmod(path, 0666);
+	write_camera_list(path);
 	say("listening on %s", path);
 	for (;;) {
 		int fd = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
