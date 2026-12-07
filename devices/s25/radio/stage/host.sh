@@ -110,3 +110,18 @@ if { [ -f "$DIR/enable-bt" ] || [ -f "$OUT/enable-bt" ]; } && [ -x "$DIR/oneos_b
     chmod 600 "$OUT/bthci.host.pid"
     echo "radio host.sh: oneos_bthci started ($BTPID) on $OUT/bthci.sock"
 fi
+
+# Cellular SIM + eSIM AIDL V3 RIL bridge (android.hardware.radio.* -> $OUT/ril.sock)
+if { [ -f "$DIR/enable-cellular" ] || [ -f "$OUT/enable-cellular" ]; } && [ -x "$DIR/oneos_ril" ]; then
+    rm -f "$OUT/ril.sock" "$OUT/ril.host.pid" "$OUT/telephony.db" "$OUT/sim-meta.txt"
+    TDB=/data/user_de/0/com.android.providers.telephony/databases/telephony.db
+    if [ -r "$TDB" ]; then
+        cp "$TDB" "$OUT/telephony.db" && chmod 600 "$OUT/telephony.db"
+        echo "radio host.sh: copied telephony.db for APN auto-seeding"
+    fi
+    "$DIR/oneos_ril" --socket "$OUT/ril.sock" --pidfile "$OUT/ril.host.pid" </dev/null > "$OUT/ril-host.log" 2>&1 &
+    RILPID=$!
+    echo "$RILPID" > "$OUT/ril.host.pid"
+    chmod 600 "$OUT/ril.host.pid"
+    echo "radio host.sh: oneos_ril started ($RILPID) on $OUT/ril.sock"
+fi

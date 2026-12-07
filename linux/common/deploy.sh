@@ -286,6 +286,14 @@ for gn in audio camera input radio sensors shortcuts user; do
                 sh "$ROOT/linux/bluetooth/build.sh" >/dev/null
             fi
             [ -f "$ROOT/out/bluetooth/oneos_bthci" ] && cp -f "$ROOT/out/bluetooth/oneos_bthci" "$gt/"
+            if [ -f "$ROOT/linux/cellular/build.sh" ]; then
+                if [ ! -f "$ROOT/out/cellular/oneos_ril" ] || \
+                   [ "$ROOT/linux/cellular/oneos_ril.cpp" -nt "$ROOT/out/cellular/oneos_ril" ]; then
+                    sh "$ROOT/linux/cellular/build.sh" >/dev/null
+                fi
+                [ -f "$ROOT/out/cellular/oneos_ril" ] && cp -f "$ROOT/out/cellular/oneos_ril" "$gt/"
+            fi
+            [ -f "$BINS/oneos-mm" ] && cp -f "$BINS/oneos-mm" "$gt/"
             ;;
         sensors) [ -f "$BINS/x400-sensord" ] && cp -f "$BINS/x400-sensord" "$gt/" ;;
         user)    cp -f "$COM/user-setup.sh" "$gt/setup.sh"; chmod 755 "$gt/setup.sh" ;;

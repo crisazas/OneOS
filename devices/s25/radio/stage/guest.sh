@@ -18,9 +18,11 @@ if [ "$1" = stop ]; then
   stop_pid bthci-pty -TERM
   stop_pid nm -TERM
   sleep 1
+  stop_pid mm -TERM
+  n=0; while [ $n -lt 20 ] && alive mm; do n=$((n + 1)); sleep 0.1; done
   stop_pid wpa -TERM
   [ -f "$RUN/nm.pid" ] && ip addr flush dev wlan0 2>/dev/null
-  rm -f "$RUN"/*.pid "$RUN/bthci.pty"
+  rm -f "$RUN"/*.pid "$RUN/bthci.pty" "$RUN/sim-meta.txt"
   exit 0
 fi
 
@@ -59,6 +61,22 @@ elif on wifi; then
   for f in "$RUN"/*.nmconnection; do
     [ -f "$f" ] && install -m 600 "$f" /etc/NetworkManager/system-connections/
   done
+
+  # Start cellular ModemManager1 bridge (oneos-mm) BEFORE NetworkManager so NM sees SIM + eSIM immediately
+  if on cellular && ! alive mm; then
+    if [ -f "$RUN/telephony.db" ] && [ -f "$G/seed-cellular-apns.py" ] && command -v python3 >/dev/null 2>&1; then
+      python3 "$G/seed-cellular-apns.py" "$WLAN_TABLE" >> "$LOG" 2>&1 || true
+    fi
+    n=0; while [ $n -lt 50 ] && [ ! -S "$RUN/ril.sock" ]; do n=$((n + 1)); sleep 0.1; done
+    if [ -S "$RUN/ril.sock" ] && [ -x "$G/oneos-mm" ]; then
+      "$G/oneos-mm" --socket "$RUN/ril.sock" </dev/null >> /tmp/oneos-mm.log 2>&1 &
+      echo $! > "$RUN/mm.pid"
+      sleep 0.8
+      log "cellular: oneos-mm $(cat "$RUN/mm.pid") on $RUN/ril.sock"
+    else
+      log "cellular: ril.sock or oneos-mm missing"
+    fi
+  fi
 
   sed "s/@WLAN_TABLE@/$WLAN_TABLE/g" "$G/conf/NetworkManager.conf" > /run/NetworkManager/s25.conf
   chmod 644 /run/NetworkManager/s25.conf
