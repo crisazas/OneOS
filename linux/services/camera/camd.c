@@ -96,11 +96,16 @@ static void pack_nv12(struct cam *c, AImage *img)
 	for (int r = 0; r < h; r++)
 		memcpy(c->buf + (size_t)r * w, y + (size_t)r * ys, w);
 	uint8_t *uv = c->buf + (size_t)w * h;
-	for (int r = 0; r < h / 2; r++)
-		for (int x = 0; x < w / 2; x++) {
-			uv[(size_t)r * w + 2 * x] = u[(size_t)r * us + x * up];
-			uv[(size_t)r * w + 2 * x + 1] = v[(size_t)r * vs + x * vp];
-		}
+	if (up == 2 && vp == 2 && us == vs && v == u + 1) {
+		for (int r = 0; r < h / 2; r++)
+			memcpy(uv + (size_t)r * w, u + (size_t)r * us, w);
+	} else {
+		for (int r = 0; r < h / 2; r++)
+			for (int x = 0; x < w / 2; x++) {
+				uv[(size_t)r * w + 2 * x] = u[(size_t)r * us + x * up];
+				uv[(size_t)r * w + 2 * x + 1] = v[(size_t)r * vs + x * vp];
+			}
+	}
 }
 
 static void on_image(void *user, AImageReader *rd)

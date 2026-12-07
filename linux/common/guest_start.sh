@@ -194,7 +194,7 @@ done
 # Hardware groups
 mkdir -p "$R/tmp/x400"
 for g in "$LSTAGE"/groups/*/; do
-    [ -d "$g" ] || continue; gn=$(basename "$g")
+    [ -d "$g" ] || continue; g=${g%/}; gn=$(basename "$g")
     mkdir -p "$R/tmp/x400/$gn"; $BB mount --bind "$g" "$R/tmp/x400/$gn" && say "group $gn bound at /tmp/x400/$gn"
     [ -f "$g/host.sh" ] && { sh "$g/host.sh" > "$D/logs/group-$gn.log" 2>&1 & say "group $gn host.sh started ($!)"; }
 done

@@ -64,16 +64,19 @@ ark
 discover
 plasma-systemmonitor
 
-# Audio / Power / Network / Bluetooth / Sensors
+# Audio / Power / Network / Bluetooth / Sensors / Camera
 pipewire
 pipewire-pulse
 pipewire-alsa
+pipewire-v4l2
 wireplumber
 gst-plugin-pipewire
+gst-plugins-base
 gst-plugins-good
 gst-plugins-bad
 gst-plugins-ugly
 gst-libav
+qt6-multimedia-gstreamer
 mpv
 upower
 networkmanager

@@ -1,11 +1,13 @@
 // Temporary stand-ins for the system_server services that cameraserver
 // waits for (permission_checker, activity, appops, sensor_privacy, ...).
 // One UI is stopped, so nobody registers them. Every transaction is logged
-// to stdout and answered with "no exception" + 0, which for
-// IPermissionChecker means PERMISSION_GRANTED. The services disappear when
-// this process exits. Usage: fakesvc [seconds]   (0 = until killed); FAKESVC_TRACE=1 logs every transaction
+// to stdout (when FAKESVC_TRACE=1) and answered with "no exception" + 0,
+// which for IPermissionChecker means PERMISSION_GRANTED. The services
+// disappear when this process exits.
+// Usage: fakesvc [seconds]   (0 = until killed)
 #include <android/binder_ibinder.h>
 #include <android/binder_parcel.h>
+#include <sys/system_properties.h>
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,15 +22,20 @@ static int (*ABinderProcess_setThreadPoolMaxThreadCount)(uint32_t);
 
 #define SYM(h, n) do { *(void **)&n = dlsym(h, #n); if (!n) { fprintf(stderr, "no %s\n", #n); return 1; } } while (0)
 
+struct svc_entry {
+	const char *name;
+	const char *desc;
+};
+
 /* service name -> interface descriptor; AIBinder_Class rejects any other token. */
-/* "edmnativehelper" is deliberately NOT registered: a stand-in with an unknown descriptor makes cameraserver answer "Camera is disabled",
- * while with no service it waits 5 s and then treats the EDM policy as absent (= allowed). */
-static const struct { const char *name, *desc; } svcs[] = {
+static struct svc_entry svcs[] = {
 	{ "permission_checker", "android.permission.IPermissionChecker" },
 	{ "activity", "android.app.IActivityManager" },
 	{ "appops", "com.android.internal.app.IAppOpsService" },
 	{ "sensor_privacy", "android.hardware.ISensorPrivacyManager" },
 	{ "media.camera.proxy", "android.hardware.ICameraServiceProxy" },
+	{ "media.camera.worker", "com.samsung.android.camera.ICameraServiceWorker" },
+	{ "edmnativehelper", "mdm.edmnativehelperservice" },
 	{ "permission", "android.os.IPermissionController" },
 	{ "processinfo", "android.os.IProcessInfoService" },
 	{ "batterystats", "com.android.internal.app.IBatteryStats" },
@@ -36,6 +43,15 @@ static const struct { const char *name, *desc; } svcs[] = {
 	{ "virtualdevice_native", "android.companion.virtualdevice.IVirtualDeviceManagerNative" },
 	{ NULL, NULL },
 };
+
+static int android_sdk_level(void)
+{
+	char prop[PROP_VALUE_MAX] = { 0 };
+
+	if (__system_property_get("ro.build.version.sdk", prop) > 0)
+		return atoi(prop);
+	return 0;
+}
 
 static void *on_create(void *args) { return args; }
 static void on_destroy(void *userdata) { (void)userdata; }
@@ -66,6 +82,20 @@ static binder_status_t on_transact(AIBinder *binder, transaction_code_t code,
 	const char *svc = AIBinder_getUserData(binder);
 
 	dump_in(svc, code, in);
+	if (!strcmp(svc, "edmnativehelper")) {
+		/* Samsung Knox EDMNativeHelper reads a single plain int32 with no exception header (1 = allowed). */
+		AParcel_writeInt32(out, 1);
+		return STATUS_OK;
+	}
+	if (!strcmp(svc, "SurfaceFlingerAIDL")) {
+		/* Direct DRM/KMS mode has no SurfaceFlinger. Returning EX_UNSUPPORTED_OPERATION (-7)
+		 * lets Camera3OutputStream's DisplayEventReceiver fail gracefully (initCheck() != OK)
+		 * instead of blocking forever in waitForService("SurfaceFlingerAIDL"). */
+		AParcel_writeInt32(out, EX_UNSUPPORTED_OPERATION);
+		AParcel_writeInt32(out, -1);	/* null String16 message */
+		AParcel_writeInt32(out, 0);	/* no remote stack trace header */
+		return STATUS_OK;
+	}
 	AParcel_writeInt32(out, 0);	/* binder exception: none */
 	if (!strcmp(svc, "processinfo") && code == 2) {
 		/* getProcessStatesAndOomScoresFromPids(int[] pids, out int[] states, out int[] scores):
@@ -88,7 +118,16 @@ static binder_status_t on_transact(AIBinder *binder, transaction_code_t code,
 
 int main(int argc, char **argv)
 {
-	int secs = argc > 1 ? atoi(argv[1]) : 0;
+	int secs = 0;
+	int fake_sf = 0;
+	int sdk = android_sdk_level();
+
+	for (int i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "--fake-sf"))
+			fake_sf = 1;
+		else
+			secs = atoi(argv[i]);
+	}
 	void *h = dlopen("libbinder_ndk.so", RTLD_NOW);
 
 	if (!h) {
@@ -99,6 +138,15 @@ int main(int argc, char **argv)
 	SYM(h, ABinderProcess_startThreadPool);
 	SYM(h, ABinderProcess_joinThreadPool);
 	SYM(h, ABinderProcess_setThreadPoolMaxThreadCount);
+
+	/* Android 16/17 renamed the virtualdevice_native package from virtualdevice to virtualnative. */
+	if (sdk >= 36) {
+		for (int i = 0; svcs[i].name; i++) {
+			if (!strcmp(svcs[i].name, "virtualdevice_native"))
+				svcs[i].desc = "android.companion.virtualnative.IVirtualDeviceManagerNative";
+		}
+	}
+
 	for (int i = 0; svcs[i].name; i++) {
 		AIBinder_Class *cls = AIBinder_Class_define(svcs[i].desc, on_create,
 							     on_destroy, on_transact);
@@ -106,6 +154,14 @@ int main(int argc, char **argv)
 		binder_exception_t r = AServiceManager_addService(b, svcs[i].name);
 
 		printf("addService %s (%s): %d\n", svcs[i].name, svcs[i].desc, r);
+	}
+	if (fake_sf) {
+		AIBinder_Class *cls = AIBinder_Class_define("android.gui.ISurfaceComposer", on_create,
+							     on_destroy, on_transact);
+		AIBinder *b = AIBinder_new(cls, (void *)"SurfaceFlingerAIDL");
+		binder_exception_t r = AServiceManager_addService(b, "SurfaceFlingerAIDL");
+
+		printf("addService SurfaceFlingerAIDL (android.gui.ISurfaceComposer): %d\n", r);
 	}
 	fflush(stdout);
 	ABinderProcess_setThreadPoolMaxThreadCount(4);

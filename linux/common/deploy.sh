@@ -102,10 +102,17 @@ VT=${X400_VT:-$ROOT/out/venus-build-import/virgl_test_server}
 REQ_BINS="$BINS/keys $BINS/pend $BINS/x400_kwin_input.so $BINS/libVkLayer_x400_drmid.so $BINS/VkLayer_x400_drmid.json"
 if [ "$DISTRO" = omarchy ]; then
     REQ_BINS="$REQ_BINS $BINS/wlhost"
-else
+elif [ "${DISPLAY_BACKEND:-wlhost}" != drm ]; then
     REQ_BINS="$REQ_BINS $BINS/capture $BINS/inputd"
 fi
-for f in "$ROOT/out/display/x400-display.dex" "$ROOT/out/display/libx400display.so" "$VT" $REQ_BINS; do
+REQ_HOST=""
+if [ "${DISPLAY_BACKEND:-wlhost}" != drm ]; then
+    REQ_HOST="$REQ_HOST $ROOT/out/display/x400-display.dex $ROOT/out/display/libx400display.so"
+fi
+if [ "${GPU_BACKEND:-venus}" != turnip ] && [ "${GPU_BACKEND:-venus}" != hybris ] && [ "${GPU_BACKEND:-venus}" != hybris-mali ] && [ "${GPU_BACKEND:-venus}" != hybris-adreno ]; then
+    REQ_HOST="$REQ_HOST $VT"
+fi
+for f in $REQ_HOST $REQ_BINS; do
     [ -f "$f" ] || { echo "missing $f (run build scripts first)" >&2; exit 1; }
 done
 
@@ -150,15 +157,16 @@ TMPENV=$(mktemp)
 printf '%s\n' "$DISTRO_ENV" > "$TMPENV"
 adb_ push "$COM/guest_prepare.sh" "$COM/guest_start.sh" "$COM/persist-reset.sh" \
          "$COM/session-inner.sh" "$DEVDIR/device.env" \
-         "$ROOT/out/display/x400-display.dex" "$ROOT/out/display/libx400display.so" \
          "$ROOT/linux/display/display.sh" "$BINS/keys" "$BINS/pend" \
          "$BINS/x400_kwin_input.so" "$INC/" >/dev/null
+[ -f "$ROOT/out/display/x400-display.dex" ] && adb_ push "$ROOT/out/display/x400-display.dex" "$INC/" >/dev/null
+[ -f "$ROOT/out/display/libx400display.so" ] && adb_ push "$ROOT/out/display/libx400display.so" "$INC/" >/dev/null
 for optb in capture inputd wlhost x400_wlr_rgba.so drm_filter_virtual.so libv4l2_msm_vidc.so; do
     [ -f "$BINS/$optb" ] && adb_ push "$BINS/$optb" "$INC/$optb" >/dev/null
 done
 adb_ push "$TMPENV" "$INC/distro.env" >/dev/null
 rm -f "$TMPENV"
-adb_ push "$VT" "$INC/x400vt" >/dev/null
+[ -f "$VT" ] && adb_ push "$VT" "$INC/x400vt" >/dev/null
 [ -f "$ROOT/out/display/x400-loopdio" ] && adb_ push "$ROOT/out/display/x400-loopdio" "$INC/x400-loopdio" >/dev/null
 [ "$DISTRO" = debian ] && [ -f "$ROOT/out/debian-shims/x400_kwin_hz.so" ] && adb_ push "$ROOT/out/debian-shims/x400_kwin_hz.so" "$INC/" >/dev/null
 
@@ -237,17 +245,33 @@ for gn in audio camera input radio sensors shortcuts user; do
     case "$gn" in
         audio)
             [ -f "$BINS/x400-pwbridge" ] && cp -f "$BINS/x400-pwbridge" "$gt/"
+            if [ ! -f "$ROOT/linux/services/audio/out-android/x400-audiod" ] || \
+               [ "$ROOT/linux/services/audio/x400-audiod.c" -nt "$ROOT/linux/services/audio/out-android/x400-audiod" ]; then
+                sh "$ROOT/linux/services/audio/build-android.sh" >/dev/null
+            fi
             [ -f "$ROOT/linux/services/audio/out-android/x400-audiod" ] && cp -f "$ROOT/linux/services/audio/out-android/x400-audiod" "$gt/"
             ;;
-        camera)  [ -f "$BINS/x400-camsrc" ] && cp -f "$BINS/x400-camsrc" "$gt/" ;;
+        camera)
+            if [ ! -f "$ROOT/out/camera/x400-camd" ] || [ ! -f "$ROOT/out/camera/fakesvc" ] || [ ! -f "$ROOT/out/camera/sensormgr" ] || \
+               [ "$ROOT/linux/services/camera/camd.c" -nt "$ROOT/out/camera/x400-camd" ] || \
+               [ "$ROOT/linux/services/camera/probe/fakesvc.c" -nt "$ROOT/out/camera/fakesvc" ] || \
+               [ "$ROOT/linux/services/camera/probe/sensormgr.cpp" -nt "$ROOT/out/camera/sensormgr" ]; then
+                sh "$ROOT/linux/services/camera/build.sh" android >/dev/null
+            fi
+            for cb in x400-camd fakesvc sensormgr; do
+                [ -f "$ROOT/out/camera/$cb" ] && cp -f "$ROOT/out/camera/$cb" "$gt/"
+            done
+            [ -f "$BINS/x400-camsrc" ] && cp -f "$BINS/x400-camsrc" "$gt/"
+            ;;
         radio)
             if [ -f "$BINS/bthci-pty" ]; then
                 cp -f "$BINS/bthci-pty" "$gt/"
             elif [ -f "$ROOT/out/bluetooth/bthci-pty" ]; then
                 cp -f "$ROOT/out/bluetooth/bthci-pty" "$gt/"
             fi
-            if [ ! -f "$ROOT/out/bluetooth/oneos_bthci" ] && [ -x "$ROOT/linux/bluetooth/build.sh" ]; then
-                sh "$ROOT/linux/bluetooth/build.sh" >/dev/null 2>&1 || true
+            if [ ! -f "$ROOT/out/bluetooth/oneos_bthci" ] || \
+               [ "$ROOT/linux/bluetooth/oneos_bthci.cpp" -nt "$ROOT/out/bluetooth/oneos_bthci" ]; then
+                sh "$ROOT/linux/bluetooth/build.sh" >/dev/null
             fi
             [ -f "$ROOT/out/bluetooth/oneos_bthci" ] && cp -f "$ROOT/out/bluetooth/oneos_bthci" "$gt/"
             ;;
