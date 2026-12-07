@@ -8,8 +8,21 @@ DISP_W=${DISPLAY_WIDTH:-2112}
 DISP_H=${DISPLAY_HEIGHT:-1320}
 DISP_HZ=${X400_HZ:-${DISPLAY_HZ:-90}}
 DISP_ROT=${DISPLAY_ROTATION:-1}
-TOUCH_DEV=${INPUT_TOUCH:-/dev/input/event8}
-PEN_DEV=${INPUT_PEN:-/dev/input/event10}
+find_input_dev() {
+  want=$1; fb=$2
+  if [ -n "$want" ]; then
+    for nf in /sys/class/input/event*/device/name; do
+      [ -r "$nf" ] || continue
+      if [ "$(cat "$nf" 2>/dev/null)" = "$want" ]; then
+        ev=${nf#/sys/class/input/}; ev=${ev%%/*}
+        [ -c "/dev/input/$ev" ] && { echo "/dev/input/$ev"; return 0; }
+      fi
+    done
+  fi
+  echo "$fb"
+}
+TOUCH_DEV=$(find_input_dev "${INPUT_TOUCH_NAME:-}" "${INPUT_TOUCH:-/dev/input/event8}")
+PEN_DEV=$(find_input_dev "${INPUT_PEN_NAME:-}" "${INPUT_PEN:-/dev/input/event10}")
 DEV_HAS_PEN=${HAS_PEN:-1}
 PEN_ARG=""
 [ "$DEV_HAS_PEN" = 1 ] && [ -n "$PEN_DEV" ] && PEN_ARG="--pen $PEN_DEV"

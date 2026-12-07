@@ -58,6 +58,7 @@ kweather
 koko
 krecorder
 plasma-camera
+chatty
 marknote
 elisa
 ark
@@ -80,6 +81,7 @@ qt6-multimedia-gstreamer
 mpv
 upower
 networkmanager
+modemmanager
 wpa_supplicant
 bluez
 bluez-utils
