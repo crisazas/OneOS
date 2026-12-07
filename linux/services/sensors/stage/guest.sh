@@ -20,6 +20,33 @@ for up in /usr/libexec/upowerd /usr/lib/upowerd /usr/lib/aarch64-linux-gnu/upowe
   [ -x "$up" ] && { "$up" > /tmp/upowerd.log 2>&1 & break; }
 done
 [ -f /tmp/linux-device.env ] && . /tmp/linux-device.env
+
+# Device-specific Flashlight QuickSetting override (e.g. Qualcomm PM8550 led:torch_0 + led:switch_0 on S25)
+if [ -f "$G/flashlight-main.qml" ] && [ -x "$G/oneos-hwd" ] && [ -d /usr/share/plasma/quicksettings/org.kde.plasma.quicksetting.flashlight ]; then
+  FL_OVR=/usr/local/share/plasma/quicksettings/org.kde.plasma.quicksetting.flashlight
+  mkdir -p "$FL_OVR/contents/ui"
+  cp -f /usr/share/plasma/quicksettings/org.kde.plasma.quicksetting.flashlight/metadata.json "$FL_OVR/metadata.json" 2>/dev/null || true
+  cp -f "$G/flashlight-main.qml" "$FL_OVR/contents/ui/main.qml"
+  chmod 644 "$FL_OVR/metadata.json" "$FL_OVR/contents/ui/main.qml" 2>/dev/null || true
+fi
+
+# Start guest hardware daemon (org.oneos.Hardware + org.freedesktop.GeoClue2 on system bus,
+# org.sigxcpu.Feedback + Haptic on user session bus) when host oneos_hw socket is present.
+if [ -x "$G/oneos-hwd" ]; then
+  n=0; while [ $n -lt 30 ] && [ ! -S /run/x400-hw/hw.sock ]; do n=$((n + 1)); sleep 0.1; done
+  if [ -S /run/x400-hw/hw.sock ]; then
+    "$G/oneos-hwd" --system --socket /run/x400-hw/hw.sock </dev/null > /tmp/oneos-hwd-sys.log 2>&1 &
+    U=${X400_USER:-x400}
+    if [ "$U" != root ] && id -u "$U" >/dev/null 2>&1; then
+      UIDN=$(id -u "$U")
+      SBUS="unix:path=/run/user/$UIDN/bus"
+      setpriv --reuid="$U" --regid="$U" --init-groups env \
+        XDG_RUNTIME_DIR="/run/user/$UIDN" DBUS_SESSION_BUS_ADDRESS="$SBUS" \
+        "$G/oneos-hwd" --haptics --socket /run/x400-hw/hw.sock </dev/null > /tmp/oneos-hwd-haptics.log 2>&1 &
+    fi
+  fi
+fi
+
 # --rotate: the display helper, capture and inputd follow KWin's output rotation (x400/display/ROTATION.md);
 # DISPLAY_AUTO_ROTATE=0 / X400_ROTATE=0 disables our tablet rotation hook so Plasma Mobile / KScreen owns orientation.
 ROT=${X400_ROTATE:-${DISPLAY_AUTO_ROTATE:-1}}

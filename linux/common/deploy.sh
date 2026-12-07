@@ -295,7 +295,17 @@ for gn in audio camera input radio sensors shortcuts user; do
             fi
             [ -f "$BINS/oneos-mm" ] && cp -f "$BINS/oneos-mm" "$gt/"
             ;;
-        sensors) [ -f "$BINS/x400-sensord" ] && cp -f "$BINS/x400-sensord" "$gt/" ;;
+        sensors)
+            [ -f "$BINS/x400-sensord" ] && cp -f "$BINS/x400-sensord" "$gt/"
+            [ -f "$BINS/oneos-hwd" ] && cp -f "$BINS/oneos-hwd" "$gt/"
+            if [ -f "$gt/host.sh" ] && [ -f "$ROOT/linux/hw/build.sh" ]; then
+                if [ ! -f "$ROOT/out/hw/oneos_hw" ] || \
+                   [ "$ROOT/linux/hw/oneos_hw.cpp" -nt "$ROOT/out/hw/oneos_hw" ]; then
+                    sh "$ROOT/linux/hw/build.sh" >/dev/null
+                fi
+                [ -f "$ROOT/out/hw/oneos_hw" ] && cp -f "$ROOT/out/hw/oneos_hw" "$gt/"
+            fi
+            ;;
         user)    cp -f "$COM/user-setup.sh" "$gt/setup.sh"; chmod 755 "$gt/setup.sh" ;;
     esac
     if [ -n "$(ls -A "$gt")" ]; then

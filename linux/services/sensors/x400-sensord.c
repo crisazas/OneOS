@@ -91,7 +91,11 @@ static int read_accel(double g[3])
   char b[128], p[256]; long v[3];
   if (accel_file) snprintf(p, sizeof p, "%s", accel_file); else snprintf(p, sizeof p, "%s/accelerometer_sensor/raw_data", sysfs);
   if (read_text(p, b, sizeof b) < 0 || sscanf(b, "%ld,%ld,%ld", &v[0], &v[1], &v[2]) != 3) return -1;
-  for (int i = 0; i < 3; i++) g[i] = axes[i].sign * (double)v[axes[i].src] / 4096.0;
+  double r[3];
+  for (int i = 0; i < 3; i++) r[i] = axes[i].sign * (double)v[axes[i].src];
+  double mag = sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+  double div = (mag > 100.0) ? mag : 4096.0;
+  for (int i = 0; i < 3; i++) g[i] = r[i] / div;
   return 0;
 }
 
@@ -143,9 +147,9 @@ static void apply_rotation(int o)
 
 static DBusConnection *conn;
 static char accel_claimers[8][64], light_claimers[8][64];
-static int cur_orient = O_UNDEF;
+static int cur_orient = O_NORMAL;
 static double cur_lux = 0;
-static int have_light = 1;
+static int have_light = 0;
 
 static int claim_count(char c[8][64]) { int n = 0; for (int i = 0; i < 8; i++) if (c[i][0]) n++; return n; }
 static void claim_add(char c[8][64], const char *s) { for (int i = 0; i < 8; i++) if (!strcmp(c[i], s)) return; for (int i = 0; i < 8; i++) if (!c[i][0]) { snprintf(c[i], 64, "%s", s); return; } }
@@ -302,6 +306,11 @@ int main(int argc, char **argv)
                            "  hook args: <orientation> <kscreen rotation> <inputd --rot> <logical width> <logical height>\n"); return 2; }
   }
   parse_axes(axes_spec);
+  {
+    char ssp[256];
+    snprintf(ssp, sizeof ssp, "%s/ssp_sensor/enable", sysfs);
+    if (light_file || access(ssp, W_OK) == 0) have_light = 1;
+  }
   signal(SIGINT, on_sig); signal(SIGTERM, on_sig); signal(SIGCHLD, SIG_IGN);
   if (do_dbus) {
     DBusError err; dbus_error_init(&err);

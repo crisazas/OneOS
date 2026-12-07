@@ -71,9 +71,10 @@ else
     echo "== [4/8] Patched VPU FFmpeg already built (pass --rebuild-ffmpeg to force)"
 fi
 
-echo "== [5/8] Building Android Bluetooth & Cellular AIDL bridges (oneos_bthci + oneos_ril)"
+echo "== [5/8] Building Android Bluetooth, Cellular & Hardware AIDL bridges (oneos_bthci + oneos_ril + oneos_hw)"
 sh "$ROOT/linux/bluetooth/build.sh"
 sh "$ROOT/linux/cellular/build.sh"
+sh "$ROOT/linux/hw/build.sh"
 
 echo "== [6/8] Building Android Camera (AIDL/HIDL) & Audio daemons"
 sh "$ROOT/linux/services/camera/build.sh" android
@@ -99,12 +100,15 @@ sha256sum \
     "$ROOT/out/plasma-mobile/bins/x400-camsrc" \
     "$ROOT/out/plasma-mobile/bins/bthci-pty" \
     "$ROOT/out/plasma-mobile/bins/oneos-mm" \
+    "$ROOT/out/plasma-mobile/bins/oneos-hwd" \
+    "$ROOT/out/plasma-mobile/bins/x400-sensord" \
     "$ROOT/out/plasma-mobile/bins/x400-pwbridge" \
     "$ROOT/out/plasma-mobile/bins/drm_filter_virtual.so" \
     "$ROOT/out/turnip/install/opt/turnip/lib/libvulkan_freedreno.so" \
     "$ROOT/out/plasma-mobile/libcamera/usr/lib/libcamera.so.0.7.2" \
     "$ROOT/out/bluetooth/oneos_bthci" \
     "$ROOT/out/cellular/oneos_ril" \
+    "$ROOT/out/hw/oneos_hw" \
     "$ROOT/out/camera/x400-camd" \
     "$ROOT/out/camera/fakesvc" \
     "$ROOT/out/camera/sensormgr" \

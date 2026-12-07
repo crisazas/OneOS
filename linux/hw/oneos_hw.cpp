@@ -1,0 +1,541 @@
+// OneOS Linux: Android host hardware bridge (Vibrator AIDL V2, PM8550 Torch LED, GNSS AIDL V4).
+// Connects to live vendor services on Android without stopping or interfering with One UI:
+//   - android.hardware.vibrator.IVibrator/default (haptics)
+//   - /sys/class/leds/led:torch_0 + led:switch_0  (rear flashlight LED)
+//   - android.hardware.gnss.IGnss/default         (hardware GPS/GLONASS/Galileo/BeiDou)
+//
+// Modes:
+//   oneos_hw --test-vib <ms> [amp]
+//   oneos_hw --test-torch <0|1> [level]
+//   oneos_hw --test-gnss <seconds>
+//   oneos_hw --socket <path> [--pidfile <path>]
+//
+// Build: linux/hw/build.sh (Android NDK API 31+, C++17, -lbinder_ndk -llog -ldl)
+
+#include <android/binder_ibinder.h>
+#include <android/binder_parcel.h>
+#include <android/binder_status.h>
+#include <android/log.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+static constexpr const char *LOG_TAG = "oneos_hw";
+static constexpr uint32_t kTxGetInterfaceVersion = 0x00ffffffu;
+static constexpr uint32_t kTxGetInterfaceHash    = 0x00fffffeu;
+
+// Verified on Galaxy S25 (SM-S931B, Android 17):
+//   /vendor/lib64/android.hardware.vibrator-V2-ndk.so
+//   /vendor/lib64/android.hardware.gnss-V4-ndk.so
+static constexpr const char *kVibSvc     = "android.hardware.vibrator.IVibrator/default";
+static constexpr const char *kVibDesc    = "android.hardware.vibrator.IVibrator";
+static constexpr uint32_t    kVibTxOff   = 2;
+static constexpr uint32_t    kVibTxOn    = 3;
+static constexpr uint32_t    kVibTxPerf  = 4;
+static constexpr uint32_t    kVibTxAmp   = 6;
+
+static constexpr const char *kGnssSvc    = "android.hardware.gnss.IGnss/default";
+static constexpr const char *kGnssDesc   = "android.hardware.gnss.IGnss";
+static constexpr const char *kGnssCbDesc = "android.hardware.gnss.IGnssCallback";
+static constexpr const char *kGnssHash   = "3552d3a7d21e743a59aa62eb395be44dddc0797e";
+static constexpr int32_t     kGnssVer    = 4;
+static constexpr uint32_t    kGnssSetCb  = 1;
+static constexpr uint32_t    kGnssClose  = 2;
+static constexpr uint32_t    kGnssStart  = 14;
+static constexpr uint32_t    kGnssStop   = 15;
+static constexpr uint32_t    kGnssCbLoc  = 4;
+static constexpr uint32_t    kGnssCbStat = 2;
+static constexpr uint32_t    kGnssCbSv   = 3;
+
+static constexpr const char *kTorchBright = "/sys/class/leds/led:torch_0/brightness";
+static constexpr const char *kTorchSwitch = "/sys/class/leds/led:switch_0/brightness";
+
+using fn_checkService = AIBinder *(*)(const char *);
+using fn_markVintf    = void (*)(AIBinder *);
+using fn_setMaxTh     = bool (*)(uint32_t);
+using fn_startPool    = void (*)();
+
+static fn_checkService p_checkService = nullptr;
+static fn_markVintf    p_markVintf    = nullptr;
+static fn_setMaxTh     p_setMaxTh     = nullptr;
+static fn_startPool    p_startPool    = nullptr;
+
+static std::atomic<bool> g_stop{false};
+static std::mutex g_hw_mtx;
+static AIBinder *g_vib = nullptr;
+static AIBinder *g_gnss = nullptr;
+static AIBinder *g_gnss_cb = nullptr;
+static bool g_gnss_active = false;
+static bool g_torch_on = false;
+static std::atomic<int> g_gnss_sats{0};
+
+static std::mutex g_clients_mtx;
+static std::vector<int> g_client_fds;
+
+static void logi(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    char buf[512];
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "[oneos_hw] %s\n", buf);
+    fflush(stderr);
+    __android_log_write(ANDROID_LOG_INFO, LOG_TAG, buf);
+}
+
+static bool init_binder() {
+    p_checkService = reinterpret_cast<fn_checkService>(dlsym(RTLD_DEFAULT, "AServiceManager_checkService"));
+    p_markVintf    = reinterpret_cast<fn_markVintf>(dlsym(RTLD_DEFAULT, "AIBinder_markVintfStability"));
+    p_setMaxTh     = reinterpret_cast<fn_setMaxTh>(dlsym(RTLD_DEFAULT, "ABinderProcess_setThreadPoolMaxThreadCount"));
+    p_startPool    = reinterpret_cast<fn_startPool>(dlsym(RTLD_DEFAULT, "ABinderProcess_startThreadPool"));
+    if (!p_checkService || !p_setMaxTh || !p_startPool) {
+        logi("FATAL: missing libbinder_ndk symbols");
+        return false;
+    }
+    p_setMaxTh(4);
+    p_startPool();
+    return true;
+}
+
+static void *noop_create(void *a) { return a; }
+static void  noop_destroy(void *) {}
+static binder_status_t proxy_tx(AIBinder *, transaction_code_t, const AParcel *, AParcel *) {
+    return STATUS_UNKNOWN_TRANSACTION;
+}
+
+static AIBinder_Class *get_cls(const char *desc, AIBinder_Class_onTransact fn) {
+    static std::mutex m;
+    static std::unordered_map<std::string, AIBinder_Class *> map;
+    std::lock_guard<std::mutex> lk(m);
+    auto it = map.find(desc);
+    if (it != map.end()) return it->second;
+    auto *c = AIBinder_Class_define(desc, noop_create, noop_destroy, fn);
+    map.emplace(desc, c);
+    return c;
+}
+
+static void send_line(int fd, const std::string &line) {
+    std::string msg = line + "\n";
+    const char *p = msg.data();
+    size_t rem = msg.size();
+    while (rem > 0) {
+        ssize_t w = ::send(fd, p, rem, MSG_NOSIGNAL);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;
+        p += w;
+        rem -= static_cast<size_t>(w);
+    }
+}
+
+static void broadcast_event(const std::string &json) {
+    std::lock_guard<std::mutex> lk(g_clients_mtx);
+    for (int fd : g_client_fds) send_line(fd, json);
+}
+
+// ---- Torch LED ----
+static bool write_sysfs(const char *path, const char *val) {
+    int fd = ::open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t n = ::write(fd, val, strlen(val));
+    ::close(fd);
+    return n > 0;
+}
+
+static bool set_torch(bool on, int level = 150) {
+    std::lock_guard<std::mutex> lk(g_hw_mtx);
+    if (on) {
+        if (level < 10) level = 10;
+        if (level > 500) level = 500;
+        char b[16];
+        snprintf(b, sizeof(b), "%d", level);
+        bool ok1 = write_sysfs(kTorchBright, b);
+        bool ok2 = write_sysfs(kTorchSwitch, "1");
+        g_torch_on = ok1 && ok2;
+        return g_torch_on;
+    } else {
+        write_sysfs(kTorchSwitch, "0");
+        write_sysfs(kTorchBright, "0");
+        g_torch_on = false;
+        return true;
+    }
+}
+
+// ---- Vibrator AIDL V2 ----
+static bool ensure_vibrator_locked() {
+    if (g_vib && AIBinder_isAlive(g_vib)) return true;
+    if (g_vib) { AIBinder_decStrong(g_vib); g_vib = nullptr; }
+    AIBinder *b = p_checkService(kVibSvc);
+    if (!b) return false;
+    if (!AIBinder_associateClass(b, get_cls(kVibDesc, proxy_tx))) {
+        AIBinder_decStrong(b);
+        return false;
+    }
+    g_vib = b;
+    return true;
+}
+
+static bool vib_off() {
+    std::lock_guard<std::mutex> lk(g_hw_mtx);
+    if (!ensure_vibrator_locked()) return false;
+    AParcel *in = nullptr, *out = nullptr;
+    if (AIBinder_prepareTransaction(g_vib, &in) != STATUS_OK) return false;
+    binder_status_t st = AIBinder_transact(g_vib, kVibTxOff, &in, &out, 0);
+    if (out) AParcel_delete(out);
+    return st == STATUS_OK;
+}
+
+static bool vib_on(int ms, float amp) {
+    if (ms <= 0) return vib_off();
+    if (ms > 2000) ms = 2000;
+    if (amp < 0.05f) amp = 0.05f;
+    if (amp > 1.0f) amp = 1.0f;
+
+    std::lock_guard<std::mutex> lk(g_hw_mtx);
+    if (!ensure_vibrator_locked()) return false;
+
+    // For short crisp UI haptics (<= 30ms), try native Effect::CLICK/TICK first for crisp LRA feel
+    if (ms <= 30) {
+        int32_t effect = (ms <= 15) ? 2 : 0; // TICK=2, CLICK=0
+        int8_t strength = (amp < 0.35f) ? 0 : (amp < 0.75f ? 1 : 2); // LIGHT/MEDIUM/STRONG
+        AParcel *in = nullptr, *out = nullptr;
+        if (AIBinder_prepareTransaction(g_vib, &in) == STATUS_OK) {
+            AParcel_writeInt32(in, effect);
+            AParcel_writeByte(in, strength);
+            AParcel_writeStrongBinder(in, nullptr);
+            binder_status_t st = AIBinder_transact(g_vib, kVibTxPerf, &in, &out, 0);
+            int32_t ex = -1;
+            if (st == STATUS_OK && out) AParcel_readInt32(out, &ex);
+            if (out) AParcel_delete(out);
+            if (st == STATUS_OK && ex == 0) return true;
+        }
+    }
+
+    // Set amplitude then timed on(ms, nullptr)
+    {
+        AParcel *in = nullptr, *out = nullptr;
+        if (AIBinder_prepareTransaction(g_vib, &in) == STATUS_OK) {
+            AParcel_writeFloat(in, amp);
+            AIBinder_transact(g_vib, kVibTxAmp, &in, &out, 0);
+            if (out) AParcel_delete(out);
+        }
+    }
+    AParcel *in = nullptr, *out = nullptr;
+    if (AIBinder_prepareTransaction(g_vib, &in) != STATUS_OK) return false;
+    AParcel_writeInt32(in, ms);
+    AParcel_writeStrongBinder(in, nullptr);
+    binder_status_t st = AIBinder_transact(g_vib, kVibTxOn, &in, &out, 0);
+    int32_t ex = -1;
+    if (st == STATUS_OK && out) AParcel_readInt32(out, &ex);
+    if (out) AParcel_delete(out);
+    return st == STATUS_OK && ex == 0;
+}
+
+// ---- GNSS AIDL V4 ----
+static binder_status_t on_gnss_cb_tx(AIBinder *, transaction_code_t code, const AParcel *in, AParcel *out) {
+    if (code == kTxGetInterfaceVersion) {
+        AParcel_writeInt32(out, 0);
+        AParcel_writeInt32(out, kGnssVer);
+        return STATUS_OK;
+    }
+    if (code == kTxGetInterfaceHash) {
+        AParcel_writeInt32(out, 0);
+        AParcel_writeString(out, kGnssHash, static_cast<int32_t>(strlen(kGnssHash)));
+        return STATUS_OK;
+    }
+    if (code == kGnssCbLoc) {
+        int32_t nonNull = 0;
+        if (AParcel_readInt32(in, &nonNull) == STATUS_OK && nonNull != 0) {
+            int32_t start = AParcel_getDataPosition(in);
+            int32_t sz = 0;
+            if (AParcel_readInt32(in, &sz) == STATUS_OK && sz >= 4) {
+                int32_t flags = 0;
+                double lat = 0, lon = 0, alt = 0, spd = 0, brg = 0, hacc = 0, vacc = 0, sacc = 0, bacc = 0;
+                int64_t ts = 0;
+                AParcel_readInt32(in, &flags);
+                AParcel_readDouble(in, &lat);
+                AParcel_readDouble(in, &lon);
+                AParcel_readDouble(in, &alt);
+                AParcel_readDouble(in, &spd);
+                AParcel_readDouble(in, &brg);
+                AParcel_readDouble(in, &hacc);
+                AParcel_readDouble(in, &vacc);
+                AParcel_readDouble(in, &sacc);
+                AParcel_readDouble(in, &bacc);
+                AParcel_readInt64(in, &ts);
+                AParcel_setDataPosition(in, start + sz);
+                if (std::isfinite(lat) && std::isfinite(lon) && (flags & 1)) {
+                    char buf[384];
+                    snprintf(buf, sizeof(buf),
+                             "{\"event\":\"gnss\",\"lat\":%.7f,\"lon\":%.7f,\"alt\":%.2f,"
+                             "\"speed\":%.2f,\"bearing\":%.2f,\"acc\":%.2f,\"ts\":%lld,\"sats\":%d}",
+                             lat, lon, alt, spd, brg, hacc > 0 ? hacc : 10.0,
+                             static_cast<long long>(ts), g_gnss_sats.load());
+                    logi("GNSS fix: lat=%.6f lon=%.6f alt=%.1f acc=%.1fm sats=%d",
+                         lat, lon, alt, hacc, g_gnss_sats.load());
+                    broadcast_event(buf);
+                }
+            }
+        }
+        AParcel_writeInt32(out, 0);
+        return STATUS_OK;
+    }
+    if (code == kGnssCbSv) {
+        int32_t n = 0;
+        if (AParcel_readInt32(in, &n) == STATUS_OK && n >= 0 && n <= 256)
+            g_gnss_sats.store(n);
+        AParcel_writeInt32(out, 0);
+        return STATUS_OK;
+    }
+    if (code == kGnssCbStat) {
+        int32_t st = 0;
+        AParcel_readInt32(in, &st);
+        logi("GNSS status=%d", st);
+        AParcel_writeInt32(out, 0);
+        return STATUS_OK;
+    }
+    AParcel_writeInt32(out, 0);
+    return STATUS_OK;
+}
+
+static bool gnss_start() {
+    std::lock_guard<std::mutex> lk(g_hw_mtx);
+    if (g_gnss_active) return true;
+    if (!g_gnss || !AIBinder_isAlive(g_gnss)) {
+        if (g_gnss) { AIBinder_decStrong(g_gnss); g_gnss = nullptr; }
+        g_gnss = p_checkService(kGnssSvc);
+        if (!g_gnss) { logi("IGnss/default not found"); return false; }
+        if (!AIBinder_associateClass(g_gnss, get_cls(kGnssDesc, proxy_tx))) {
+            AIBinder_decStrong(g_gnss); g_gnss = nullptr; return false;
+        }
+    }
+    if (!g_gnss_cb) {
+        g_gnss_cb = AIBinder_new(get_cls(kGnssCbDesc, on_gnss_cb_tx), nullptr);
+        if (p_markVintf) p_markVintf(g_gnss_cb);
+    }
+
+    auto call0 = [&](uint32_t tx) -> bool {
+        AParcel *in = nullptr, *out = nullptr;
+        if (AIBinder_prepareTransaction(g_gnss, &in) != STATUS_OK) return false;
+        binder_status_t st = AIBinder_transact(g_gnss, tx, &in, &out, 0);
+        int32_t ex = -1;
+        if (st == STATUS_OK && out) AParcel_readInt32(out, &ex);
+        if (out) AParcel_delete(out);
+        return st == STATUS_OK && ex == 0;
+    };
+
+    {
+        AParcel *in = nullptr, *out = nullptr;
+        if (AIBinder_prepareTransaction(g_gnss, &in) != STATUS_OK) return false;
+        AParcel_writeStrongBinder(in, g_gnss_cb);
+        binder_status_t st = AIBinder_transact(g_gnss, kGnssSetCb, &in, &out, 0);
+        int32_t ex = -1;
+        if (st == STATUS_OK && out) AParcel_readInt32(out, &ex);
+        if (out) AParcel_delete(out);
+        logi("IGnss::setCallback st=%d ex=%d", st, ex);
+        if (st != STATUS_OK || ex != 0) return false;
+    }
+    bool ok = call0(kGnssStart);
+    logi("IGnss::start = %d", ok ? 1 : 0);
+    g_gnss_active = ok;
+    return ok;
+}
+
+static bool gnss_stop() {
+    std::lock_guard<std::mutex> lk(g_hw_mtx);
+    if (!g_gnss) { g_gnss_active = false; return true; }
+    auto call0 = [&](uint32_t tx) {
+        AParcel *in = nullptr, *out = nullptr;
+        if (AIBinder_prepareTransaction(g_gnss, &in) == STATUS_OK) {
+            AIBinder_transact(g_gnss, tx, &in, &out, 0);
+            if (out) AParcel_delete(out);
+        }
+    };
+    if (g_gnss_active) {
+        call0(kGnssStop);
+        call0(kGnssClose);
+        g_gnss_active = false;
+        logi("IGnss stopped & closed");
+    }
+    return true;
+}
+
+// ---- Command dispatcher ----
+static std::string handle_cmd(const std::string &line) {
+    std::istringstream ss(line);
+    std::string cmd;
+    ss >> cmd;
+    if (cmd == "VIBRATE") {
+        int ms = 25;
+        float amp = 0.7f;
+        ss >> ms >> amp;
+        bool ok = vib_on(ms, amp);
+        return ok ? "{\"ok\":true}" : "{\"ok\":false}";
+    }
+    if (cmd == "VIB_OFF") {
+        return vib_off() ? "{\"ok\":true}" : "{\"ok\":false}";
+    }
+    if (cmd == "TORCH") {
+        int on = 0, lvl = 150;
+        ss >> on >> lvl;
+        bool ok = set_torch(on != 0, lvl);
+        return std::string("{\"ok\":") + (ok ? "true" : "false") +
+               ",\"torch\":" + (g_torch_on ? "true" : "false") + "}";
+    }
+    if (cmd == "TORCH_STATUS") {
+        return std::string("{\"ok\":true,\"torch\":") + (g_torch_on ? "true" : "false") + "}";
+    }
+    if (cmd == "GNSS_START") {
+        bool ok = gnss_start();
+        return std::string("{\"ok\":") + (ok ? "true" : "false") + "}";
+    }
+    if (cmd == "GNSS_STOP") {
+        gnss_stop();
+        return "{\"ok\":true}";
+    }
+    if (cmd == "GNSS_STATUS") {
+        return std::string("{\"ok\":true,\"active\":") + (g_gnss_active ? "true" : "false") +
+               ",\"sats\":" + std::to_string(g_gnss_sats.load()) + "}";
+    }
+    return "{\"ok\":false,\"error\":\"unknown_cmd\"}";
+}
+
+static void client_worker(int fd) {
+    {
+        std::lock_guard<std::mutex> lk(g_clients_mtx);
+        g_client_fds.push_back(fd);
+    }
+    std::string acc;
+    char buf[512];
+    while (!g_stop.load()) {
+        ssize_t r = ::recv(fd, buf, sizeof(buf), 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        acc.append(buf, static_cast<size_t>(r));
+        size_t pos;
+        while ((pos = acc.find('\n')) != std::string::npos) {
+            std::string line = acc.substr(0, pos);
+            acc.erase(0, pos + 1);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            send_line(fd, handle_cmd(line));
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_clients_mtx);
+        for (auto it = g_client_fds.begin(); it != g_client_fds.end(); ++it) {
+            if (*it == fd) { g_client_fds.erase(it); break; }
+        }
+    }
+    ::close(fd);
+}
+
+static void on_sig(int) { g_stop.store(true); }
+
+} // namespace
+
+int main(int argc, char **argv) {
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGTERM, on_sig);
+    signal(SIGINT, on_sig);
+
+    std::string sock_path, pidfile;
+    int test_vib = -1, test_torch = -1, test_gnss = -1;
+    float test_amp = 0.75f;
+    int test_lvl = 150;
+
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--socket") && i + 1 < argc) sock_path = argv[++i];
+        else if (!strcmp(argv[i], "--pidfile") && i + 1 < argc) pidfile = argv[++i];
+        else if (!strcmp(argv[i], "--test-vib") && i + 1 < argc) {
+            test_vib = atoi(argv[++i]);
+            if (i + 1 < argc && argv[i + 1][0] != '-') test_amp = static_cast<float>(atof(argv[++i]));
+        } else if (!strcmp(argv[i], "--test-torch") && i + 1 < argc) {
+            test_torch = atoi(argv[++i]);
+            if (i + 1 < argc && argv[i + 1][0] != '-') test_lvl = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--test-gnss") && i + 1 < argc) {
+            test_gnss = atoi(argv[++i]);
+        }
+    }
+
+    if (!init_binder()) return 1;
+
+    if (test_vib >= 0) {
+        bool ok = vib_on(test_vib, test_amp);
+        printf("VIB ms=%d amp=%.2f -> %s\n", test_vib, test_amp, ok ? "OK" : "FAIL");
+        return ok ? 0 : 1;
+    }
+    if (test_torch >= 0) {
+        bool ok = set_torch(test_torch != 0, test_lvl);
+        printf("TORCH on=%d lvl=%d -> %s\n", test_torch, test_lvl, ok ? "OK" : "FAIL");
+        return ok ? 0 : 1;
+    }
+    if (test_gnss > 0) {
+        if (!gnss_start()) return 1;
+        for (int s = 0; s < test_gnss && !g_stop.load(); s++) sleep(1);
+        printf("GNSS done sats=%d\n", g_gnss_sats.load());
+        gnss_stop();
+        return 0;
+    }
+
+    if (sock_path.empty()) {
+        fprintf(stderr, "usage: oneos_hw --socket <path> [--pidfile <path>] | --test-vib <ms> | --test-torch <0|1> | --test-gnss <sec>\n");
+        return 2;
+    }
+    if (!pidfile.empty()) {
+        FILE *pf = fopen(pidfile.c_str(), "w");
+        if (pf) { fprintf(pf, "%d\n", static_cast<int>(getpid())); fclose(pf); }
+    }
+
+    int ls = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (ls < 0) { perror("socket"); return 1; }
+    ::unlink(sock_path.c_str());
+    struct sockaddr_un sa {};
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", sock_path.c_str());
+    if (::bind(ls, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) < 0 || ::listen(ls, 8) < 0) {
+        perror("bind/listen");
+        return 1;
+    }
+    // World-accessible inside guest tmpfs so session-bus haptics (x400) & system-bus daemon both work
+    ::chmod(sock_path.c_str(), 0666);
+    logi("listening on %s", sock_path.c_str());
+
+    while (!g_stop.load()) {
+        struct pollfd pfd { ls, POLLIN, 0 };
+        int pr = ::poll(&pfd, 1, 500);
+        if (pr <= 0) continue;
+        int cfd = ::accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+        if (cfd >= 0) std::thread(client_worker, cfd).detach();
+    }
+
+    logi("shutting down cleanly");
+    set_torch(false);
+    vib_off();
+    gnss_stop();
+    ::close(ls);
+    ::unlink(sock_path.c_str());
+    if (!pidfile.empty()) ::unlink(pidfile.c_str());
+    return 0;
+}

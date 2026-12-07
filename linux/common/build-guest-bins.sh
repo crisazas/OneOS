@@ -101,6 +101,10 @@ if [ -f "$ROOT/linux/cellular/oneos-mm.c" ] && [ -f "$R/usr/include/systemd/sd-b
     echo "== [$DISTRO] building oneos-mm (ModemManager1 D-Bus bridge)"
     $CC $COMMON_CF "$ROOT/linux/cellular/oneos-mm.c" -o "$OUT/oneos-mm" $COMMON_LD -lsystemd
 fi
+if [ -f "$ROOT/linux/hw/oneos-hwd.c" ] && [ -f "$R/usr/include/systemd/sd-bus.h" ]; then
+    echo "== [$DISTRO] building oneos-hwd (Flashlight + Haptics + GeoClue2 GNSS bridge)"
+    $CC $COMMON_CF "$ROOT/linux/hw/oneos-hwd.c" -o "$OUT/oneos-hwd" $COMMON_LD -lsystemd
+fi
 
 echo "== [$DISTRO] building distro-agnostic x400_kwin_input.so, x400_wlr_rgba.so, drm_filter_virtual.so, and libv4l2_msm_vidc.so"
 $CC -O2 -Wall -shared -fPIC --sysroot="$R" "$ROOT/linux/common/kwin-input-shim.c" -o "$OUT/x400_kwin_input.so" -ldl
