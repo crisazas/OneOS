@@ -113,10 +113,11 @@ if [ -d "$R/usr/lib/firefox" ] && [ -n "${MCF_URL:-}" ]; then
     echo "== Installing mobile-config-firefox into $R/usr/lib/firefox"
     sudo make -C "$MCF_DIR" DESTDIR="$R" FIREFOX_DIR=/usr/lib/firefox install
     printf '%s\n' \
-        'pref("media.hardware-video-decoding.enabled", false);' \
+        'pref("media.hardware-video-decoding.enabled", true);' \
+        'pref("media.hardware-video-decoding.force-enabled", true);' \
         'pref("media.ffmpeg.vaapi.enabled", false);' \
         'pref("media.rdd-ffmpeg.enabled", true);' \
-        'pref("media.av1.enabled", false);' \
+        'pref("widget.dmabuf.force-enabled", true);' \
         'pref("gfx.webrender.all", true);' | sudo tee "$R/usr/lib/firefox/defaults/pref/oneos-video.js" >/dev/null
 fi
 

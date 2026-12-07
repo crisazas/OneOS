@@ -43,8 +43,13 @@
 #ifndef V4L2_PIX_FMT_Q08C
 #define V4L2_PIX_FMT_Q08C v4l2_fourcc('Q', '0', '8', 'C')
 #endif
+#ifndef V4L2_PIX_FMT_AV1
+#define V4L2_PIX_FMT_AV1 v4l2_fourcc('A', 'V', '0', '1')
+#endif
+#define V4L2_PIX_FMT_AV1_QCOM v4l2_fourcc('A', 'V', '1', '0')
 
-#define MAX_VIDC_FDS  32
+#define MAX_VIDC_DEVS 32
+#define MAX_VIDC_FDS  128
 #define MAX_BUFS      32
 #define FAKE_OFF_TAG  0x4D560000ULL /* 'MV' tag in bits 16..31 of offset? Use page-aligned high bits */
 /* Offset layout (page-aligned, fits in 32-bit unsigned __u32 mem_offset!):
@@ -69,15 +74,22 @@ struct vidc_queue {
 };
 
 struct vidc_fd {
-    int fd;
+    int in_use;
+    int refcnt;
     int is_decoder;              /* 1 = /dev/video32 (decoder), 0 = /dev/video33 (encoder) */
     int draining;                /* 1 after VIDIOC_DECODER_CMD(STOP) / ENCODER_CMD(STOP) */
     int got_initial_sc;          /* 1 once initial SOURCE_CHANGE was observed on decoder */
     struct vidc_queue q[2];      /* 0 = OUT_MPLANE, 1 = CAP_MPLANE */
 };
 
+struct vidc_fdmap {
+    int fd;
+    struct vidc_fd *dev;
+};
+
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct vidc_fd g_fds[MAX_VIDC_FDS];
+static struct vidc_fd g_devs[MAX_VIDC_DEVS];
+static struct vidc_fdmap g_fdmap[MAX_VIDC_FDS];
 static int g_inited = 0;
 static int g_heap_fd = -1;
 static int g_debug = 0;
@@ -87,6 +99,10 @@ static int (*real_open64)(const char *, int, ...) = NULL;
 static int (*real_openat)(int, const char *, int, ...) = NULL;
 static int (*real_openat64)(int, const char *, int, ...) = NULL;
 static int (*real_close)(int) = NULL;
+static int (*real_dup)(int) = NULL;
+static int (*real_dup2)(int, int) = NULL;
+static int (*real_dup3)(int, int, int) = NULL;
+static int (*real_fcntl)(int, int, ...) = NULL;
 static int (*real_ioctl)(int, unsigned long, ...) = NULL;
 static void *(*real_mmap)(void *, size_t, int, int, int, off_t) = NULL;
 static void *(*real_mmap64)(void *, size_t, int, int, int, off64_t) = NULL;
@@ -101,15 +117,24 @@ static void ensure_init(void) {
     real_openat   = dlsym(RTLD_NEXT, "openat");
     real_openat64 = dlsym(RTLD_NEXT, "openat64");
     real_close    = dlsym(RTLD_NEXT, "close");
-    real_ioctl  = dlsym(RTLD_NEXT, "ioctl");
-    real_mmap   = dlsym(RTLD_NEXT, "mmap");
-    real_mmap64 = dlsym(RTLD_NEXT, "mmap64");
-    real_poll   = dlsym(RTLD_NEXT, "poll");
-    for (int i = 0; i < MAX_VIDC_FDS; i++) {
-        g_fds[i].fd = -1;
+    real_dup      = dlsym(RTLD_NEXT, "dup");
+    real_dup2     = dlsym(RTLD_NEXT, "dup2");
+    real_dup3     = dlsym(RTLD_NEXT, "dup3");
+    real_fcntl    = dlsym(RTLD_NEXT, "fcntl");
+    real_ioctl    = dlsym(RTLD_NEXT, "ioctl");
+    real_mmap     = dlsym(RTLD_NEXT, "mmap");
+    real_mmap64   = dlsym(RTLD_NEXT, "mmap64");
+    real_poll     = dlsym(RTLD_NEXT, "poll");
+    for (int i = 0; i < MAX_VIDC_DEVS; i++) {
+        g_devs[i].in_use = 0;
+        g_devs[i].refcnt = 0;
         for (int q = 0; q < 2; q++)
             for (int b = 0; b < MAX_BUFS; b++)
-                g_fds[i].q[q].dmabuf_fd[b] = -1;
+                g_devs[i].q[q].dmabuf_fd[b] = -1;
+    }
+    for (int i = 0; i < MAX_VIDC_FDS; i++) {
+        g_fdmap[i].fd = -1;
+        g_fdmap[i].dev = NULL;
     }
     const char *dbg = getenv("MSM_VIDC_DEBUG");
     if (dbg && dbg[0] == '1') g_debug = 1;
@@ -162,11 +187,58 @@ static void free_queue_bufs(struct vidc_queue *q) {
     q->shimmed = 0;
 }
 
-static struct vidc_fd *find_fd_locked(int fd) {
+static struct vidc_fdmap *find_map_locked(int fd) {
     if (fd < 0) return NULL;
     for (int i = 0; i < MAX_VIDC_FDS; i++)
-        if (g_fds[i].fd == fd) return &g_fds[i];
+        if (g_fdmap[i].fd == fd) return &g_fdmap[i];
     return NULL;
+}
+
+static struct vidc_fd *find_fd_locked(int fd) {
+    struct vidc_fdmap *m = find_map_locked(fd);
+    return m ? m->dev : NULL;
+}
+
+static void unmap_fd_locked(int fd, int do_streamoff) {
+    struct vidc_fdmap *m = find_map_locked(fd);
+    if (!m) return;
+    struct vidc_fd *v = m->dev;
+    m->fd = -1;
+    m->dev = NULL;
+    if (v && v->refcnt > 0) {
+        v->refcnt--;
+        if (v->refcnt == 0) {
+            if (do_streamoff) {
+                for (int q = 0; q < 2; q++) {
+                    if (v->q[q].streaming) {
+                        enum v4l2_buf_type bt = (q == 0) ? V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE : V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+                        (void)real_ioctl(fd, VIDIOC_STREAMOFF, &bt);
+                        v->q[q].streaming = 0;
+                    }
+                    free_queue_bufs(&v->q[q]);
+                }
+            } else {
+                for (int q = 0; q < 2; q++) free_queue_bufs(&v->q[q]);
+            }
+            v->in_use = 0;
+            VLOG("closed fd=%d (last ref)", fd);
+        } else {
+            VLOG("closed fd=%d (remaining refs=%d)", fd, v->refcnt);
+        }
+    }
+}
+
+static void map_fd_locked(int fd, struct vidc_fd *dev) {
+    if (fd < 0 || !dev) return;
+    unmap_fd_locked(fd, 0);
+    for (int i = 0; i < MAX_VIDC_FDS; i++) {
+        if (g_fdmap[i].fd < 0) {
+            g_fdmap[i].fd = fd;
+            g_fdmap[i].dev = dev;
+            dev->refcnt++;
+            return;
+        }
+    }
 }
 
 static void maybe_track_fd(int fd, const char *path) {
@@ -181,23 +253,81 @@ static void maybe_track_fd(int fd, const char *path) {
 
     int is_dec = (strstr((const char *)cap.card, "decoder") != NULL);
     pthread_mutex_lock(&g_mu);
-    struct vidc_fd *slot = find_fd_locked(fd);
-    if (!slot) {
-        for (int i = 0; i < MAX_VIDC_FDS; i++) {
-            if (g_fds[i].fd < 0) { slot = &g_fds[i]; break; }
-        }
+    struct vidc_fd *slot = NULL;
+    for (int i = 0; i < MAX_VIDC_DEVS; i++) {
+        if (!g_devs[i].in_use) { slot = &g_devs[i]; break; }
     }
     if (slot) {
-        for (int q = 0; q < 2; q++) free_queue_bufs(&slot->q[q]);
         memset(slot, 0, sizeof *slot);
-        slot->fd = fd;
+        slot->in_use = 1;
         slot->is_decoder = is_dec;
         for (int q = 0; q < 2; q++)
             for (int b = 0; b < MAX_BUFS; b++)
                 slot->q[q].dmabuf_fd[b] = -1;
+        map_fd_locked(fd, slot);
+        /* msm_vidc defaults decoder CAPTURE to proprietary Q08C (UBWC). Switch default to
+         * standard NV12 immediately on open so apps like GStreamer that do OUT STREAMON
+         * before CAP G_FMT/S_FMT never trigger a Q08C->NV12 DRC mismatch. */
+        if (is_dec) {
+            struct v4l2_format dfmt;
+            memset(&dfmt, 0, sizeof dfmt);
+            dfmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+            if (real_ioctl(fd, VIDIOC_G_FMT, &dfmt) == 0 &&
+                dfmt.fmt.pix_mp.pixelformat == V4L2_PIX_FMT_Q08C) {
+                dfmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+                (void)real_ioctl(fd, VIDIOC_S_FMT, &dfmt);
+            }
+        }
         VLOG("tracked %s fd=%d (%s)", path, fd, is_dec ? "decoder" : "encoder");
     }
     pthread_mutex_unlock(&g_mu);
+}
+
+static void track_dup(int oldfd, int newfd) {
+    if (newfd < 0 || oldfd == newfd) return;
+    pthread_mutex_lock(&g_mu);
+    struct vidc_fd *v = find_fd_locked(oldfd);
+    if (v) {
+        map_fd_locked(newfd, v);
+        VLOG("dup %d -> %d (refs=%d)", oldfd, newfd, v->refcnt);
+    } else {
+        /* If newfd previously held a tracked fd (dup2/dup3), detach it */
+        unmap_fd_locked(newfd, 0);
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+
+int dup(int oldfd) {
+    ensure_init();
+    int nfd = real_dup(oldfd);
+    if (nfd >= 0) track_dup(oldfd, nfd);
+    return nfd;
+}
+
+int dup2(int oldfd, int newfd) {
+    ensure_init();
+    int r = real_dup2(oldfd, newfd);
+    if (r >= 0) track_dup(oldfd, r);
+    return r;
+}
+
+int dup3(int oldfd, int newfd, int flags) {
+    ensure_init();
+    int r = real_dup3(oldfd, newfd, flags);
+    if (r >= 0) track_dup(oldfd, r);
+    return r;
+}
+
+int fcntl(int fd, int cmd, ...) {
+    ensure_init();
+    va_list ap;
+    va_start(ap, cmd);
+    unsigned long arg = va_arg(ap, unsigned long);
+    va_end(ap);
+    int r = real_fcntl(fd, cmd, arg);
+    if (r >= 0 && (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC))
+        track_dup(fd, r);
+    return r;
 }
 
 int open(const char *path, int flags, ...) {
@@ -247,20 +377,7 @@ int openat64(int dirfd, const char *path, int flags, ...) {
 int close(int fd) {
     ensure_init();
     pthread_mutex_lock(&g_mu);
-    struct vidc_fd *v = find_fd_locked(fd);
-    if (v) {
-        /* Clean STREAMOFF before close avoids msm_vidc CLOSE->ERROR dmesg spam */
-        for (int q = 0; q < 2; q++) {
-            if (v->q[q].streaming) {
-                enum v4l2_buf_type bt = (q == 0) ? V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE : V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-                (void)real_ioctl(fd, VIDIOC_STREAMOFF, &bt);
-                v->q[q].streaming = 0;
-            }
-            free_queue_bufs(&v->q[q]);
-        }
-        VLOG("closed fd=%d", fd);
-        v->fd = -1;
-    }
+    unmap_fd_locked(fd, 1);
     pthread_mutex_unlock(&g_mu);
     return real_close(fd);
 }
@@ -299,6 +416,37 @@ void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
 void *mmap64(void *addr, size_t length, int prot, int flags, int fd, off64_t offset) {
     ensure_init();
     return do_mmap(addr, length, prot, flags, fd, offset, 1);
+}
+
+/* Wait briefly (~2ms typical, 150ms max) for Qualcomm msm_vidc's initial
+ * V4L2_EVENT_SOURCE_CHANGE after OUT STREAMON + first QBUF. Doing this before
+ * G_FMT(CAP) / CAP STREAMON ensures:
+ *  - GStreamer gets the real parsed resolution (not default 384x256) on G_FMT(CAP)
+ *  - FFmpeg/GStreamer exit (DRC INPUT_PAUSE) cleanly without needing CMD_START */
+static void wait_initial_source_change(int fd) {
+    pthread_mutex_lock(&g_mu);
+    struct vidc_fd *v = find_fd_locked(fd);
+    int wait_sc = (v && v->is_decoder && !v->got_initial_sc && v->q[0].streaming && v->q[0].queued > 0);
+    pthread_mutex_unlock(&g_mu);
+    if (!wait_sc) return;
+
+    struct pollfd pf = { .fd = fd, .events = POLLPRI };
+    if (real_poll(&pf, 1, 150) > 0 && (pf.revents & POLLPRI)) {
+        struct v4l2_event ev;
+        /* Poll with 0ms timeout before each DQEVENT so blocking fds (GStreamer) never hang */
+        do {
+            memset(&ev, 0, sizeof ev);
+            if (real_ioctl(fd, VIDIOC_DQEVENT, &ev) != 0) break;
+            if (ev.type == V4L2_EVENT_SOURCE_CHANGE) {
+                pthread_mutex_lock(&g_mu);
+                v = find_fd_locked(fd);
+                if (v) v->got_initial_sc = 1;
+                pthread_mutex_unlock(&g_mu);
+                VLOG("consumed initial SOURCE_CHANGE (fd=%d)", fd);
+            }
+            pf.revents = 0;
+        } while (real_poll(&pf, 1, 0) > 0 && (pf.revents & POLLPRI));
+    }
 }
 
 /* Query current sizeimage for a queue via VIDIOC_G_FMT */
@@ -357,20 +505,40 @@ int ioctl(int fd, unsigned long req, ...) {
             errno = EINVAL;
             return -1;
         }
-        return real_ioctl(fd, req, arg);
+        int er = real_ioctl(fd, req, arg);
+        if (er == 0 && f->pixelformat == V4L2_PIX_FMT_AV1_QCOM)
+            f->pixelformat = V4L2_PIX_FMT_AV1;
+        return er;
     }
 
     /* 2. Track sizeimage on S_FMT / G_FMT / TRY_FMT */
     if ((req == VIDIOC_S_FMT || req == VIDIOC_G_FMT || req == VIDIOC_TRY_FMT) && arg) {
         struct v4l2_format *fmt = (struct v4l2_format *)arg;
         int qi = qidx_of_type(fmt->type);
-        /* If a client tries Q08C or YUV420 on decoder capture, coerce to NV12 */
+        int translated_av1 = 0;
+        /* If a client tries Q08C on decoder capture, coerce to NV12; map standard AV01 -> Qualcomm AV10 */
         if (req == VIDIOC_S_FMT || req == VIDIOC_TRY_FMT) {
             int raw_queue = (is_dec && qi == 1) || (!is_dec && qi == 0);
             if (raw_queue && fmt->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_Q08C)
                 fmt->fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+            if (is_dec && qi == 0 && fmt->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_AV1) {
+                fmt->fmt.pix_mp.pixelformat = V4L2_PIX_FMT_AV1_QCOM;
+                translated_av1 = 1;
+            }
         }
+        if (req == VIDIOC_G_FMT && is_dec && qi == 1)
+            wait_initial_source_change(fd);
         int r = real_ioctl(fd, req, arg);
+        /* msm_vidc defaults decoder CAPTURE to proprietary Q08C (UBWC); GStreamer & VLC
+         * call G_FMT before S_FMT and abort on unknown Q08C. Transparently switch to NV12. */
+        if (r == 0 && req == VIDIOC_G_FMT && ((is_dec && qi == 1) || (!is_dec && qi == 0)) &&
+            fmt->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_Q08C) {
+            fmt->fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+            (void)real_ioctl(fd, VIDIOC_S_FMT, fmt);
+            r = real_ioctl(fd, VIDIOC_G_FMT, fmt);
+        }
+        if (r == 0 && (translated_av1 || (is_dec && qi == 0 && fmt->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_AV1_QCOM)))
+            fmt->fmt.pix_mp.pixelformat = V4L2_PIX_FMT_AV1;
         if (r == 0 && qi >= 0 && req != VIDIOC_TRY_FMT) {
             uint32_t sz = fmt->fmt.pix_mp.plane_fmt[0].sizeimage;
             if (sz > 0) {
@@ -471,9 +639,11 @@ int ioctl(int fd, unsigned long req, ...) {
         size_t dsz = sh ? v->q[qi].dmabuf_sz[b->index] : 0;
         pthread_mutex_unlock(&g_mu);
         if (sh && b->m.planes && b->length >= 1) {
-            /* Flush CPU writes on OUTPUT before handing buffer to VPU */
+            /* Flush CPU writes on OUTPUT / finish CPU reads on CAPTURE before handing buffer to VPU */
             if (qi == 0)
                 sync_dmabuf(dfd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+            else
+                sync_dmabuf(dfd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
             struct v4l2_plane saved_pl = b->m.planes[0];
             uint32_t orig_mem = b->memory;
             b->memory = V4L2_MEMORY_DMABUF;
@@ -567,36 +737,10 @@ int ioctl(int fd, unsigned long req, ...) {
             struct v4l2_event_subscription sub = { .type = V4L2_EVENT_SOURCE_CHANGE };
             (void)real_ioctl(fd, VIDIOC_SUBSCRIBE_EVENT, &sub);
         }
-        if (req == VIDIOC_STREAMON && is_dec && qi == 1) {
-            /*
-             * Qualcomm msm_vidc enters (DRC INPUT_PAUSE) when the firmware parses
-             * the first bitstream header. If CAP STREAMON happens *before* that
-             * initial SOURCE_CHANGE event arrives, msm_vidc later pauses INPUT
-             * and rejects FFmpeg's V4L2_DEC_CMD_START with -EINVAL. Waiting ~2ms
-             * for the initial SOURCE_CHANGE before CAP STREAMON lets CAP start
-             * directly out of DRC so decoding runs at full hardware speed.
-             */
-            pthread_mutex_lock(&g_mu);
-            v = find_fd_locked(fd);
-            int wait_sc = (v && !v->got_initial_sc && v->q[0].streaming && v->q[0].queued > 0);
-            pthread_mutex_unlock(&g_mu);
-            if (wait_sc) {
-                struct pollfd pf = { .fd = fd, .events = POLLPRI };
-                if (real_poll(&pf, 1, 150) > 0 && (pf.revents & POLLPRI)) {
-                    struct v4l2_event ev;
-                    while (real_ioctl(fd, VIDIOC_DQEVENT, &ev) == 0) {
-                        if (ev.type == V4L2_EVENT_SOURCE_CHANGE) {
-                            pthread_mutex_lock(&g_mu);
-                            v = find_fd_locked(fd);
-                            if (v) v->got_initial_sc = 1;
-                            pthread_mutex_unlock(&g_mu);
-                            VLOG("consumed initial SOURCE_CHANGE before CAP STREAMON");
-                        }
-                    }
-                }
-            }
-        }
+        if (req == VIDIOC_STREAMON && is_dec && qi == 1)
+            wait_initial_source_change(fd);
         int r = real_ioctl(fd, req, arg);
+        VLOG("%s q=%d -> r=%d (err=%d)", req == VIDIOC_STREAMON ? "STREAMON" : "STREAMOFF", qi, r, r < 0 ? errno : 0);
         if (r == 0 && qi >= 0) {
             pthread_mutex_lock(&g_mu);
             v = find_fd_locked(fd);
@@ -611,6 +755,21 @@ int ioctl(int fd, unsigned long req, ...) {
                 }
             }
             pthread_mutex_unlock(&g_mu);
+        }
+        return r;
+    }
+
+    if (req == VIDIOC_DQEVENT && arg) {
+        int r = real_ioctl(fd, req, arg);
+        if (r == 0) {
+            struct v4l2_event *ev = (struct v4l2_event *)arg;
+            if (ev->type == V4L2_EVENT_SOURCE_CHANGE) {
+                pthread_mutex_lock(&g_mu);
+                v = find_fd_locked(fd);
+                if (v) v->got_initial_sc = 1;
+                pthread_mutex_unlock(&g_mu);
+                VLOG("client DQEVENT SOURCE_CHANGE");
+            }
         }
         return r;
     }

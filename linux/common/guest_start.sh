@@ -152,6 +152,39 @@ if [ -f "$LSTAGE/screencast.so" ]; then
     SC="$R$LIBDIR/qt6/plugins/kwin/plugins/screencast.so"
     [ -f "$SC" ] && $BB mount --bind "$LSTAGE/screencast.so" "$SC" && say "screencast.so bound over $SC"
 fi
+# Bind patched VPU FFmpeg (V4L2-M2M DRM_PRIME + PTS + av1_v4l2m2m) over matching SONAME targets in $R$LIBDIR
+if [ -d "$LSTAGE/vpu-ffmpeg/lib" ] && [ -c /dev/video32 ]; then
+    VFF_BOUND=0
+    for sl in "$LSTAGE/vpu-ffmpeg/lib"/lib*.so.[0-9]*; do
+        [ -f "$sl" ] && [ ! -L "$sl" ] || continue
+        bn=$(basename "$sl")
+        # Extract SONAME prefix (e.g. libavcodec.so.63 from libavcodec.so.63.24.100)
+        soname=$(printf '%s\n' "$bn" | $BB sed 's/^\(.*\.so\.[0-9][0-9]*\)\..*$/\1/')
+        [ -e "$R$LIBDIR/$soname" ] || continue
+        tgt=$($BB readlink "$R$LIBDIR/$soname" 2>/dev/null || echo "$soname")
+        case "$tgt" in /*) dst="$R$tgt" ;; *) dst="$R$LIBDIR/$tgt" ;; esac
+        if [ -f "$dst" ] && $BB mount --bind "$sl" "$dst"; then
+            VFF_BOUND=$((VFF_BOUND + 1))
+        fi
+    done
+    for fb in ffmpeg ffprobe; do
+        [ -x "$LSTAGE/vpu-ffmpeg/bin/$fb" ] && [ -x "$R/usr/bin/$fb" ] && $BB mount --bind "$LSTAGE/vpu-ffmpeg/bin/$fb" "$R/usr/bin/$fb" || true
+    done
+    # Also bind our ABI-matching patched libavcodec.so.63 / libavutil.so.61 over Firefox's bundled
+    # ffvpx (libmozavcodec.so / libmozavutil.so) ONLY if Firefox's bundled copy has the exact same
+    # Lavc63/Lavu61 ABI. This unlocks zero-copy V4L2-DRM for VP9 & AV1 in Firefox while preserving
+    # 100% of audio codecs (Opus, Vorbis, MP3, AAC, FLAC, WAV) with zero disk changes.
+    FF_AVCODEC=$(ls "$LSTAGE/vpu-ffmpeg/lib"/libavcodec.so.63.* 2>/dev/null | head -1)
+    FF_AVUTIL=$(ls "$LSTAGE/vpu-ffmpeg/lib"/libavutil.so.61.* 2>/dev/null | head -1)
+    if [ -f "$FF_AVCODEC" ] && [ -f "$FF_AVUTIL" ] && \
+       [ -f "$R/usr/lib/firefox/libmozavcodec.so" ] && [ -f "$R/usr/lib/firefox/libmozavutil.so" ] && \
+       $BB grep -q 'Lavc63\.' "$R/usr/lib/firefox/libmozavcodec.so" 2>/dev/null; then
+        $BB mount --bind "$FF_AVCODEC" "$R/usr/lib/firefox/libmozavcodec.so" && \
+        $BB mount --bind "$FF_AVUTIL" "$R/usr/lib/firefox/libmozavutil.so" && \
+        say "patched VPU FFmpeg bound over Firefox ffvpx (zero-copy H264/HEVC/VP9/AV1)"
+    fi
+    [ "$VFF_BOUND" -gt 0 ] && say "patched VPU FFmpeg bound ($VFF_BOUND libs over $LIBDIR)"
+fi
 
 for f in capture wlhost inputd keys pend x400_kwin_input.so x400_kwin_hz.so x400_wlr_rgba.so drm_filter_virtual.so libv4l2_msm_vidc.so session-inner.sh cpu-sample.sh; do
     [ -f "$LSTAGE/$f" ] || continue

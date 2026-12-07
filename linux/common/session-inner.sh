@@ -586,14 +586,14 @@ if { [ -e /tmp/x400-plasma-mobile ] || [ "${X400_PLASMA_MOBILE:-0}" = 1 ]; } && 
       "$MTS_UI/TaskList.qml" "$MTS_UI/TaskSwitcherHelpers.qml" 2>/dev/null || true
   fi
   if [ "$GPU_USED" = turnip ] && [ -w /usr/lib/firefox/defaults/pref ]; then
-    # Disable AV1 in Firefox RDD for now: dav1d lacks get_buffer2 and hits
-    # SetVideoDataToImage copy failure on Android kernels; VP9/H.264 work cleanly
-    # (100% frames decoded) while hardware VPU (/dev/video32) bridge is brought up.
+    # Enable hardware V4L2-DRM video decoding via patched system libavcodec.so.63 + libv4l2_msm_vidc.so
+    # (zero-copy DMABUF -> Turnip/WebRender). VA-API is disabled so Firefox uses its native V4L2-DRM path.
     printf '%s\n' \
-      'pref("media.hardware-video-decoding.enabled", false);' \
+      'pref("media.hardware-video-decoding.enabled", true);' \
+      'pref("media.hardware-video-decoding.force-enabled", true);' \
       'pref("media.ffmpeg.vaapi.enabled", false);' \
       'pref("media.rdd-ffmpeg.enabled", true);' \
-      'pref("media.av1.enabled", false);' \
+      'pref("widget.dmabuf.force-enabled", true);' \
       'pref("gfx.webrender.all", true);' > /usr/lib/firefox/defaults/pref/oneos-video.js
   fi
   # Expose Qualcomm hardware VPU (/dev/video32 decoder, /dev/video33 encoder) to unprivileged guest apps

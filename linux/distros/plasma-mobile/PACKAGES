@@ -74,6 +74,7 @@ gst-plugins-good
 gst-plugins-bad
 gst-plugins-ugly
 gst-libav
+mpv
 upower
 networkmanager
 wpa_supplicant

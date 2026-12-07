@@ -206,6 +206,18 @@ else
     su_ "rm -rf $LSTAGE/turnip"
 fi
 
+# Optional patched FFmpeg V4L2-M2M DRM_PRIME + AV1 libraries (Qualcomm msm_vidc hardware VPU)
+VPU_FFMPEG="$ROOT/out/$DISTRO/ffmpeg-v4l2/usr"
+if [ -d "$VPU_FFMPEG/lib" ] && ls "$VPU_FFMPEG/lib"/libavcodec.so.* >/dev/null 2>&1; then
+    tar -C "$VPU_FFMPEG" -cf /tmp/linux-vpu-ffmpeg.tar lib bin
+    adb_ push /tmp/linux-vpu-ffmpeg.tar /data/local/tmp/linux-vpu-ffmpeg.tar >/dev/null
+    rm -f /tmp/linux-vpu-ffmpeg.tar
+    su_ "rm -rf $LSTAGE/vpu-ffmpeg && mkdir -p $LSTAGE/vpu-ffmpeg && /data/adb/ksu/bin/busybox tar -C $LSTAGE/vpu-ffmpeg -xf /data/local/tmp/linux-vpu-ffmpeg.tar && rm -f /data/local/tmp/linux-vpu-ffmpeg.tar && chown -R 0:0 $LSTAGE/vpu-ffmpeg && chmod -R a+rX $LSTAGE/vpu-ffmpeg"
+    echo "Patched VPU FFmpeg (V4L2-M2M DRM_PRIME + AV1) staged ($DISTRO)"
+else
+    su_ "rm -rf $LSTAGE/vpu-ffmpeg"
+fi
+
 # Optional native libhybris stack (Arch / Omarchy on non-Turnip devices)
 if [ "${GPU_BACKEND:-}" != turnip ] && { [ "$DISTRO" = arch ] || [ "$DISTRO" = omarchy ]; } && [ -f "$ROOT/out/hybris/install/opt/hybris/lib/libEGL_libhybris.so.0" ]; then
     tar -C "$ROOT/out/hybris/install/opt/hybris" --exclude='*.c' --exclude='*.sh' --exclude='gdb.cmd' --exclude='*.py' -cf /tmp/x400-hybris.tar .
