@@ -69,6 +69,11 @@ pipewire
 pipewire-pulse
 pipewire-alsa
 wireplumber
+gst-plugin-pipewire
+gst-plugins-good
+gst-plugins-bad
+gst-plugins-ugly
+gst-libav
 upower
 networkmanager
 wpa_supplicant

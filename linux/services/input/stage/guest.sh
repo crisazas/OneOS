@@ -6,4 +6,5 @@ ARGS=""
 [ -n "${INPUT_KEY_DOWN:-}" ] && ARGS="$ARGS --down $INPUT_KEY_DOWN"
 [ -n "${INPUT_KEY_PWR:-}" ] && ARGS="$ARGS --pwr $INPUT_KEY_PWR"
 [ -n "${BACKLIGHT_DIR:-}" ] && ARGS="$ARGS --bl $BACKLIGHT_DIR"
+[ "${INPUT_KEYS_GRAB:-0}" = 1 ] && ARGS="$ARGS --grab"
 exec /tmp/keys $ARGS > /tmp/keys.log 2>&1

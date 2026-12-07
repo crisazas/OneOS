@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -117,7 +118,7 @@ static int bl_write(const char *dir, int v)
 int main(int argc, char **argv)
 {
   const char *dev[3] = { "/dev/input/event0", "/dev/input/event1", NULL }, *bl = "/sys/class/backlight/panel";
-  int step = 5, shortms = 800, quiet = 0;
+  int step = 5, shortms = 800, quiet = 0, grab = 0;
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--step") && i + 1 < argc) step = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--short") && i + 1 < argc) shortms = atoi(argv[++i]);
@@ -125,8 +126,9 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[i], "--down") && i + 1 < argc) dev[1] = argv[++i];
     else if (!strcmp(argv[i], "--pwr") && i + 1 < argc) dev[2] = argv[++i];
     else if (!strcmp(argv[i], "--bl") && i + 1 < argc) bl = argv[++i];
+    else if (!strcmp(argv[i], "--grab")) grab = 1;
     else if (!strcmp(argv[i], "--quiet")) quiet = 1;
-    else { fprintf(stderr, "usage: keys [--step N] [--short MS] [--up DEV] [--down DEV] [--pwr DEV] [--bl DIR] [--quiet]\n"); return 2; }
+    else { fprintf(stderr, "usage: keys [--step N] [--short MS] [--up DEV] [--down DEV] [--pwr DEV] [--bl DIR] [--grab] [--quiet]\n"); return 2; }
   }
   struct sigaction sa = { .sa_handler = on_sig }; sigemptyset(&sa.sa_mask);
   sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL); sigaction(SIGHUP, &sa, NULL);
@@ -147,10 +149,12 @@ int main(int argc, char **argv)
     if (dup) continue;
     pf[i].fd = open(dev[i], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (pf[i].fd < 0) { fprintf(stderr, "keys: %s: %s\n", dev[i], strerror(errno)); return 1; }
+    if (grab && ioctl(pf[i].fd, EVIOCGRAB, 1) < 0 && !quiet)
+      fprintf(stderr, "keys: EVIOCGRAB %s: %s\n", dev[i], strerror(errno));
   }
   int held[2] = { 0, 0 }, repeated[2] = { 0, 0 }, combo = 0, power = 0, off = 0, saved = -1; long pdown = 0;
   char pct_up[16], pct_down[16]; snprintf(pct_up, sizeof pct_up, "%d%%+", step); snprintf(pct_down, sizeof pct_down, "%d%%-", step);
-  if (!quiet) fprintf(stderr, "keys: reading %s, %s%s%s without grab, backlight %s\n", dev[0], dev[1], dev[2] ? ", " : "", dev[2] ? dev[2] : "", bl);
+  if (!quiet) fprintf(stderr, "keys: reading %s, %s%s%s %s grab, backlight %s\n", dev[0], dev[1], dev[2] ? ", " : "", dev[2] ? dev[2] : "", grab ? "with" : "without", bl);
   while (!stopping) {
     if (suspend_req && !off) {
       suspend_req = 0;

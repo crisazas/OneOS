@@ -36,6 +36,7 @@
 
 static FILE *dlogf;
 static double max_amp = 1.0;
+static int low_latency = 0;
 static pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void dlog(const char *fmt, ...)
@@ -97,29 +98,42 @@ static AAudioStream *open_stream(int dir, int ch)
 {
 	AAudioStreamBuilder *b;
 	AAudioStream *s = NULL;
-	AAudio_createStreamBuilder(&b);
-	AAudioStreamBuilder_setDirection(b, dir);
-	AAudioStreamBuilder_setSampleRate(b, RATE);
-	AAudioStreamBuilder_setChannelCount(b, ch);
-	AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
-	AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
-	AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_NONE);
-	AAudioStreamBuilder_setBufferCapacityInFrames(b, 9600);
-	if (dir == AAUDIO_DIRECTION_INPUT)
-		AAudioStreamBuilder_setInputPreset(b, AAUDIO_INPUT_PRESET_CAMCORDER);
-	else
-		AAudioStreamBuilder_setUsage(b, AAUDIO_USAGE_MEDIA);
-	aaudio_result_t r = AAudioStreamBuilder_openStream(b, &s);
-	AAudioStreamBuilder_delete(b);
-	if (r != AAUDIO_OK) {
-		dlog("AAudio open %s: %s", dir == AAUDIO_DIRECTION_INPUT ? "input" : "output", AAudio_convertResultToText(r));
-		return NULL;
+	int perf = (dir == AAUDIO_DIRECTION_OUTPUT && low_latency)
+		? AAUDIO_PERFORMANCE_MODE_LOW_LATENCY
+		: AAUDIO_PERFORMANCE_MODE_NONE;
+	for (int attempt = 0; attempt < 2; attempt++) {
+		AAudio_createStreamBuilder(&b);
+		AAudioStreamBuilder_setDirection(b, dir);
+		AAudioStreamBuilder_setSampleRate(b, RATE);
+		AAudioStreamBuilder_setChannelCount(b, ch);
+		AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
+		AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
+		AAudioStreamBuilder_setPerformanceMode(b, perf);
+		if (perf == AAUDIO_PERFORMANCE_MODE_NONE)
+			AAudioStreamBuilder_setBufferCapacityInFrames(b, 9600);
+		if (dir == AAUDIO_DIRECTION_INPUT)
+			AAudioStreamBuilder_setInputPreset(b, AAUDIO_INPUT_PRESET_CAMCORDER);
+		else
+			AAudioStreamBuilder_setUsage(b, AAUDIO_USAGE_MEDIA);
+		aaudio_result_t r = AAudioStreamBuilder_openStream(b, &s);
+		AAudioStreamBuilder_delete(b);
+		if (r == AAUDIO_OK) break;
+		dlog("AAudio open %s (perf=%d): %s", dir == AAUDIO_DIRECTION_INPUT ? "input" : "output", perf, AAudio_convertResultToText(r));
+		if (perf == AAUDIO_PERFORMANCE_MODE_NONE) return NULL;
+		perf = AAUDIO_PERFORMANCE_MODE_NONE;
 	}
+	if (!s) return NULL;
 	if (dir == AAUDIO_DIRECTION_OUTPUT) {
 		int32_t burst = AAudioStream_getFramesPerBurst(s);
 		int32_t cap = AAudioStream_getBufferCapacityInFrames(s);
-		int32_t want = burst > 0 ? burst * 3 : 1440;
-		if (want < 1440) want = 1440;
+		int32_t want;
+		if (low_latency && burst > 0 && burst <= 960) {
+			want = burst * 2;
+			if (want < 480) want = 480;
+		} else {
+			want = burst > 0 ? burst * 3 : 1440;
+			if (want < 1440) want = 1440;
+		}
 		if (cap > 0 && want > cap) want = cap;
 		AAudioStream_setBufferSizeInFrames(s, want);
 	}
@@ -161,7 +175,7 @@ static void meter_log(struct meter *m, int force)
 /* guest -> speaker */
 static void serve_out(int c)
 {
-	int bufsize = 131072;
+	int bufsize = low_latency ? 32768 : 131072;
 	setsockopt(c, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof bufsize);
 	policy_volume();
 	AAudioStream *s = open_stream(AAUDIO_DIRECTION_OUTPUT, 2);
@@ -238,6 +252,7 @@ int main(int argc, char **argv)
 	if (!dlogf) dlogf = stderr;
 	if (getenv("X400_MAXAMP")) max_amp = atof(getenv("X400_MAXAMP")) / 100.0;
 	if (getenv("X400_STREAM_INDEX")) stream_index = atoi(getenv("X400_STREAM_INDEX"));
+	if (getenv("X400_AUDIO_LOW_LATENCY")) low_latency = atoi(getenv("X400_AUDIO_LOW_LATENCY"));
 	signal(SIGPIPE, SIG_IGN);
 	char po[256], pi[256];
 	snprintf(po, sizeof po, "%s/x400-audio-out.sock", dir);

@@ -40,7 +40,7 @@ static int sock_connect(struct node *n)
 	strncpy(a.sun_path, n->sock, sizeof a.sun_path - 1);
 	int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 	if (s < 0) return -1;
-	int bufsize = 131072;
+	int bufsize = 32768;
 	setsockopt(s, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof bufsize);
 	setsockopt(s, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof bufsize);
 	if (connect(s, (struct sockaddr *)&a, sizeof a) < 0) {

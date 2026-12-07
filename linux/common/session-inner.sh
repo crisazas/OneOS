@@ -118,7 +118,7 @@ turnip_env() {
   export VK_DRIVER_FILES=${GPU_VK_ICD:-/opt/turnip/share/vulkan/icd.d/freedreno_icd.aarch64.json}
   export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink __GLX_VENDOR_LIBRARY_NAME=mesa
   export QSG_RHI_BACKEND=${ONEOS_QSG_RHI_BACKEND:-vulkan}
-  export MOZ_ENABLE_WAYLAND=1 MOZ_USE_XINPUT2=1
+  export MOZ_ENABLE_WAYLAND=1 MOZ_USE_XINPUT2=1 MOZ_DISABLE_RDD_SANDBOX=1
 }
 
 sw_env() {
@@ -582,6 +582,14 @@ if { [ -e /tmp/x400-plasma-mobile ] || [ "${X400_PLASMA_MOBILE:-0}" = 1 ]; } && 
       's/function (setTaskOffsetValue|openApp|animateGoToTaskIndex)\(([a-zA-Z0-9_]+): [a-zA-Z0-9_]+,(.*)\): void \{/function \1(\2,\3) {/' \
       "$MTS_UI/TaskList.qml" "$MTS_UI/TaskSwitcherHelpers.qml" 2>/dev/null || true
   fi
+  if [ "$GPU_USED" = turnip ] && [ -w /usr/lib/firefox/defaults/pref ] && [ ! -f /usr/lib/firefox/defaults/pref/oneos-video.js ]; then
+    printf '%s\n' \
+      'pref("media.hardware-video-decoding.enabled", false);' \
+      'pref("media.ffmpeg.vaapi.enabled", false);' \
+      'pref("media.rdd-ffmpeg.enabled", true);' \
+      'pref("media.av1.enabled", true);' \
+      'pref("gfx.webrender.all", true);' > /usr/lib/firefox/defaults/pref/oneos-video.js
+  fi
   echo "oneos-linux: Plasma Mobile shell" >> /tmp/gpu-choice.txt
 fi
 [ "$MOBILE" = 1 ] && MOBILE_UNSET="unset QT_QUICK_BACKEND; "
@@ -620,8 +628,8 @@ n=0; while [ $n -lt 50 ] && [ ! -S "$XDG_RUNTIME_DIR/wayland-x400" ]; do sleep 0
 export WAYLAND_DISPLAY=wayland-x400 QT_QPA_PLATFORM=wayland
 export X400_ROTATE=${X400_ROTATE:-${DISPLAY_AUTO_ROTATE:-1}}
 if [ "$SD_USER" = 1 ]; then
-  as_user systemctl --user import-environment WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_MENU_PREFIX KDE_FULL_SESSION KDE_SESSION_VERSION VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER QSG_RHI_BACKEND QT_QUICK_CONTROLS_STYLE QT_QUICK_CONTROLS_MOBILE QT_QPA_PLATFORMTHEME PLASMA_PLATFORM PLASMA_DEFAULT_SHELL XDG_CONFIG_DIRS MOZ_ENABLE_WAYLAND MOZ_USE_XINPUT2 2>/dev/null || true
-  command -v dbus-update-activation-environment >/dev/null && as_user dbus-update-activation-environment --systemd WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_MENU_PREFIX KDE_FULL_SESSION KDE_SESSION_VERSION VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER QSG_RHI_BACKEND QT_QUICK_CONTROLS_STYLE QT_QUICK_CONTROLS_MOBILE QT_QPA_PLATFORMTHEME PLASMA_PLATFORM PLASMA_DEFAULT_SHELL XDG_CONFIG_DIRS MOZ_ENABLE_WAYLAND MOZ_USE_XINPUT2 2>/dev/null || true
+  as_user systemctl --user import-environment WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_MENU_PREFIX KDE_FULL_SESSION KDE_SESSION_VERSION VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER QSG_RHI_BACKEND QT_QUICK_CONTROLS_STYLE QT_QUICK_CONTROLS_MOBILE QT_QPA_PLATFORMTHEME PLASMA_PLATFORM PLASMA_DEFAULT_SHELL XDG_CONFIG_DIRS MOZ_ENABLE_WAYLAND MOZ_USE_XINPUT2 MOZ_DISABLE_RDD_SANDBOX 2>/dev/null || true
+  command -v dbus-update-activation-environment >/dev/null && as_user dbus-update-activation-environment --systemd WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_MENU_PREFIX KDE_FULL_SESSION KDE_SESSION_VERSION VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER QSG_RHI_BACKEND QT_QUICK_CONTROLS_STYLE QT_QUICK_CONTROLS_MOBILE QT_QPA_PLATFORMTHEME PLASMA_PLATFORM PLASMA_DEFAULT_SHELL XDG_CONFIG_DIRS MOZ_ENABLE_WAYLAND MOZ_USE_XINPUT2 MOZ_DISABLE_RDD_SANDBOX 2>/dev/null || true
 fi
 
 if [ "${DISPLAY_BACKEND:-wlhost}" = drm ] && command -v kscreen-doctor >/dev/null; then

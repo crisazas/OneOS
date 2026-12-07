@@ -4825,6 +4825,10 @@ if [ "$RETURN_MAX" -gt 0 ]; then
     # ColorOS also takes this chord as its accessibility shortcut, aimed at
     # TalkBack, which it turned on in run 34; guest_prepare.sh empties the
     # shortcut in the staged settings (ONEOS_GUEST_A11Y_SHORTCUT=1 keeps it).
+    if [ -z "${ONEOS_RETURN_KEYS:-}" ] && [ -f "$STAGE/linux/device.env" ]; then
+        _DEV_RK=$(sed -n 's/^ONEOS_RETURN_KEYS=\([01]\).*/\1/p' "$STAGE/linux/device.env" | head -n 1)
+        [ -n "$_DEV_RK" ] && ONEOS_RETURN_KEYS=$_DEV_RK
+    fi
     if [ "${ONEOS_RETURN_KEYS:-1}" = 1 ]; then
         KS="$STAGE/return_keys"; rm -rf "$KS"; mkdir -p "$KS"
         KTOK="$$.$(date +%s)"; echo "$KTOK" > "$KS/session"

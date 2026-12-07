@@ -112,6 +112,12 @@ if [ -d "$R/usr/lib/firefox" ] && [ -n "${MCF_URL:-}" ]; then
     fi
     echo "== Installing mobile-config-firefox into $R/usr/lib/firefox"
     sudo make -C "$MCF_DIR" DESTDIR="$R" FIREFOX_DIR=/usr/lib/firefox install
+    printf '%s\n' \
+        'pref("media.hardware-video-decoding.enabled", false);' \
+        'pref("media.ffmpeg.vaapi.enabled", false);' \
+        'pref("media.rdd-ffmpeg.enabled", true);' \
+        'pref("media.av1.enabled", true);' \
+        'pref("gfx.webrender.all", true);' | sudo tee "$R/usr/lib/firefox/defaults/pref/oneos-video.js" >/dev/null
 fi
 
 # Workaround upstream Plasma Mobile 6.8.3 + Qt 6.12 QML syntax error in mobiletaskswitcher
