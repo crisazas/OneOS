@@ -300,6 +300,22 @@ static void write_camera_list(const char *sockpath)
 	rename(tmp, dst);
 }
 
+static int is_public_camera(ACameraManager *mgr, const char *id)
+{
+	ACameraIdList *list = NULL;
+	if (ACameraManager_getCameraIdList(mgr, &list) != ACAMERA_OK || !list)
+		return 1;
+	int found = 0;
+	for (int i = 0; i < list->numCameras; i++) {
+		if (!strcmp(list->cameraIds[i], id)) {
+			found = 1;
+			break;
+		}
+	}
+	ACameraManager_deleteCameraIdList(list);
+	return found;
+}
+
 static struct cam *cam_open(const char *id, uint32_t w, uint32_t h, uint32_t fps, frame_fn cb, void *user, camera_status_t *err)
 {
 	struct cam *c = calloc(1, sizeof *c);
@@ -318,11 +334,14 @@ static struct cam *cam_open(const char *id, uint32_t w, uint32_t h, uint32_t fps
 		if (ACameraMetadata_getConstEntry(md, ACAMERA_LENS_FACING, &e) == ACAMERA_OK) c->facing = e.data.u8[0] == ACAMERA_LENS_FACING_BACK;
 		ACameraMetadata_free(md);
 	}
+	if (!is_public_camera(c->mgr, id) && find_parent_logical(c->mgr, id, parent_id, sizeof parent_id)) {
+		open_id = parent_id;
+		phys_id = id;
+	}
 	ACameraDevice_StateCallbacks dcb = { .context = c, .onDisconnected = on_disc, .onError = on_err };
 	st = ACameraManager_openCamera(c->mgr, open_id, &dcb, &c->dev);
-	if ((st == ACAMERA_ERROR_INVALID_PARAMETER || st == ACAMERA_ERROR_CAMERA_DISCONNECTED) &&
+	if (!phys_id && (st == ACAMERA_ERROR_INVALID_PARAMETER || st == ACAMERA_ERROR_CAMERA_DISCONNECTED) &&
 	    find_parent_logical(c->mgr, id, parent_id, sizeof parent_id)) {
-		say("camera %s is physical subcamera of logical %s", id, parent_id);
 		open_id = parent_id;
 		phys_id = id;
 		st = ACameraManager_openCamera(c->mgr, open_id, &dcb, &c->dev);

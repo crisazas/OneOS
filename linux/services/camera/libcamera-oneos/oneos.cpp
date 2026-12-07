@@ -248,18 +248,23 @@ public:
 	{
 		if (portrait_) {
 			resolutions_ = {
+				Size(1080, 1920),
 				Size(720, 1280),
 				Size(480, 640),
+				Size(1920, 1080),
 				Size(1280, 720),
 				Size(640, 480),
 			};
 			defaultSize_ = Size(720, 1280);
+			stillSize_ = Size(1080, 1920);
 		} else {
 			resolutions_ = {
+				Size(1920, 1080),
 				Size(1280, 720),
 				Size(640, 480),
 			};
 			defaultSize_ = Size(1280, 720);
+			stillSize_ = Size(1920, 1080);
 		}
 
 		properties_.set(properties::Model, info_.label);
@@ -342,6 +347,7 @@ public:
 	bool portrait_ = false;
 	std::vector<Size> resolutions_;
 	Size defaultSize_;
+	Size stillSize_;
 	Size primarySize_;
 	std::vector<Stream> streams_;
 	std::atomic<bool> active_{ false };
@@ -599,7 +605,7 @@ public:
 			StreamFormats streamFormats(formatsMap);
 			StreamConfiguration cfg(streamFormats);
 			cfg.pixelFormat = formats::NV12;
-			cfg.size = data->defaultSize_;
+			cfg.size = (role == StreamRole::StillCapture) ? data->stillSize_ : data->defaultSize_;
 			cfg.bufferCount = OneOSCameraConfiguration::kBufferCount;
 			cfg.colorSpace = ColorSpace::Rec709;
 
@@ -614,8 +620,12 @@ public:
 	{
 		OneOSCameraData *data = cameraData(camera);
 		data->primarySize_ = config->at(0).size;
-		for (auto [i, c] : utils::enumerate(*config))
+		for (auto [i, c] : utils::enumerate(*config)) {
 			c.setStream(&data->streams_[i]);
+			if (static_cast<uint64_t>(c.size.width) * c.size.height >
+			    static_cast<uint64_t>(data->primarySize_.width) * data->primarySize_.height)
+				data->primarySize_ = c.size;
+		}
 		return 0;
 	}
 
