@@ -585,6 +585,69 @@ if { [ -e /tmp/x400-plasma-mobile ] || [ "${X400_PLASMA_MOBILE:-0}" = 1 ]; } && 
       's/function (setTaskOffsetValue|openApp|animateGoToTaskIndex)\(([a-zA-Z0-9_]+): [a-zA-Z0-9_]+,(.*)\): void \{/function \1(\2,\3) {/' \
       "$MTS_UI/TaskList.qml" "$MTS_UI/TaskSwitcherHelpers.qml" 2>/dev/null || true
   fi
+  # Guard against upstream Plasma Mobile 6.8.3 + Qt 6.12 QuickSettings minimized-row race
+  # (PaginateModel instantiates 5 delegates with undefined modelData when root.width==0 at startup).
+  MS_QML=/usr/lib/qt6/qml/org/kde/plasma/private/mobileshell
+  if [ -w "$MS_QML/qmldir" ] && [ -w "$MS_QML/actiondrawer/private/QuickSettings.qml" ] && \
+     ! grep -q 'id: minimizedModel' "$MS_QML/actiondrawer/private/QuickSettings.qml" 2>/dev/null; then
+    sed -i 's|^prefer :/org/kde/plasma/private/mobileshell/|# prefer :/org/kde/plasma/private/mobileshell/|' "$MS_QML/qmldir" 2>/dev/null || true
+    python3 - "$MS_QML/actiondrawer/private/QuickSettings.qml" <<'QSPY' 2>/dev/null || true
+import sys
+p = sys.argv[1]
+q = open(p).read()
+old = """        Repeater {
+            id: repeater
+            model: QS.PaginateModel {
+                sourceModel: root.quickSettingsModel
+                pageSize: Math.min(root.pageSize, root.minimizedColumns) // HACK: just root.minimizedColumns appears to end up with an empty model?
+            }
+            delegate: MobileShell.BaseItem {
+                required property var modelData
+
+                implicitHeight: root.minimizedRowHeight
+                implicitWidth: root.minimizedColumnWidth
+                horizontalPadding: (width - Kirigami.Units.gridUnit * 3) / 2
+                verticalPadding: (height - Kirigami.Units.gridUnit * 3) / 2
+
+                contentItem: QuickSettingsMinimizedDelegate {
+                    restrictedPermissions: actionDrawer.restrictedPermissions
+
+                    text: modelData.text
+                    status: modelData.status
+                    icon: modelData.icon
+                    enabled: modelData.enabled
+                    settingsCommand: modelData.settingsCommand
+                    toggleFunction: modelData.toggle"""
+new = """        QS.PaginateModel {
+            id: minimizedModel
+            sourceModel: root.quickSettingsModel
+            pageSize: (root.pageSize > 0 && root.quickSettingsCount > 0) ? Math.min(root.pageSize, root.minimizedColumns) : 0
+        }
+
+        Repeater {
+            id: repeater
+            model: (root.quickSettingsCount > 0 && root.pageSize > 0) ? minimizedModel : 0
+            delegate: MobileShell.BaseItem {
+                required property var modelData
+
+                implicitHeight: root.minimizedRowHeight
+                implicitWidth: root.minimizedColumnWidth
+                horizontalPadding: (width - Kirigami.Units.gridUnit * 3) / 2
+                verticalPadding: (height - Kirigami.Units.gridUnit * 3) / 2
+
+                contentItem: QuickSettingsMinimizedDelegate {
+                    restrictedPermissions: actionDrawer.restrictedPermissions
+
+                    text: modelData ? modelData.text : ""
+                    status: modelData ? modelData.status : ""
+                    icon: modelData ? modelData.icon : ""
+                    enabled: modelData ? modelData.enabled : false
+                    settingsCommand: modelData ? modelData.settingsCommand : ""
+                    toggleFunction: modelData ? modelData.toggle : null"""
+if old in q:
+    open(p, "w").write(q.replace(old, new, 1))
+QSPY
+  fi
   if [ "$GPU_USED" = turnip ] && [ -w /usr/lib/firefox/defaults/pref ]; then
     # Enable hardware V4L2-DRM video decoding via patched system libavcodec.so.63 + libv4l2_msm_vidc.so
     # (zero-copy DMABUF -> Turnip/WebRender). VA-API is disabled so Firefox uses its native V4L2-DRM path.
@@ -606,6 +669,10 @@ fi
 if [ "$GPU_USED" != sw ] && [ -f "$UH/.config/kdeglobals" ]; then
   sed -i '/^SceneGraphBackend=software$/d' "$UH/.config/kdeglobals" 2>/dev/null || true
 fi
+
+# Start radio (NetworkManager + wpa_supplicant) in parallel with KWin so NM is on system D-Bus
+# before plasmashell initializes PlasmaNM.ConnectionIcon (avoids stuck red-X Wi-Fi icon at boot).
+grp radio
 
 if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
   # Direct DRM/KMS mode for KWin 6 (NoopSession opens /dev/dri/card0 and touchscreen directly)
@@ -702,7 +769,6 @@ else
 fi
 
 grp sensors
-grp radio
 grp shortcuts
 
 IM=$(sed -n 's/^InputMethod=//p' /etc/xdg/kwinrc 2>/dev/null | head -n 1)
@@ -722,6 +788,16 @@ else
 fi
 
 QDBUS=$(command -v qdbus6 || command -v qdbus || true)
+# Wait briefly for NetworkManager to register on system D-Bus before launching plasmashell
+# so the status bar Wi-Fi indicator binds to live NM state instead of showing a stuck red X.
+if [ -S /run/dbus/system_bus_socket ] && [ -f /tmp/x400/radio/guest.sh ] && command -v dbus-send >/dev/null 2>&1; then
+  n=0
+  while [ $n -lt 40 ]; do
+    dbus-send --system --dest=org.freedesktop.DBus --type=method_call --print-reply \
+      /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.freedesktop.NetworkManager 2>/dev/null | grep -q 'boolean true' && break
+    sleep 0.1; n=$((n + 1))
+  done
+fi
 ( n=0; while [ $n -lt 60 ] && [ -n "$QDBUS" ] && ! as_user "$QDBUS" org.kde.plasmashell > /dev/null 2>&1; do sleep 1; n=$((n + 1)); done; as_user ksystemstats > /tmp/ksystemstats.log 2>&1 ) &
 
 if [ "$MOBILE" = 1 ]; then

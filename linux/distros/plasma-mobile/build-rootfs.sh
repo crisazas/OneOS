@@ -129,6 +129,68 @@ if [ -d "$MTS_UI" ]; then
         's/function (setTaskOffsetValue|openApp|animateGoToTaskIndex)\(([a-zA-Z0-9_]+): [a-zA-Z0-9_]+,(.*)\): void \{/function \1(\2,\3) {/' \
         "$MTS_UI/TaskList.qml" "$MTS_UI/TaskSwitcherHelpers.qml"
 fi
+# Workaround upstream Plasma Mobile 6.8.3 + Qt 6.12 QuickSettings minimized-row startup race
+# (PaginateModel instantiates 5 blank delegates when root.width==0 at startup).
+MS_QML="$R/usr/lib/qt6/qml/org/kde/plasma/private/mobileshell"
+if [ -f "$MS_QML/qmldir" ] && [ -f "$MS_QML/actiondrawer/private/QuickSettings.qml" ]; then
+    sudo sed -i 's|^prefer :/org/kde/plasma/private/mobileshell/|# prefer :/org/kde/plasma/private/mobileshell/|' "$MS_QML/qmldir"
+    sudo python3 - "$MS_QML/actiondrawer/private/QuickSettings.qml" <<'QSPY'
+import sys
+p = sys.argv[1]
+q = open(p).read()
+old = """        Repeater {
+            id: repeater
+            model: QS.PaginateModel {
+                sourceModel: root.quickSettingsModel
+                pageSize: Math.min(root.pageSize, root.minimizedColumns) // HACK: just root.minimizedColumns appears to end up with an empty model?
+            }
+            delegate: MobileShell.BaseItem {
+                required property var modelData
+
+                implicitHeight: root.minimizedRowHeight
+                implicitWidth: root.minimizedColumnWidth
+                horizontalPadding: (width - Kirigami.Units.gridUnit * 3) / 2
+                verticalPadding: (height - Kirigami.Units.gridUnit * 3) / 2
+
+                contentItem: QuickSettingsMinimizedDelegate {
+                    restrictedPermissions: actionDrawer.restrictedPermissions
+
+                    text: modelData.text
+                    status: modelData.status
+                    icon: modelData.icon
+                    enabled: modelData.enabled
+                    settingsCommand: modelData.settingsCommand
+                    toggleFunction: modelData.toggle"""
+new = """        QS.PaginateModel {
+            id: minimizedModel
+            sourceModel: root.quickSettingsModel
+            pageSize: (root.pageSize > 0 && root.quickSettingsCount > 0) ? Math.min(root.pageSize, root.minimizedColumns) : 0
+        }
+
+        Repeater {
+            id: repeater
+            model: (root.quickSettingsCount > 0 && root.pageSize > 0) ? minimizedModel : 0
+            delegate: MobileShell.BaseItem {
+                required property var modelData
+
+                implicitHeight: root.minimizedRowHeight
+                implicitWidth: root.minimizedColumnWidth
+                horizontalPadding: (width - Kirigami.Units.gridUnit * 3) / 2
+                verticalPadding: (height - Kirigami.Units.gridUnit * 3) / 2
+
+                contentItem: QuickSettingsMinimizedDelegate {
+                    restrictedPermissions: actionDrawer.restrictedPermissions
+
+                    text: modelData ? modelData.text : ""
+                    status: modelData ? modelData.status : ""
+                    icon: modelData ? modelData.icon : ""
+                    enabled: modelData ? modelData.enabled : false
+                    settingsCommand: modelData ? modelData.settingsCommand : ""
+                    toggleFunction: modelData ? modelData.toggle : null"""
+if old in q:
+    open(p, "w").write(q.replace(old, new, 1))
+QSPY
+fi
 
 # Locale & hostname
 sudo sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' "$R/etc/locale.gen"

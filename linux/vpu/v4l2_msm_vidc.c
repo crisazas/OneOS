@@ -748,10 +748,8 @@ int ioctl(int fd, unsigned long req, ...) {
                 v->q[qi].streaming = (req == VIDIOC_STREAMON);
                 if (req == VIDIOC_STREAMOFF) {
                     v->q[qi].queued = 0;
-                    if (qi == 0) {
+                    if (qi == 0)
                         v->draining = 0;
-                        v->got_initial_sc = 0;
-                    }
                 }
             }
             pthread_mutex_unlock(&g_mu);

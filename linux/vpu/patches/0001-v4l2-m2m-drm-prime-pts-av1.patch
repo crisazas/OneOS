@@ -285,7 +285,7 @@ index 6df47e3..dedd6d1 100644
      { AV_FMT(NONE),        AV_CODEC(VC1),         V4L2_FMT(VC1_ANNEX_G) },
  #endif
 diff --git a/libavcodec/v4l2_m2m_dec.c b/libavcodec/v4l2_m2m_dec.c
-index ba1fe76..8cadd4b 100644
+index ba1fe76..4ec72b7 100644
 --- a/libavcodec/v4l2_m2m_dec.c
 +++ b/libavcodec/v4l2_m2m_dec.c
 @@ -29,11 +29,17 @@
@@ -340,7 +340,53 @@ index ba1fe76..8cadd4b 100644
  
      s->avctx = avctx;
      ret = ff_v4l2_m2m_codec_init(priv);
-@@ -254,9 +272,11 @@ static const AVOption options[] = {
+@@ -215,6 +233,39 @@ static av_cold int v4l2_decode_init(AVCodecContext *avctx)
+     return v4l2_prepare_decoder(s);
+ }
+ 
++static void v4l2_decode_flush(AVCodecContext *avctx)
++{
++    V4L2m2mContext *s = ((V4L2m2mPriv *)avctx->priv_data)->context;
++    V4L2Context *output = &s->output;
++    V4L2Context *capture = &s->capture;
++    int i;
++
++    av_packet_unref(&s->buf_pkt);
++
++    if (output->streamon) {
++        ff_v4l2_context_set_status(output, VIDIOC_STREAMOFF);
++        for (i = 0; i < output->num_buffers; i++)
++            output->buffers[i].status = V4L2BUF_AVAILABLE;
++    }
++
++    if (capture->streamon) {
++        ff_v4l2_context_set_status(capture, VIDIOC_STREAMOFF);
++        for (i = 0; i < capture->num_buffers; i++) {
++            if (capture->buffers[i].status == V4L2BUF_IN_DRIVER)
++                capture->buffers[i].status = V4L2BUF_AVAILABLE;
++        }
++        for (i = 0; i < capture->num_buffers; i++) {
++            if (capture->buffers[i].status == V4L2BUF_AVAILABLE)
++                ff_v4l2_buffer_enqueue(&capture->buffers[i]);
++        }
++        ff_v4l2_context_set_status(capture, VIDIOC_STREAMON);
++    }
++
++    s->draining = 0;
++    output->done = 0;
++    capture->done = 0;
++}
++
+ static av_cold int v4l2_decode_close(AVCodecContext *avctx)
+ {
+     return ff_v4l2_m2m_codec_end(avctx->priv_data);
+@@ -249,14 +300,17 @@ static const AVOption options[] = {
+         .p.priv_class   = &v4l2_m2m_ ## NAME ## _dec_class, \
+         .init           = v4l2_decode_init, \
+         FF_CODEC_RECEIVE_FRAME_CB(v4l2_receive_frame), \
++        .flush          = v4l2_decode_flush, \
+         .close          = v4l2_decode_close, \
+         .bsfs           = bsf_name, \
          .p.capabilities = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DELAY | AV_CODEC_CAP_AVOID_PROBING, \
          .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE | \
                            FF_CODEC_CAP_INIT_CLEANUP, \
