@@ -2160,6 +2160,10 @@ echo "Takeover daemon PID: $TAKEOVER_PID"
 # 0.4.72-0.4.74 reports (54 launches, none bound; 337 of 337 bound without
 # guest root) this waited its 300 s and protected nothing.
 protect_zygote_sockets() {
+    if [ -f "$STAGE/linux/distro.env" ] || [ -f "$STAGE/x400/distro.env" ]; then
+        echo "Zygote sockets: Linux guest detected, skipping Android zygote wait"
+        return 0
+    fi
     n=0
     while :; do
         case "$(readlink "/proc/$TAKEOVER_PID/exe" 2>/dev/null)" in

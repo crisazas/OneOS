@@ -116,7 +116,7 @@ if [ -d "$R/usr/lib/firefox" ] && [ -n "${MCF_URL:-}" ]; then
         'pref("media.hardware-video-decoding.enabled", false);' \
         'pref("media.ffmpeg.vaapi.enabled", false);' \
         'pref("media.rdd-ffmpeg.enabled", true);' \
-        'pref("media.av1.enabled", true);' \
+        'pref("media.av1.enabled", false);' \
         'pref("gfx.webrender.all", true);' | sudo tee "$R/usr/lib/firefox/defaults/pref/oneos-video.js" >/dev/null
 fi
 

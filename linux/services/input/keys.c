@@ -152,7 +152,8 @@ int main(int argc, char **argv)
     if (grab && ioctl(pf[i].fd, EVIOCGRAB, 1) < 0 && !quiet)
       fprintf(stderr, "keys: EVIOCGRAB %s: %s\n", dev[i], strerror(errno));
   }
-  int held[2] = { 0, 0 }, repeated[2] = { 0, 0 }, combo = 0, power = 0, off = 0, saved = -1; long pdown = 0;
+  int held[2] = { 0, 0 }, repeated[2] = { 0, 0 }, combo = 0, power = 0, off = 0, saved = -1;
+  long pdown = 0, next_rep[2] = { 0, 0 };
   char pct_up[16], pct_down[16]; snprintf(pct_up, sizeof pct_up, "%d%%+", step); snprintf(pct_down, sizeof pct_down, "%d%%-", step);
   if (!quiet) fprintf(stderr, "keys: reading %s, %s%s%s %s grab, backlight %s\n", dev[0], dev[1], dev[2] ? ", " : "", dev[2] ? dev[2] : "", grab ? "with" : "without", bl);
   while (!stopping) {
@@ -161,7 +162,18 @@ int main(int argc, char **argv)
       do_sleep(bl, pf, quiet, &off, &saved, &power);
       continue;
     }
-    if (poll(pf, 3, 500) < 0 && errno != EINTR) break;
+    int timeout_ms = 500;
+    if (!combo && ((held[0] && next_rep[0] > 0) || (held[1] && next_rep[1] > 0))) {
+      long now = now_ms(), soonest = 500;
+      for (int k = 0; k < 2; k++) {
+        if (held[k] && next_rep[k] > 0) {
+          long rem = next_rep[k] - now;
+          if (rem < soonest) soonest = rem;
+        }
+      }
+      timeout_ms = soonest < 10 ? 10 : (soonest > 100 ? 100 : (int)soonest);
+    }
+    if (poll(pf, 3, timeout_ms) < 0 && errno != EINTR) break;
     if (suspend_req && !off) {
       suspend_req = 0;
       do_sleep(bl, pf, quiet, &off, &saved, &power);
@@ -175,9 +187,21 @@ int main(int argc, char **argv)
         if (e.code == KEY_VOLUMEUP || e.code == KEY_VOLUMEDOWN) {
           int k = e.code == KEY_VOLUMEDOWN;
           char *const a[] = { "wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", k ? pct_down : pct_up, NULL };
-          if (e.value == 1) { held[k] = 1; repeated[k] = 0; if (held[0] && held[1]) combo = 1; }
-          else if (e.value == 2) { if (!combo) { repeated[k] = 1; run(a); } }
-          else { held[k] = 0; if (!combo && !repeated[k]) run(a); if (!held[0] && !held[1]) combo = 0; }
+          if (e.value == 1) {
+            held[k] = 1; repeated[k] = 0;
+            if (held[0] && held[1]) {
+              combo = 1; next_rep[0] = next_rep[1] = 0;
+            } else {
+              if (grab) { repeated[k] = 1; run(a); }
+              next_rep[k] = now_ms() + 350;
+            }
+          } else if (e.value == 2) {
+            if (!combo) { repeated[k] = 1; next_rep[k] = now_ms() + 120; run(a); }
+          } else {
+            held[k] = 0; next_rep[k] = 0;
+            if (!combo && !repeated[k]) run(a);
+            if (!held[0] && !held[1]) combo = 0;
+          }
         } else if (e.code == KEY_POWER) {
           if (e.value == 1) { power = 1; pdown = now_ms(); }
           else if (e.value == 0 && power) {
@@ -192,6 +216,17 @@ int main(int argc, char **argv)
               if (!quiet) fprintf(stderr, "keys: power -> screen on\n");
             }
           }
+        }
+      }
+    }
+    if (!combo) {
+      long now = now_ms();
+      for (int k = 0; k < 2; k++) {
+        if (held[k] && next_rep[k] > 0 && now >= next_rep[k]) {
+          char *const a[] = { "wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", k ? pct_down : pct_up, NULL };
+          repeated[k] = 1;
+          next_rep[k] = now + 90;
+          run(a);
         }
       }
     }

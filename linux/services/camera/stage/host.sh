@@ -28,16 +28,27 @@ up() { [ -n "$(pidof "$1")" ]; }
 registered() { service list 2>/dev/null | grep -q -E "[0-9][[:space:]]+$1:"; }
 launch() { n=$1; shift; "$@" >> "$LOG/camera-$n.log" 2>&1 & say "$n started ($!)"; }
 
+sensormgr_fails=0
+sensormgr_dead=0
+
 while :; do
     if [ -n "$(pidof system_server)" ]; then say "system_server appeared: stopping"; stop_all; exit 0; fi
     # everything up: nothing to do but wait (each pass below forks service list and grep; a daemon that dies is noticed within 10 s)
-    if up fakesvc && up sensorservice && up sensormgr && up x400-camd; then sleep 10; continue; fi
+    if up fakesvc && up sensorservice && { [ "$sensormgr_dead" = 1 ] || up sensormgr; } && up x400-camd; then sleep 10; continue; fi
     up fakesvc || launch fakesvc "$D/fakesvc" 0
     if registered package_native; then
         up sensorservice || launch sensorservice /system/bin/sensorservice
     fi
     if registered sensorservice; then
-        up sensormgr || launch sensormgr "$D/sensormgr"
+        if [ "$sensormgr_dead" = 0 ] && ! up sensormgr; then
+            if [ "$sensormgr_fails" -ge 3 ]; then
+                sensormgr_dead=1
+                say "sensormgr exited repeatedly ($sensormgr_fails times); disabling HIDL sensormgr respawn"
+            else
+                sensormgr_fails=$((sensormgr_fails + 1))
+                launch sensormgr "$D/sensormgr"
+            fi
+        fi
         up x400-camd || launch x400-camd "$D/x400-camd" serve
     fi
     sleep 2

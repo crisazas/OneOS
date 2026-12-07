@@ -585,14 +585,19 @@ if { [ -e /tmp/x400-plasma-mobile ] || [ "${X400_PLASMA_MOBILE:-0}" = 1 ]; } && 
       's/function (setTaskOffsetValue|openApp|animateGoToTaskIndex)\(([a-zA-Z0-9_]+): [a-zA-Z0-9_]+,(.*)\): void \{/function \1(\2,\3) {/' \
       "$MTS_UI/TaskList.qml" "$MTS_UI/TaskSwitcherHelpers.qml" 2>/dev/null || true
   fi
-  if [ "$GPU_USED" = turnip ] && [ -w /usr/lib/firefox/defaults/pref ] && [ ! -f /usr/lib/firefox/defaults/pref/oneos-video.js ]; then
+  if [ "$GPU_USED" = turnip ] && [ -w /usr/lib/firefox/defaults/pref ]; then
+    # Disable AV1 in Firefox RDD for now: dav1d lacks get_buffer2 and hits
+    # SetVideoDataToImage copy failure on Android kernels; VP9/H.264 work cleanly
+    # (100% frames decoded) while hardware VPU (/dev/video32) bridge is brought up.
     printf '%s\n' \
       'pref("media.hardware-video-decoding.enabled", false);' \
       'pref("media.ffmpeg.vaapi.enabled", false);' \
       'pref("media.rdd-ffmpeg.enabled", true);' \
-      'pref("media.av1.enabled", true);' \
+      'pref("media.av1.enabled", false);' \
       'pref("gfx.webrender.all", true);' > /usr/lib/firefox/defaults/pref/oneos-video.js
   fi
+  # Expose Qualcomm hardware VPU (/dev/video32 decoder, /dev/video33 encoder) to unprivileged guest apps
+  for vd in /dev/video32 /dev/video33; do [ -e "$vd" ] && chmod 0666 "$vd" 2>/dev/null || true; done
   echo "oneos-linux: Plasma Mobile shell" >> /tmp/gpu-choice.txt
 fi
 [ "$MOBILE" = 1 ] && MOBILE_UNSET="unset QT_QUICK_BACKEND; "
