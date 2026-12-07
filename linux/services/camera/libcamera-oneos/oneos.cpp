@@ -11,7 +11,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -293,6 +292,67 @@ public:
 	{
 		stopReader();
 
+		int fd = openCamdSocket();
+		if (fd < 0)
+			return fd;
+
+		{
+			std::lock_guard<std::mutex> lk(sockMtx_);
+			sockFd_ = fd;
+		}
+		seq_ = 0;
+		const uint64_t gen = generation_.fetch_add(1) + 1;
+		active_.store(true);
+		stopping_.store(false);
+		readerThread_ = std::thread(&OneOSCameraData::readerLoop, this, gen);
+		return 0;
+	}
+
+	void stopReader()
+	{
+		active_.store(false);
+		generation_.fetch_add(1);
+		stopping_.store(true);
+		{
+			std::lock_guard<std::mutex> lk(sockMtx_);
+			if (sockFd_ >= 0)
+				::shutdown(sockFd_, SHUT_RDWR);
+		}
+		if (readerThread_.joinable())
+			readerThread_.join();
+		{
+			std::lock_guard<std::mutex> lk(sockMtx_);
+			if (sockFd_ >= 0) {
+				::close(sockFd_);
+				sockFd_ = -1;
+			}
+		}
+		std::lock_guard<std::mutex> lk(reqMtx_);
+		pendingReqs_.clear();
+	}
+
+	void enqueueRequest(Request *req)
+	{
+		std::lock_guard<std::mutex> lk(reqMtx_);
+		if (!stopping_.load())
+			pendingReqs_.push_back(req);
+	}
+
+	OneOSCamInfo info_;
+	bool portrait_ = false;
+	std::vector<Size> resolutions_;
+	Size defaultSize_;
+	Size primarySize_;
+	std::vector<Stream> streams_;
+	std::atomic<bool> active_{ false };
+	std::atomic<uint64_t> generation_{ 0 };
+
+	/* Emitted from readerThread_ with ConnectionTypeQueued to PipelineHandlerOneOS thread. */
+	Signal<OneOSCameraData *, Request *, uint64_t, unsigned int, uint64_t, bool> requestReady;
+
+private:
+	int openCamdSocket()
+	{
 		int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 		if (fd < 0)
 			return -errno;
@@ -322,57 +382,15 @@ public:
 		}
 
 		rotDeg_ = (hd.rotation == 270) ? 270 : 90;
-		{
-			std::lock_guard<std::mutex> lk(sockMtx_);
-			sockFd_ = fd;
-		}
-		seq_ = 0;
-		stopping_.store(false);
-		readerThread_ = std::thread(&OneOSCameraData::readerLoop, this);
-		return 0;
+		return fd;
 	}
 
-	void stopReader()
-	{
-		stopping_.store(true);
-		{
-			std::lock_guard<std::mutex> lk(sockMtx_);
-			if (sockFd_ >= 0)
-				::shutdown(sockFd_, SHUT_RDWR);
-		}
-		if (readerThread_.joinable())
-			readerThread_.join();
-		{
-			std::lock_guard<std::mutex> lk(sockMtx_);
-			if (sockFd_ >= 0) {
-				::close(sockFd_);
-				sockFd_ = -1;
-			}
-		}
-		std::lock_guard<std::mutex> lk(reqMtx_);
-		pendingReqs_.clear();
-	}
-
-	void enqueueRequest(Request *req)
-	{
-		std::lock_guard<std::mutex> lk(reqMtx_);
-		pendingReqs_.push_back(req);
-	}
-
-	OneOSCamInfo info_;
-	bool portrait_ = false;
-	std::vector<Size> resolutions_;
-	Size defaultSize_;
-	Size primarySize_;
-	std::vector<Stream> streams_;
-	Signal<Request *> requestReady;
-
-private:
-	void readerLoop()
+	void readerLoop(uint64_t gen)
 	{
 		std::vector<uint8_t> rawBuf;
 		std::vector<uint8_t> rotBuf;
 		CamHdr hd {};
+		int reconnects = 0;
 
 		while (!stopping_.load()) {
 			int fd;
@@ -383,23 +401,45 @@ private:
 			if (fd < 0)
 				break;
 
-			if (!readAll(fd, &hd, sizeof(hd)) || hd.magic != kCamMagic || hd.type != kCamFrame)
-				break;
+			if (!readAll(fd, &hd, sizeof(hd)) || hd.magic != kCamMagic || hd.type != kCamFrame) {
+				if (stopping_.load() || reconnects >= 3)
+					break;
+				reconnects++;
+				LOG(OneOS, Warning) << "Stream interrupted on camera " << info_.androidId
+						    << ", reconnecting (" << reconnects << "/3)";
+				{
+					std::lock_guard<std::mutex> lk(sockMtx_);
+					if (sockFd_ >= 0) {
+						::close(sockFd_);
+						sockFd_ = -1;
+					}
+				}
+				::usleep(150000);
+				if (stopping_.load())
+					break;
+				int nfd = openCamdSocket();
+				if (nfd < 0)
+					break;
+				std::lock_guard<std::mutex> lk(sockMtx_);
+				sockFd_ = nfd;
+				continue;
+			}
 
+			reconnects = 0;
 			if (rawBuf.size() < hd.size)
 				rawBuf.resize(hd.size);
 			if (!readAll(fd, rawBuf.data(), hd.size))
-				break;
+				continue;
 
 			Request *req = nullptr;
 			{
 				std::lock_guard<std::mutex> lk(reqMtx_);
-				if (!pendingReqs_.empty()) {
+				if (!stopping_.load() && !pendingReqs_.empty()) {
 					req = pendingReqs_.front();
 					pendingReqs_.pop_front();
 				}
 			}
-			if (!req)
+			if (!req || stopping_.load())
 				continue;
 
 			const uint8_t *framePtr = rawBuf.data();
@@ -414,18 +454,10 @@ private:
 				frameH = hd.width;
 			}
 
-			const uint64_t ts = currentTimestamp();
-			const unsigned int seq = seq_++;
-			req->_d()->metadata().set(controls::SensorTimestamp, ts);
-
+			bool allOk = true;
 			for (const auto &[stream, buffer] : req->buffers()) {
 				const Size &dstSize = stream->configuration().size;
 				const size_t dstBytes = static_cast<size_t>(dstSize.width) * dstSize.height * 3 / 2;
-
-				FrameMetadata &fmd = buffer->_d()->metadata();
-				fmd.status = FrameMetadata::Status::FrameError;
-				fmd.sequence = seq;
-				fmd.timestamp = ts;
 
 				Span<const FrameBuffer::Plane> planes = buffer->planes();
 				if (!planes.empty() && planes[0].fd.isValid()) {
@@ -436,14 +468,20 @@ private:
 								 static_cast<uint8_t *>(map),
 								 dstSize.width, dstSize.height);
 						::munmap(map, dstBytes);
-						fmd.status = FrameMetadata::Status::FrameSuccess;
-						for (const auto [i, p] : utils::enumerate(planes))
-							fmd.planes()[i].bytesused = p.length;
+					} else {
+						allOk = false;
 					}
+				} else {
+					allOk = false;
 				}
 			}
 
-			requestReady.emit(req);
+			if (stopping_.load())
+				break;
+
+			const uint64_t ts = currentTimestamp();
+			const unsigned int seq = seq_++;
+			requestReady.emit(this, req, gen, seq, ts, allOk);
 		}
 	}
 
@@ -628,6 +666,9 @@ public:
 	void stopDevice(Camera *camera) override
 	{
 		OneOSCameraData *data = cameraData(camera);
+		/* Mark inactive & bump generation BEFORE joining readerThread_ so any
+		 * in-flight queued onRequestReady messages are cleanly ignored and every
+		 * remaining queued request is cancelled as RequestCancelled in FIFO order. */
 		data->stopReader();
 		thread()->dispatchMessages(Message::Type::InvokeMessage, this);
 		data->requestReady.disconnect(this);
@@ -681,10 +722,25 @@ private:
 		return static_cast<OneOSCameraData *>(camera->_d());
 	}
 
-	void onRequestReady(Request *request)
+	void onRequestReady(OneOSCameraData *data, Request *request, uint64_t gen,
+			    unsigned int seq, uint64_t ts, bool ok)
 	{
+		if (!data->active_.load() || gen != data->generation_.load())
+			return;
+
+		request->_d()->metadata().set(controls::SensorTimestamp, ts);
 		bool done = false;
 		for (const auto &[stream, buffer] : request->buffers()) {
+			FrameMetadata &fmd = buffer->_d()->metadata();
+			fmd.status = ok ? FrameMetadata::Status::FrameSuccess
+					: FrameMetadata::Status::FrameError;
+			fmd.sequence = seq;
+			fmd.timestamp = ts;
+			if (ok) {
+				Span<const FrameBuffer::Plane> planes = buffer->planes();
+				for (const auto [i, p] : utils::enumerate(planes))
+					fmd.planes()[i].bytesused = p.length;
+			}
 			if (completeBuffer(request, buffer))
 				done = true;
 		}
