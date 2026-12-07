@@ -141,7 +141,7 @@ static void ensure_init(void) {
     g_inited = 1;
 }
 
-static int get_heap_fd(void) {
+static int get_heap_fd_locked(void) {
     if (g_heap_fd >= 0) return g_heap_fd;
     int fd = real_open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
     if (fd < 0) fd = real_open("/dev/dma_heap/qcom,system", O_RDONLY | O_CLOEXEC);
@@ -149,8 +149,8 @@ static int get_heap_fd(void) {
     return fd;
 }
 
-static int alloc_dmabuf(size_t sz) {
-    int h = get_heap_fd();
+static int alloc_dmabuf_locked(size_t sz) {
+    int h = get_heap_fd_locked();
     if (h < 0) return -1;
     size_t aligned = (sz + 4095UL) & ~4095UL;
     if (aligned < 4096UL) aligned = 4096UL;
@@ -577,7 +577,7 @@ int ioctl(int fd, unsigned long req, ...) {
                     v->q[qi].sizeimage = sz;
                     int ok = 1;
                     for (uint32_t i = 0; i < krb.count && i < MAX_BUFS; i++) {
-                        int dfd = alloc_dmabuf(sz);
+                        int dfd = alloc_dmabuf_locked(sz);
                         if (dfd < 0) { ok = 0; break; }
                         v->q[qi].dmabuf_fd[i] = dfd;
                         v->q[qi].dmabuf_sz[i] = (sz + 4095UL) & ~4095UL;
@@ -666,7 +666,7 @@ int ioctl(int fd, unsigned long req, ...) {
         return real_ioctl(fd, req, arg);
     }
 
-    /* 6. DQBUF: sync cache for CPU read + restore MMAP metadata */
+    /* 6. DQBUF: sync cache for CPU read + auto-requeue empty non-LAST invisible frames + restore MMAP metadata */
     if (req == VIDIOC_DQBUF && arg) {
         struct v4l2_buffer *b = (struct v4l2_buffer *)arg;
         int qi = qidx_of_type(b->type);
@@ -676,11 +676,57 @@ int ioctl(int fd, unsigned long req, ...) {
         pthread_mutex_unlock(&g_mu);
         if (sh) {
             uint32_t orig_mem = b->memory;
-            b->memory = V4L2_MEMORY_DMABUF;
-            int r = real_ioctl(fd, VIDIOC_DQBUF, b);
-            int err = errno;
-            if (r == 0 || err != EAGAIN)
-                VLOG("DQBUF q=%d idx=%u bytes=%u flags=0x%x -> r=%d (err=%d)", qi, b->index, (b->m.planes && b->length) ? b->m.planes[0].bytesused : 0, b->flags, r, r < 0 ? err : 0);
+            int r = -1, err = 0;
+            for (int attempt = 0; attempt < 64; attempt++) {
+                b->memory = V4L2_MEMORY_DMABUF;
+                r = real_ioctl(fd, VIDIOC_DQBUF, b);
+                err = errno;
+                if (r == 0 || err != EAGAIN)
+                    VLOG("DQBUF q=%d idx=%u bytes=%u flags=0x%x -> r=%d (err=%d)", qi, b->index, (b->m.planes && b->length) ? b->m.planes[0].bytesused : 0, b->flags, r, r < 0 ? err : 0);
+                if (r != 0) break;
+
+                /* Per V4L2 stateful decoder spec, a CAPTURE buffer with bytesused==0
+                 * and without V4L2_BUF_FLAG_LAST during normal playback (not draining)
+                 * carries no displayable frame (e.g. AV1 invisible alt-ref frame).
+                 * Re-queue it immediately so no client ever displays stale pixels. */
+                if (is_dec && qi == 1 && b->m.planes && b->length >= 1 &&
+                    b->m.planes[0].bytesused == 0
+#ifdef V4L2_BUF_FLAG_LAST
+                    && !(b->flags & V4L2_BUF_FLAG_LAST)
+#endif
+                    ) {
+                    int draining = 0, dfd = -1;
+                    size_t dsz = 0;
+                    pthread_mutex_lock(&g_mu);
+                    v = find_fd_locked(fd);
+                    if (v) {
+                        draining = v->draining;
+                        if (!draining && b->index < (uint32_t)v->q[1].count) {
+                            dfd = v->q[1].dmabuf_fd[b->index];
+                            dsz = v->q[1].dmabuf_sz[b->index];
+                        }
+                    }
+                    pthread_mutex_unlock(&g_mu);
+                    if (!draining && dfd >= 0) {
+                        struct v4l2_plane qpl;
+                        struct v4l2_buffer qb;
+                        memset(&qpl, 0, sizeof qpl);
+                        memset(&qb, 0, sizeof qb);
+                        qb.type = b->type;
+                        qb.memory = V4L2_MEMORY_DMABUF;
+                        qb.index = b->index;
+                        qb.length = 1;
+                        qb.m.planes = &qpl;
+                        qpl.m.fd = dfd;
+                        qpl.length = (uint32_t)dsz;
+                        int qr = real_ioctl(fd, VIDIOC_QBUF, &qb);
+                        VLOG("DQBUF q=1 idx=%u bytes=0 invisible -> auto-requeue r=%d", b->index, qr);
+                        if (qr == 0)
+                            continue;
+                    }
+                }
+                break;
+            }
             b->memory = orig_mem;
             if (r == 0 && b->m.planes && b->length >= 1) {
                 int dfd = -1;
