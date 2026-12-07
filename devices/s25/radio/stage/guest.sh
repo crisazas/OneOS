@@ -12,11 +12,15 @@ stop_pid() { [ -f "$RUN/$1.pid" ] && kill "$2" "$(cat "$RUN/$1.pid")" 2>/dev/nul
 if [ "$1" = stop ]; then
   log "stop"
   stop_pid bluetoothd -TERM
+  n=0; while [ $n -lt 20 ] && alive bluetoothd; do n=$((n + 1)); sleep 0.1; done
+  stop_pid btattach -TERM
+  sleep 0.3
+  stop_pid bthci-pty -TERM
   stop_pid nm -TERM
   sleep 1
   stop_pid wpa -TERM
   [ -f "$RUN/nm.pid" ] && ip addr flush dev wlan0 2>/dev/null
-  rm -f "$RUN"/*.pid
+  rm -f "$RUN"/*.pid "$RUN/bthci.pty"
   exit 0
 fi
 
@@ -65,5 +69,45 @@ elif on wifi; then
   NetworkManager --no-daemon --config=/run/NetworkManager/s25.conf --config-dir=/nonexistent --pid-file="$RUN/nm-own.pid" >> /tmp/NetworkManager.log 2>&1 &
   echo $! > "$RUN/nm.pid"
   log "wifi: wpa_supplicant $(cat "$RUN/wpa.pid"), NetworkManager $(cat "$RUN/nm.pid") (route-table=$WLAN_TABLE)"
+fi
+
+if on bt && alive bluetoothd && alive btattach && alive bthci-pty; then
+  log "bt: already running (bthci-pty $(cat "$RUN/bthci-pty.pid"), btattach $(cat "$RUN/btattach.pid"), bluetoothd $(cat "$RUN/bluetoothd.pid"))"
+elif on bt; then
+  log "bt: enabled"
+  wait_bus || { log "bt: no system bus, giving up"; exit 1; }
+  export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
+
+  # Wait for Android-side oneos_bthci Unix socket
+  n=0; while [ $n -lt 50 ] && [ ! -S "$RUN/bthci.sock" ]; do n=$((n + 1)); sleep 0.1; done
+  if [ ! -S "$RUN/bthci.sock" ]; then
+    log "bt: $RUN/bthci.sock did not appear (is oneos_bthci running on Android?)"
+  elif [ ! -x "$G/bthci-pty" ]; then
+    log "bt: $G/bthci-pty missing"
+  else
+    rm -f "$RUN/bthci.pty"
+    "$G/bthci-pty" --socket "$RUN/bthci.sock" --pty-file "$RUN/bthci.pty" </dev/null >> /tmp/bthci-pty.log 2>&1 &
+    echo $! > "$RUN/bthci-pty.pid"
+    n=0; while [ $n -lt 50 ] && [ ! -s "$RUN/bthci.pty" ]; do n=$((n + 1)); sleep 0.1; done
+    PTY=$(tr -d '\r\n' < "$RUN/bthci.pty" 2>/dev/null || true)
+    if [ -z "$PTY" ]; then
+      log "bt: bthci-pty created no pty"
+      stop_pid bthci-pty -TERM
+    else
+      btattach -B "$PTY" -P h4 </dev/null >> /tmp/btattach.log 2>&1 &
+      echo $! > "$RUN/btattach.pid"
+      n=0; while [ $n -lt 50 ] && [ ! -d /sys/class/bluetooth/hci0 ]; do n=$((n + 1)); sleep 0.1; done
+      install -m 644 "$G/conf/bluetooth-main.conf" /run/x400-bluetooth-main.conf
+      BTD=""
+      for b in /usr/lib/bluetooth/bluetoothd /usr/libexec/bluetooth/bluetoothd; do
+        [ -x "$b" ] && { BTD=$b; break; }
+      done
+      if [ -n "$BTD" ]; then
+        "$BTD" -n -f /run/x400-bluetooth-main.conf </dev/null >> /tmp/bluetoothd.log 2>&1 &
+        echo $! > "$RUN/bluetoothd.pid"
+      fi
+      log "bt: bthci-pty $(cat "$RUN/bthci-pty.pid") on $PTY, btattach $(cat "$RUN/btattach.pid"), bluetoothd $(cat "$RUN/bluetoothd.pid" 2>/dev/null || echo none), hci0=$([ -d /sys/class/bluetooth/hci0 ] && echo up || echo missing)"
+    fi
+  fi
 fi
 exit 0

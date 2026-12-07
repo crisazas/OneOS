@@ -94,6 +94,9 @@ if [ "$HAS_PWP" = 1 ] && [ -n "$XDG_OUT_XML" ]; then
 fi
 $CC $COMMON_CF "$ROOT/linux/services/input/keys.c" -o "$OUT/keys" $COMMON_LD
 $CC $COMMON_CF "$ROOT/linux/services/input/pend.c" -o "$OUT/pend" $COMMON_LD -lm
+if [ -f "$ROOT/linux/bluetooth/bthci-pty.c" ]; then
+    $CC $COMMON_CF "$ROOT/linux/bluetooth/bthci-pty.c" -o "$OUT/bthci-pty" $COMMON_LD
+fi
 
 echo "== [$DISTRO] building distro-agnostic x400_kwin_input.so, x400_wlr_rgba.so, drm_filter_virtual.so, and libv4l2_msm_vidc.so"
 $CC -O2 -Wall -shared -fPIC --sysroot="$R" "$ROOT/linux/common/kwin-input-shim.c" -o "$OUT/x400_kwin_input.so" -ldl

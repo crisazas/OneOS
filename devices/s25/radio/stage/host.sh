@@ -94,3 +94,19 @@ fi
 [ -r /mnt/vendor/efs/bluetooth/bt_addr ] && { cp /mnt/vendor/efs/bluetooth/bt_addr "$OUT/bt_addr" && chmod 600 "$OUT/bt_addr" && echo "radio host.sh: Bluetooth address copied"; }
 echo "radio host.sh: $n connection(s) in $OUT"
 : > "$OUT/ready"
+
+# Bluetooth AIDL HCI bridge (android.hardware.bluetooth.IBluetoothHci/default <-> $OUT/bthci.sock)
+DIR=$(cd "$(dirname "$0")" && pwd)
+if { [ -f "$DIR/enable-bt" ] || [ -f "$OUT/enable-bt" ]; } && [ -x "$DIR/oneos_bthci" ]; then
+    # Wait briefly if Android's com.android.bluetooth is still tearing down
+    n=0
+    while [ $n -lt 20 ] && pidof com.android.bluetooth >/dev/null 2>&1; do
+        n=$((n + 1)); sleep 0.1
+    done
+    rm -f "$OUT/bthci.sock" "$OUT/bthci.host.pid"
+    "$DIR/oneos_bthci" --socket "$OUT/bthci.sock" </dev/null > "$OUT/bthci-host.log" 2>&1 &
+    BTPID=$!
+    echo "$BTPID" > "$OUT/bthci.host.pid"
+    chmod 600 "$OUT/bthci.host.pid"
+    echo "radio host.sh: oneos_bthci started ($BTPID) on $OUT/bthci.sock"
+fi

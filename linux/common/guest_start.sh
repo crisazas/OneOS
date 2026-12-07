@@ -377,6 +377,7 @@ rm -f "$STAGE/data/oneos_rec_stop" 2>/dev/null
       say "the way back has started: stopping radio and camera groups"
       $BB chroot "$R" /usr/bin/env PATH=/usr/bin:/bin XDG_RUNTIME_DIR=/run/user/12000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/12000/bus setpriv --reuid=12000 --regid=12000 --init-groups systemctl --user exit 2>/dev/null || true
       $BB chroot "$R" /usr/bin/env PATH=/usr/bin:/usr/sbin:/bin:/sbin sh /tmp/x400/radio/guest.sh stop > "$D/logs/group-radio-stop.log" 2>&1
+      [ -f "$LSTAGE/groups/radio/stop.sh" ] && sh "$LSTAGE/groups/radio/stop.sh" >> "$D/logs/group-radio-stop.log" 2>&1
       [ -f "$LSTAGE/groups/camera/stop.sh" ] && sh "$LSTAGE/groups/camera/stop.sh" >> "$D/logs/group-radio-stop.log" 2>&1
       if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
           # Release DRM_MASTER before return_to_oneui.sh restarts SurfaceFlinger

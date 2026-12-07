@@ -240,6 +240,17 @@ for gn in audio camera input radio sensors shortcuts user; do
             [ -f "$ROOT/linux/services/audio/out-android/x400-audiod" ] && cp -f "$ROOT/linux/services/audio/out-android/x400-audiod" "$gt/"
             ;;
         camera)  [ -f "$BINS/x400-camsrc" ] && cp -f "$BINS/x400-camsrc" "$gt/" ;;
+        radio)
+            if [ -f "$BINS/bthci-pty" ]; then
+                cp -f "$BINS/bthci-pty" "$gt/"
+            elif [ -f "$ROOT/out/bluetooth/bthci-pty" ]; then
+                cp -f "$ROOT/out/bluetooth/bthci-pty" "$gt/"
+            fi
+            if [ ! -f "$ROOT/out/bluetooth/oneos_bthci" ] && [ -x "$ROOT/linux/bluetooth/build.sh" ]; then
+                sh "$ROOT/linux/bluetooth/build.sh" >/dev/null 2>&1 || true
+            fi
+            [ -f "$ROOT/out/bluetooth/oneos_bthci" ] && cp -f "$ROOT/out/bluetooth/oneos_bthci" "$gt/"
+            ;;
         sensors) [ -f "$BINS/x400-sensord" ] && cp -f "$BINS/x400-sensord" "$gt/" ;;
         user)    cp -f "$COM/user-setup.sh" "$gt/setup.sh"; chmod 755 "$gt/setup.sh" ;;
     esac
