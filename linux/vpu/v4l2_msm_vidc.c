@@ -71,6 +71,17 @@ struct vidc_queue {
     int count;                   /* allocated dmabuf count */
     int dmabuf_fd[MAX_BUFS];
     size_t dmabuf_sz[MAX_BUFS];
+    void *dmabuf_map[MAX_BUFS];
+};
+
+struct vidc_pending_qbuf {
+    uint32_t index;
+    uint32_t bytesused;
+    uint32_t data_offset;
+    uint32_t flags;
+    uint32_t field;
+    uint32_t sequence;
+    struct timeval timestamp;
 };
 
 struct vidc_fd {
@@ -79,6 +90,14 @@ struct vidc_fd {
     int is_decoder;              /* 1 = /dev/video32 (decoder), 0 = /dev/video33 (encoder) */
     int draining;                /* 1 after VIDIOC_DECODER_CMD(STOP) / ENCODER_CMD(STOP) */
     int got_initial_sc;          /* 1 once initial SOURCE_CHANGE was observed on decoder */
+    uint32_t out_pixfmt;         /* client-visible OUTPUT pixelformat (e.g. AV01, NV12) */
+    uint32_t out_width;
+    uint32_t out_height;
+    uint32_t out_bpl;            /* OUTPUT plane 0 bytesperline */
+    int enc_cap_streamon_deferred; /* 1 if encoder CAP STREAMON arrived before OUT STREAMON */
+    int enc_header_mode_set;     /* 1 if client explicitly set V4L2_CID_MPEG_VIDEO_HEADER_MODE */
+    int pending_out_count;       /* encoder OUT buffers queued before both queues STREAMON */
+    struct vidc_pending_qbuf pending_out[MAX_BUFS];
     struct vidc_queue q[2];      /* 0 = OUT_MPLANE, 1 = CAP_MPLANE */
 };
 
@@ -176,6 +195,10 @@ static int qidx_of_type(uint32_t type) {
 
 static void free_queue_bufs(struct vidc_queue *q) {
     for (int i = 0; i < MAX_BUFS; i++) {
+        if (q->dmabuf_map[i] && q->dmabuf_map[i] != MAP_FAILED) {
+            munmap(q->dmabuf_map[i], q->dmabuf_sz[i]);
+            q->dmabuf_map[i] = NULL;
+        }
         if (q->dmabuf_fd[i] >= 0) {
             real_close(q->dmabuf_fd[i]);
             q->dmabuf_fd[i] = -1;
@@ -185,6 +208,45 @@ static void free_queue_bufs(struct vidc_queue *q) {
     q->count = 0;
     q->queued = 0;
     q->shimmed = 0;
+}
+
+static struct vidc_fd *find_fd_locked(int fd);
+
+static void *get_dmabuf_map(int fd, int qi, uint32_t idx, size_t *out_sz) {
+    void *p = NULL;
+    int dfd = -1;
+    size_t dsz = 0;
+    pthread_mutex_lock(&g_mu);
+    struct vidc_fd *v = find_fd_locked(fd);
+    if (v && qi >= 0 && qi < 2 && idx < (uint32_t)v->q[qi].count) {
+        p = v->q[qi].dmabuf_map[idx];
+        dfd = v->q[qi].dmabuf_fd[idx];
+        dsz = v->q[qi].dmabuf_sz[idx];
+    }
+    pthread_mutex_unlock(&g_mu);
+    if (out_sz) *out_sz = dsz;
+    if (p && p != MAP_FAILED) return p;
+    if (dfd < 0 || dsz == 0) return NULL;
+    p = real_mmap(NULL, dsz, PROT_READ | PROT_WRITE, MAP_SHARED, dfd, 0);
+    if (p == MAP_FAILED) return NULL;
+    pthread_mutex_lock(&g_mu);
+    v = find_fd_locked(fd);
+    if (v && qi >= 0 && qi < 2 && idx < (uint32_t)v->q[qi].count && v->q[qi].dmabuf_fd[idx] == dfd) {
+        if (!v->q[qi].dmabuf_map[idx]) {
+            v->q[qi].dmabuf_map[idx] = p;
+        } else {
+            void *existing = v->q[qi].dmabuf_map[idx];
+            pthread_mutex_unlock(&g_mu);
+            munmap(p, dsz);
+            return existing;
+        }
+    } else {
+        pthread_mutex_unlock(&g_mu);
+        munmap(p, dsz);
+        return NULL;
+    }
+    pthread_mutex_unlock(&g_mu);
+    return p;
 }
 
 static struct vidc_fdmap *find_map_locked(int fd) {
@@ -265,17 +327,28 @@ static void maybe_track_fd(int fd, const char *path) {
             for (int b = 0; b < MAX_BUFS; b++)
                 slot->q[q].dmabuf_fd[b] = -1;
         map_fd_locked(fd, slot);
-        /* msm_vidc defaults decoder CAPTURE to proprietary Q08C (UBWC). Switch default to
-         * standard NV12 immediately on open so apps like GStreamer that do OUT STREAMON
-         * before CAP G_FMT/S_FMT never trigger a Q08C->NV12 DRC mismatch. */
-        if (is_dec) {
+        /* msm_vidc defaults raw queues (decoder CAPTURE / encoder OUTPUT) to proprietary
+         * Q08C (UBWC). Switch default to standard NV12 immediately on open so apps like
+         * GStreamer never trigger a Q08C->NV12 mismatch. */
+        {
             struct v4l2_format dfmt;
             memset(&dfmt, 0, sizeof dfmt);
-            dfmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+            dfmt.type = is_dec ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
+                               : V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
             if (real_ioctl(fd, VIDIOC_G_FMT, &dfmt) == 0 &&
                 dfmt.fmt.pix_mp.pixelformat == V4L2_PIX_FMT_Q08C) {
                 dfmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
                 (void)real_ioctl(fd, VIDIOC_S_FMT, &dfmt);
+            }
+            /* Default encoder to JOINED_WITH_1ST_FRAME so SPS/PPS/VPS are prepended to
+             * the IDR buffer (exact 1:1 input-to-output timestamp mapping required by
+             * GStreamer v4l2videoenc; clients that want SEPARATE can still override it). */
+            if (!is_dec) {
+                struct v4l2_control hc = {
+                    .id = V4L2_CID_MPEG_VIDEO_HEADER_MODE,
+                    .value = V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME,
+                };
+                (void)real_ioctl(fd, VIDIOC_S_CTRL, &hc);
             }
         }
         VLOG("tracked %s fd=%d (%s)", path, fd, is_dec ? "decoder" : "encoder");
@@ -511,6 +584,48 @@ int ioctl(int fd, unsigned long req, ...) {
         return er;
     }
 
+    /* 1b. ENUM_FRAMESIZES: translate standard AV01 <-> Qualcomm AV10 */
+    if (req == VIDIOC_ENUM_FRAMESIZES && arg) {
+        struct v4l2_frmsizeenum *fs = (struct v4l2_frmsizeenum *)arg;
+        int tr = 0;
+        if (is_dec && fs->pixel_format == V4L2_PIX_FMT_AV1) {
+            fs->pixel_format = V4L2_PIX_FMT_AV1_QCOM;
+            tr = 1;
+        }
+        int r = real_ioctl(fd, req, arg);
+        if (tr) fs->pixel_format = V4L2_PIX_FMT_AV1;
+        return r;
+    }
+
+    /* 1c. ENUM_FRAMEINTERVALS:
+     *  - Decoder does not support it; return EINVAL directly to avoid dmesg spam.
+     *  - Encoder returns stepwise with Qualcomm Q16 step=1/31457280 which breaks
+     *    GStreamer fraction stepping (collapsing caps to 122400/1 fps). Normalize
+     *    to continuous [1/240 .. 1/1] (1..240 fps) so any framerate negotiates cleanly. */
+    if (req == VIDIOC_ENUM_FRAMEINTERVALS && arg) {
+        struct v4l2_frmivalenum *fi = (struct v4l2_frmivalenum *)arg;
+        if (is_dec) {
+            errno = EINVAL;
+            return -1;
+        }
+        if (fi->pixel_format != V4L2_PIX_FMT_NV12 && fi->pixel_format != V4L2_PIX_FMT_NV21) {
+            errno = EINVAL;
+            return -1;
+        }
+        int r = real_ioctl(fd, req, arg);
+        if (r == 0 && fi->type == V4L2_FRMIVAL_TYPE_STEPWISE &&
+            fi->stepwise.step.denominator > 1000) {
+            fi->type = V4L2_FRMIVAL_TYPE_CONTINUOUS;
+            fi->stepwise.min.numerator = 1;
+            fi->stepwise.min.denominator = 240;
+            fi->stepwise.max.numerator = 1;
+            fi->stepwise.max.denominator = 1;
+            fi->stepwise.step.numerator = 1;
+            fi->stepwise.step.denominator = 1;
+        }
+        return r;
+    }
+
     /* 2. Track sizeimage on S_FMT / G_FMT / TRY_FMT */
     if ((req == VIDIOC_S_FMT || req == VIDIOC_G_FMT || req == VIDIOC_TRY_FMT) && arg) {
         struct v4l2_format *fmt = (struct v4l2_format *)arg;
@@ -541,15 +656,67 @@ int ioctl(int fd, unsigned long req, ...) {
             fmt->fmt.pix_mp.pixelformat = V4L2_PIX_FMT_AV1;
         if (r == 0 && qi >= 0 && req != VIDIOC_TRY_FMT) {
             uint32_t sz = fmt->fmt.pix_mp.plane_fmt[0].sizeimage;
+            pthread_mutex_lock(&g_mu);
+            v = find_fd_locked(fd);
+            if (v) {
+                if (sz > 0) v->q[qi].sizeimage = sz;
+                if (qi == 0) {
+                    v->out_pixfmt = fmt->fmt.pix_mp.pixelformat;
+                    v->out_width  = fmt->fmt.pix_mp.width;
+                    v->out_height = fmt->fmt.pix_mp.height;
+                    v->out_bpl    = fmt->fmt.pix_mp.plane_fmt[0].bytesperline;
+                }
+            }
+            pthread_mutex_unlock(&g_mu);
             if (sz > 0) {
-                pthread_mutex_lock(&g_mu);
-                v = find_fd_locked(fd);
-                if (v) v->q[qi].sizeimage = sz;
-                pthread_mutex_unlock(&g_mu);
-                VLOG("FMT(%s) q=%d %ux%u fourcc=%.4s sizeimage=%u",
+                VLOG("FMT(%s) q=%d %ux%u fourcc=%.4s bpl=%u sizeimage=%u",
                      req == VIDIOC_S_FMT ? "S" : "G", qi,
                      fmt->fmt.pix_mp.width, fmt->fmt.pix_mp.height,
-                     (char *)&fmt->fmt.pix_mp.pixelformat, sz);
+                     (char *)&fmt->fmt.pix_mp.pixelformat,
+                     fmt->fmt.pix_mp.plane_fmt[0].bytesperline, sz);
+            }
+            /* When a decoder switches codec via S_FMT(OUT) (e.g. default H264 -> HEVC/VP9/AV1),
+             * msm_vidc resets internal capture format state even though G_FMT(CAP) still reports
+             * NV12. Clients like GStreamer skip S_FMT(CAP) when G_FMT already matches NV12,
+             * leaving firmware unconfigured on CAPTURE and stalling decode. Re-commit CAPTURE
+             * format immediately when CAPTURE is not streaming. */
+            if (req == VIDIOC_S_FMT && is_dec && qi == 0) {
+                pthread_mutex_lock(&g_mu);
+                v = find_fd_locked(fd);
+                int cap_streaming = (v && v->q[1].streaming);
+                pthread_mutex_unlock(&g_mu);
+                if (!cap_streaming) {
+                    struct v4l2_format cfmt;
+                    memset(&cfmt, 0, sizeof cfmt);
+                    cfmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+                    if (real_ioctl(fd, VIDIOC_G_FMT, &cfmt) == 0) {
+                        if (cfmt.fmt.pix_mp.pixelformat == V4L2_PIX_FMT_Q08C)
+                            cfmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+                        if (real_ioctl(fd, VIDIOC_S_FMT, &cfmt) == 0 &&
+                            cfmt.fmt.pix_mp.plane_fmt[0].sizeimage > 0) {
+                            pthread_mutex_lock(&g_mu);
+                            v = find_fd_locked(fd);
+                            if (v) v->q[1].sizeimage = cfmt.fmt.pix_mp.plane_fmt[0].sizeimage;
+                            pthread_mutex_unlock(&g_mu);
+                        }
+                    }
+                }
+            }
+            /* Switching encoder CAPTURE codec (e.g. default H264 -> HEVC) resets msm_vidc
+             * controls including HEADER_MODE back to SEPARATE. Re-apply JOINED_WITH_1ST_FRAME
+             * unless the client explicitly configured HEADER_MODE. */
+            if (req == VIDIOC_S_FMT && !is_dec && qi == 1) {
+                pthread_mutex_lock(&g_mu);
+                v = find_fd_locked(fd);
+                int keep_default = (v && !v->enc_header_mode_set && !v->q[1].streaming);
+                pthread_mutex_unlock(&g_mu);
+                if (keep_default) {
+                    struct v4l2_control hc = {
+                        .id = V4L2_CID_MPEG_VIDEO_HEADER_MODE,
+                        .value = V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME,
+                    };
+                    (void)real_ioctl(fd, VIDIOC_S_CTRL, &hc);
+                }
             }
         }
         return r;
@@ -570,6 +737,8 @@ int ioctl(int fd, unsigned long req, ...) {
             v = find_fd_locked(fd);
             if (v) {
                 free_queue_bufs(&v->q[qi]);
+                if (qi == 0) v->pending_out_count = 0;
+                if (qi == 1) v->enc_cap_streamon_deferred = 0;
                 if (krb.count > 0) {
                     uint32_t sz = query_sizeimage(fd, rb->type);
                     if (sz == 0) sz = v->q[qi].sizeimage;
@@ -604,6 +773,18 @@ int ioctl(int fd, unsigned long req, ...) {
         return real_ioctl(fd, req, arg);
     }
 
+    /* 3b. CREATE_BUFS: msm_vidc rejects MMAP CREATE_BUFS with EINVAL which makes
+     * GStreamer abort instead of waiting for DQBUF. Report ENOTTY so callers fall
+     * back cleanly to the fixed REQBUFS pool. */
+    if (req == VIDIOC_CREATE_BUFS && arg) {
+        struct v4l2_create_buffers *cb = (struct v4l2_create_buffers *)arg;
+        if (cb->memory == V4L2_MEMORY_MMAP) {
+            errno = ENOTTY;
+            return -1;
+        }
+        return real_ioctl(fd, req, arg);
+    }
+
     /* 4. QUERYBUF: return fake mmap offset backed by our dmabuf */
     if (req == VIDIOC_QUERYBUF && arg) {
         struct v4l2_buffer *b = (struct v4l2_buffer *)arg;
@@ -628,7 +809,7 @@ int ioctl(int fd, unsigned long req, ...) {
         return real_ioctl(fd, req, arg);
     }
 
-    /* 5. QBUF: inject dmabuf fd + cache sync */
+    /* 5. QBUF: inject dmabuf fd + cache sync (and defer encoder OUT QBUF until both queues STREAMON) */
     if (req == VIDIOC_QBUF && arg) {
         struct v4l2_buffer *b = (struct v4l2_buffer *)arg;
         int qi = qidx_of_type(b->type);
@@ -637,13 +818,76 @@ int ioctl(int fd, unsigned long req, ...) {
         int sh = (v && qi >= 0 && v->q[qi].shimmed && b->index < (uint32_t)v->q[qi].count);
         int dfd = sh ? v->q[qi].dmabuf_fd[b->index] : -1;
         size_t dsz = sh ? v->q[qi].dmabuf_sz[b->index] : 0;
+        uint32_t q_szimg = sh ? v->q[qi].sizeimage : 0;
+        uint32_t out_pf = v ? v->out_pixfmt : 0;
+        uint32_t out_h  = v ? v->out_height : 0;
+        uint32_t out_bpl = v ? v->out_bpl : 0;
+        int defer_enc_out = (sh && !is_dec && qi == 0 && (!v->q[0].streaming || !v->q[1].streaming));
         pthread_mutex_unlock(&g_mu);
         if (sh && b->m.planes && b->length >= 1) {
+            /* 5a. Decoder AV1: strip 4-byte container av1C header (0x81 ...) if a client
+             * (e.g. GStreamer v4l2av1dec) sends codec_data verbatim; raw OBUs never have bit 7 set. */
+            if (is_dec && qi == 0 && out_pf == V4L2_PIX_FMT_AV1 && b->m.planes[0].bytesused > 4) {
+                size_t msz = 0;
+                uint8_t *p = (uint8_t *)get_dmabuf_map(fd, 0, b->index, &msz);
+                if (p && p[0] == 0x81 && (p[4] & 0x80) == 0) {
+                    sync_dmabuf(dfd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE);
+                    uint32_t nlen = b->m.planes[0].bytesused - 4U;
+                    memmove(p, p + 4, nlen);
+                    b->m.planes[0].bytesused = nlen;
+                    VLOG("QBUF q=0 idx=%u stripped 4-byte av1C prefix -> %u bytes", b->index, nlen);
+                }
+            }
+            /* 5b. Encoder NV12/NV21: Qualcomm Venus expects UV plane at 32-line aligned height
+             * (scanlines = ALIGN(height, 32)) while reporting unaligned height in G_FMT/S_FMT.
+             * If client wrote tightly packed NV12 (bytesused == bpl * h * 3/2), shift UV forward. */
+            if (!is_dec && qi == 0 &&
+                (out_pf == V4L2_PIX_FMT_NV12 || out_pf == V4L2_PIX_FMT_NV21) &&
+                out_bpl > 0 && out_h > 0) {
+                uint32_t aligned_h = (out_h + 31U) & ~31U;
+                uint32_t packed_sz = out_bpl * out_h + out_bpl * ((out_h + 1U) / 2U);
+                uint32_t aligned_sz = out_bpl * aligned_h + out_bpl * ((aligned_h + 1U) / 2U);
+                if (aligned_h > out_h && b->m.planes[0].bytesused >= packed_sz && aligned_sz <= dsz) {
+                    size_t msz = 0;
+                    uint8_t *p = (uint8_t *)get_dmabuf_map(fd, 0, b->index, &msz);
+                    if (p && aligned_sz <= msz) {
+                        uint32_t y_sz = out_bpl * out_h;
+                        uint32_t uv_sz = out_bpl * ((out_h + 1U) / 2U);
+                        uint32_t uv_dst = out_bpl * aligned_h;
+                        sync_dmabuf(dfd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE);
+                        memmove(p + uv_dst, p + y_sz, uv_sz);
+                        memset(p + y_sz, 0, uv_dst - y_sz);
+                        b->m.planes[0].bytesused = (q_szimg >= aligned_sz && q_szimg <= dsz) ? q_szimg : aligned_sz;
+                    }
+                }
+            }
             /* Flush CPU writes on OUTPUT / finish CPU reads on CAPTURE before handing buffer to VPU */
             if (qi == 0)
                 sync_dmabuf(dfd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
             else
                 sync_dmabuf(dfd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+            /* Qualcomm msm_vidc encoder firmware asserts (venus_venc_c2_driver.c:2697) if an
+             * OUTPUT frame is queued before both OUTPUT and CAPTURE are streaming. Defer until
+             * both queues complete VIDIOC_STREAMON. */
+            if (defer_enc_out) {
+                pthread_mutex_lock(&g_mu);
+                v = find_fd_locked(fd);
+                if (v && v->pending_out_count < MAX_BUFS) {
+                    struct vidc_pending_qbuf *pq = &v->pending_out[v->pending_out_count++];
+                    pq->index = b->index;
+                    pq->bytesused = b->m.planes[0].bytesused;
+                    pq->data_offset = b->m.planes[0].data_offset;
+                    pq->flags = b->flags;
+                    pq->field = b->field;
+                    pq->sequence = b->sequence;
+                    pq->timestamp = b->timestamp;
+                    v->q[0].queued++;
+                    pthread_mutex_unlock(&g_mu);
+                    VLOG("QBUF q=0 idx=%u bytes=%u deferred until enc STREAMON", b->index, pq->bytesused);
+                    return 0;
+                }
+                pthread_mutex_unlock(&g_mu);
+            }
             struct v4l2_plane saved_pl = b->m.planes[0];
             uint32_t orig_mem = b->memory;
             b->memory = V4L2_MEMORY_DMABUF;
@@ -677,37 +921,48 @@ int ioctl(int fd, unsigned long req, ...) {
         if (sh) {
             uint32_t orig_mem = b->memory;
             int r = -1, err = 0;
+            int requeued = 0;
             for (int attempt = 0; attempt < 64; attempt++) {
                 b->memory = V4L2_MEMORY_DMABUF;
                 r = real_ioctl(fd, VIDIOC_DQBUF, b);
                 err = errno;
+                if (r < 0 && err == EAGAIN && requeued) {
+                    /* Client called DQBUF after poll(POLLIN) saw a ready frame, which turned
+                     * out to be an invisible AV1 alt-ref frame we auto-requeued. Wait briefly
+                     * for the next real frame so non-blocking callers (GStreamer) don't abort
+                     * on spurious EAGAIN. */
+                    struct pollfd pf = { .fd = fd, .events = POLLIN | POLLERR };
+                    int pr = real_poll(&pf, 1, 200);
+                    if (pr > 0 && (pf.revents & POLLIN) && !(pf.revents & POLLERR))
+                        continue;
+                    err = EAGAIN;
+                    break;
+                }
                 if (r == 0 || err != EAGAIN)
                     VLOG("DQBUF q=%d idx=%u bytes=%u flags=0x%x -> r=%d (err=%d)", qi, b->index, (b->m.planes && b->length) ? b->m.planes[0].bytesused : 0, b->flags, r, r < 0 ? err : 0);
                 if (r != 0) break;
 
                 /* Per V4L2 stateful decoder spec, a CAPTURE buffer with bytesused==0
-                 * and without V4L2_BUF_FLAG_LAST during normal playback (not draining)
-                 * carries no displayable frame (e.g. AV1 invisible alt-ref frame).
-                 * Re-queue it immediately so no client ever displays stale pixels. */
+                 * and without V4L2_BUF_FLAG_LAST carries no displayable frame (e.g. AV1
+                 * invisible alt-ref frame, which can also arrive while draining before the
+                 * true V4L2_BUF_FLAG_LAST EOS buffer). Re-queue it immediately so no client
+                 * displays stale pixels or aborts drain prematurely. */
                 if (is_dec && qi == 1 && b->m.planes && b->length >= 1 &&
                     b->m.planes[0].bytesused == 0
 #ifdef V4L2_BUF_FLAG_LAST
                     && !(b->flags & V4L2_BUF_FLAG_LAST)
 #endif
                     ) {
-                    int draining = 0, dfd = -1;
+                    int dfd = -1;
                     size_t dsz = 0;
                     pthread_mutex_lock(&g_mu);
                     v = find_fd_locked(fd);
-                    if (v) {
-                        draining = v->draining;
-                        if (!draining && b->index < (uint32_t)v->q[1].count) {
-                            dfd = v->q[1].dmabuf_fd[b->index];
-                            dsz = v->q[1].dmabuf_sz[b->index];
-                        }
+                    if (v && b->index < (uint32_t)v->q[1].count) {
+                        dfd = v->q[1].dmabuf_fd[b->index];
+                        dsz = v->q[1].dmabuf_sz[b->index];
                     }
                     pthread_mutex_unlock(&g_mu);
-                    if (!draining && dfd >= 0) {
+                    if (dfd >= 0) {
                         struct v4l2_plane qpl;
                         struct v4l2_buffer qb;
                         memset(&qpl, 0, sizeof qpl);
@@ -721,8 +976,10 @@ int ioctl(int fd, unsigned long req, ...) {
                         qpl.length = (uint32_t)dsz;
                         int qr = real_ioctl(fd, VIDIOC_QBUF, &qb);
                         VLOG("DQBUF q=1 idx=%u bytes=0 invisible -> auto-requeue r=%d", b->index, qr);
-                        if (qr == 0)
+                        if (qr == 0) {
+                            requeued = 1;
                             continue;
+                        }
                     }
                 }
                 break;
@@ -774,10 +1031,34 @@ int ioctl(int fd, unsigned long req, ...) {
         return real_ioctl(fd, req, arg);
     }
 
-    /* 7. Track STREAMON / STREAMOFF and handle Qualcomm msm_vidc initial DRC cleanly */
+    /* 7. Track STREAMON / STREAMOFF and handle Qualcomm msm_vidc initial DRC & encoder ordering */
     if ((req == VIDIOC_STREAMON || req == VIDIOC_STREAMOFF) && arg) {
         enum v4l2_buf_type bt = *(enum v4l2_buf_type *)arg;
         int qi = qidx_of_type(bt);
+        /* Qualcomm msm_vidc encoder requires STREAMON(OUT) before STREAMON(CAP); if a client
+         * (e.g. GStreamer v4l2videoenc) starts CAPTURE first, defer CAP STREAMON until OUT starts. */
+        if (req == VIDIOC_STREAMON && !is_dec && qi == 1) {
+            pthread_mutex_lock(&g_mu);
+            v = find_fd_locked(fd);
+            int out_streaming = (v && v->q[0].streaming);
+            if (v && !out_streaming) {
+                v->enc_cap_streamon_deferred = 1;
+                pthread_mutex_unlock(&g_mu);
+                VLOG("STREAMON q=1 deferred until enc OUT STREAMON");
+                return 0;
+            }
+            pthread_mutex_unlock(&g_mu);
+        }
+        if (req == VIDIOC_STREAMOFF && !is_dec && qi == 1) {
+            pthread_mutex_lock(&g_mu);
+            v = find_fd_locked(fd);
+            if (v && v->enc_cap_streamon_deferred && !v->q[1].streaming) {
+                v->enc_cap_streamon_deferred = 0;
+                pthread_mutex_unlock(&g_mu);
+                return 0;
+            }
+            pthread_mutex_unlock(&g_mu);
+        }
         if (req == VIDIOC_STREAMON && is_dec && qi == 0) {
             /* Ensure V4L2_EVENT_SOURCE_CHANGE is subscribed before OUT starts */
             struct v4l2_event_subscription sub = { .type = V4L2_EVENT_SOURCE_CHANGE };
@@ -788,17 +1069,81 @@ int ioctl(int fd, unsigned long req, ...) {
         int r = real_ioctl(fd, req, arg);
         VLOG("%s q=%d -> r=%d (err=%d)", req == VIDIOC_STREAMON ? "STREAMON" : "STREAMOFF", qi, r, r < 0 ? errno : 0);
         if (r == 0 && qi >= 0) {
+            int do_deferred_cap = 0;
             pthread_mutex_lock(&g_mu);
             v = find_fd_locked(fd);
             if (v) {
                 v->q[qi].streaming = (req == VIDIOC_STREAMON);
                 if (req == VIDIOC_STREAMOFF) {
                     v->q[qi].queued = 0;
-                    if (qi == 0)
+                    if (qi == 0) {
                         v->draining = 0;
+                        v->pending_out_count = 0;
+                    } else {
+                        v->enc_cap_streamon_deferred = 0;
+                    }
+                } else if (!v->is_decoder && qi == 0 && v->enc_cap_streamon_deferred) {
+                    do_deferred_cap = 1;
+                    v->enc_cap_streamon_deferred = 0;
                 }
             }
             pthread_mutex_unlock(&g_mu);
+
+            if (do_deferred_cap) {
+                enum v4l2_buf_type cap_bt = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+                int cr = real_ioctl(fd, VIDIOC_STREAMON, &cap_bt);
+                VLOG("flushed deferred enc STREAMON q=1 -> r=%d (err=%d)", cr, cr < 0 ? errno : 0);
+                if (cr == 0) {
+                    pthread_mutex_lock(&g_mu);
+                    v = find_fd_locked(fd);
+                    if (v) v->q[1].streaming = 1;
+                    pthread_mutex_unlock(&g_mu);
+                }
+            }
+
+            struct vidc_pending_qbuf flush_bufs[MAX_BUFS];
+            int flush_fds[MAX_BUFS];
+            size_t flush_szs[MAX_BUFS];
+            int flush_cnt = 0;
+
+            pthread_mutex_lock(&g_mu);
+            v = find_fd_locked(fd);
+            if (v && !v->is_decoder && v->q[0].streaming && v->q[1].streaming &&
+                v->pending_out_count > 0) {
+                flush_cnt = v->pending_out_count;
+                for (int i = 0; i < flush_cnt; i++) {
+                    flush_bufs[i] = v->pending_out[i];
+                    uint32_t bi = flush_bufs[i].index;
+                    flush_fds[i] = (bi < (uint32_t)v->q[0].count) ? v->q[0].dmabuf_fd[bi] : -1;
+                    flush_szs[i] = (bi < (uint32_t)v->q[0].count) ? v->q[0].dmabuf_sz[bi] : 0;
+                }
+                v->pending_out_count = 0;
+            }
+            pthread_mutex_unlock(&g_mu);
+
+            for (int i = 0; i < flush_cnt; i++) {
+                if (flush_fds[i] < 0) continue;
+                struct v4l2_plane qpl;
+                struct v4l2_buffer qb;
+                memset(&qpl, 0, sizeof qpl);
+                memset(&qb, 0, sizeof qb);
+                qb.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+                qb.memory = V4L2_MEMORY_DMABUF;
+                qb.index = flush_bufs[i].index;
+                qb.flags = flush_bufs[i].flags;
+                qb.field = flush_bufs[i].field;
+                qb.sequence = flush_bufs[i].sequence;
+                qb.timestamp = flush_bufs[i].timestamp;
+                qb.length = 1;
+                qb.m.planes = &qpl;
+                qpl.m.fd = flush_fds[i];
+                qpl.length = (uint32_t)flush_szs[i];
+                qpl.bytesused = flush_bufs[i].bytesused;
+                qpl.data_offset = flush_bufs[i].data_offset;
+                int qr = real_ioctl(fd, VIDIOC_QBUF, &qb);
+                VLOG("flushed deferred enc QBUF q=0 idx=%u bytes=%u -> r=%d (err=%d)",
+                     qb.index, qpl.bytesused, qr, qr < 0 ? errno : 0);
+            }
         }
         return r;
     }
@@ -838,6 +1183,93 @@ int ioctl(int fd, unsigned long req, ...) {
             v = find_fd_locked(fd);
             if (v) v->draining = (cmd->cmd == V4L2_ENC_CMD_STOP);
             pthread_mutex_unlock(&g_mu);
+        }
+        return r;
+    }
+
+    /* 8. Encoder codec-specific control probing before S_FMT(CAP):
+     * /dev/video33 defaults to H264 on open, so GStreamer v4l2h265enc querying
+     * HEVC_PROFILE / HEVC_LEVEL / HEVC_TIER before calling S_FMT(CAP, HEVC)
+     * gets EINVAL and aborts negotiation. Transparently switch CAP to HEVC
+     * (when not streaming) and retry the control ioctl so real hardware controls work. */
+    if (!is_dec && arg &&
+        (req == VIDIOC_G_CTRL || req == VIDIOC_S_CTRL ||
+         req == VIDIOC_G_EXT_CTRLS || req == VIDIOC_S_EXT_CTRLS ||
+         req == VIDIOC_QUERYCTRL || req == VIDIOC_QUERY_EXT_CTRL || req == VIDIOC_QUERYMENU)) {
+        /* Track explicit HEADER_MODE changes by client (e.g. FFmpeg) so we don't override them */
+        if (req == VIDIOC_S_CTRL && ((struct v4l2_control *)arg)->id == V4L2_CID_MPEG_VIDEO_HEADER_MODE) {
+            pthread_mutex_lock(&g_mu);
+            v = find_fd_locked(fd);
+            if (v) v->enc_header_mode_set = 1;
+            pthread_mutex_unlock(&g_mu);
+        } else if (req == VIDIOC_S_EXT_CTRLS && ((struct v4l2_ext_controls *)arg)->controls) {
+            struct v4l2_ext_controls *cs = (struct v4l2_ext_controls *)arg;
+            for (uint32_t i = 0; i < cs->count; i++) {
+                if (cs->controls[i].id == V4L2_CID_MPEG_VIDEO_HEADER_MODE) {
+                    pthread_mutex_lock(&g_mu);
+                    v = find_fd_locked(fd);
+                    if (v) v->enc_header_mode_set = 1;
+                    pthread_mutex_unlock(&g_mu);
+                    break;
+                }
+            }
+        }
+        int r = real_ioctl(fd, req, arg);
+        if (r < 0 && errno == EINVAL) {
+            uint32_t cid = 0;
+            if (req == VIDIOC_G_CTRL || req == VIDIOC_S_CTRL)
+                cid = ((struct v4l2_control *)arg)->id;
+            else if (req == VIDIOC_QUERYCTRL)
+                cid = ((struct v4l2_queryctrl *)arg)->id;
+            else if (req == VIDIOC_QUERY_EXT_CTRL)
+                cid = ((struct v4l2_query_ext_ctrl *)arg)->id;
+            else if (req == VIDIOC_QUERYMENU)
+                cid = ((struct v4l2_querymenu *)arg)->id;
+            else if ((req == VIDIOC_G_EXT_CTRLS || req == VIDIOC_S_EXT_CTRLS) &&
+                     ((struct v4l2_ext_controls *)arg)->count > 0 &&
+                     ((struct v4l2_ext_controls *)arg)->controls)
+                cid = ((struct v4l2_ext_controls *)arg)->controls[0].id;
+
+            uint32_t target_fourcc = 0;
+            if (cid == V4L2_CID_MPEG_VIDEO_HEVC_PROFILE ||
+                cid == V4L2_CID_MPEG_VIDEO_HEVC_LEVEL ||
+                cid == V4L2_CID_MPEG_VIDEO_HEVC_TIER)
+                target_fourcc = V4L2_PIX_FMT_HEVC;
+            else if (cid == V4L2_CID_MPEG_VIDEO_H264_PROFILE ||
+                     cid == V4L2_CID_MPEG_VIDEO_H264_LEVEL)
+                target_fourcc = V4L2_PIX_FMT_H264;
+
+            if (target_fourcc) {
+                pthread_mutex_lock(&g_mu);
+                v = find_fd_locked(fd);
+                int idle = (v && !v->q[0].streaming && !v->q[1].streaming && !v->q[1].count);
+                pthread_mutex_unlock(&g_mu);
+                if (idle) {
+                    struct v4l2_format cfmt;
+                    memset(&cfmt, 0, sizeof cfmt);
+                    cfmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+                    if (real_ioctl(fd, VIDIOC_G_FMT, &cfmt) == 0 &&
+                        cfmt.fmt.pix_mp.pixelformat != target_fourcc) {
+                        cfmt.fmt.pix_mp.pixelformat = target_fourcc;
+                        if (real_ioctl(fd, VIDIOC_S_FMT, &cfmt) == 0) {
+                            pthread_mutex_lock(&g_mu);
+                            v = find_fd_locked(fd);
+                            int keep_default = (v && !v->enc_header_mode_set);
+                            pthread_mutex_unlock(&g_mu);
+                            if (keep_default) {
+                                struct v4l2_control hc = {
+                                    .id = V4L2_CID_MPEG_VIDEO_HEADER_MODE,
+                                    .value = V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME,
+                                };
+                                (void)real_ioctl(fd, VIDIOC_S_CTRL, &hc);
+                            }
+                            VLOG("auto-switched enc CAP to %.4s for ctrl 0x%x",
+                                 (char *)&target_fourcc, cid);
+                            return real_ioctl(fd, req, arg);
+                        }
+                    }
+                }
+            }
         }
         return r;
     }
