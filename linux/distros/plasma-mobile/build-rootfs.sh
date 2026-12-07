@@ -89,9 +89,9 @@ for d in "$ROOT"/linux/services/*/image-conf; do
     [ -d "$d" ] || continue
     sudo cp "$d"/*.conf "$R/etc/wireplumber/wireplumber.conf.d/"
 done
-if [ -f "$ROOT/linux/distros/arch/hooks/99-x400-kwin-caps.hook" ]; then
-    sudo cp "$ROOT/linux/distros/arch/hooks/99-x400-kwin-caps.hook" "$R/etc/pacman.d/hooks/"
-fi
+for hk in "$ROOT"/linux/distros/arch/hooks/*.hook; do
+    [ -f "$hk" ] && sudo cp "$hk" "$R/etc/pacman.d/hooks/"
+done
 if [ -f "$ROOT/linux/services/input/kwinrc-keyboard" ]; then
     KD=""
     for cand in "$R/usr/share/applications/org.kde.plasma.keyboard.desktop" \

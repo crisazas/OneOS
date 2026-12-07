@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Path
+Target = usr/share/applications/*.desktop
+
+[Action]
+Description = [oneos-linux] Refreshing KDE Plasma application menu cache (ksycoca6)
+When = PostTransaction
+Exec = /usr/bin/sh -c 'command -v kbuildsycoca6 >/dev/null 2>&1 || exit 0; for rd in /run/user/*; do [ -S "$rd/bus" ] || continue; uid=${rd##*/}; usr=$(id -nu "$uid" 2>/dev/null) || continue; home=$(getent passwd "$usr" | cut -d: -f6); [ -d "$home" ] || continue; setpriv --reuid="$uid" --regid="$uid" --init-groups env HOME="$home" USER="$usr" XDG_RUNTIME_DIR="$rd" XDG_DATA_DIRS=/usr/local/share:/usr/share DBUS_SESSION_BUS_ADDRESS="unix:path=$rd/bus" kbuildsycoca6 >/dev/null 2>&1 || true; done'

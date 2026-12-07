@@ -31,10 +31,10 @@ DE=${X400_DE:-}
 
 LANG_DEF=C.UTF-8
 locale -a 2>/dev/null | grep -qi '^en_US\.utf-\?8$' && LANG_DEF=en_US.UTF-8
-export PATH=/usr/local/bin:/usr/bin:/bin
+export PATH=/usr/local/bin:/usr/bin:/bin TMPDIR=/tmp
 export SHELL=/bin/bash HOME=$UH USER=$U LOGNAME=$U XDG_RUNTIME_DIR=/run/user/$UIDN LANG=${X400_LANG:-$LANG_DEF} XDG_SESSION_TYPE=wayland
 export XKB_DEFAULT_LAYOUT=${X400_KBD_LAYOUT:-es}
-export XDG_DATA_DIRS=/usr/share XDG_CONFIG_DIRS=/etc/xdg
+export XDG_DATA_DIRS=/usr/local/share:/usr/share XDG_CONFIG_DIRS=/etc/xdg
 if [ "$DE" = omarchy ] && [ -x /usr/bin/labwc ] && { [ "${DISPLAY_BACKEND:-wlhost}" = drm ] || [ -x /tmp/wlhost ]; }; then
   export OMARCHY_PATH=/usr/share/omarchy OMARCHY_TOUCH_MODE=1
   export XDG_CURRENT_DESKTOP=labwc XDG_SESSION_DESKTOP=labwc
@@ -661,6 +661,65 @@ QSPY
   fi
   # Expose Qualcomm hardware VPU (/dev/video32 decoder, /dev/video33 encoder) to unprivileged guest apps
   for vd in /dev/video32 /dev/video33; do [ -e "$vd" ] && chmod 0666 "$vd" 2>/dev/null || true; done
+  # Android GKI kernels commonly disable CONFIG_USER_NS & CONFIG_PID_NS, and Samsung Knox KDP
+  # panics the hypervisor if an unprivileged UID executes a SUID-root chrome-sandbox.
+  # Strip SUID from any chrome-sandbox and configure Chromium/Electron/QtWebEngine cleanly.
+  for sb in /usr/lib/*/chrome-sandbox /opt/*/chrome-sandbox; do
+    [ -f "$sb" ] && chmod 0755 "$sb" 2>/dev/null || true
+  done
+  if [ -d /etc/pacman.d/hooks ] && [ -w /etc/pacman.d/hooks ] 2>/dev/null; then
+    if [ ! -f /etc/pacman.d/hooks/99-oneos-chrome-sandbox.hook ]; then
+      cat > /etc/pacman.d/hooks/99-oneos-chrome-sandbox.hook <<'CHHOOK'
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/lib/*/chrome-sandbox
+Target = opt/*/chrome-sandbox
+
+[Action]
+Description = [oneos-linux] Stripping SUID from chrome-sandbox (Android kernel lacks PID_NS and Samsung KDP panics on SUID)
+When = PostTransaction
+Exec = /usr/bin/sh -c 'for f in /usr/lib/*/chrome-sandbox /opt/*/chrome-sandbox; do [ -f "$f" ] && chmod 0755 "$f" 2>/dev/null || true; done'
+CHHOOK
+    fi
+    if [ ! -f /etc/pacman.d/hooks/99-oneos-ksycoca.hook ]; then
+      cat > /etc/pacman.d/hooks/99-oneos-ksycoca.hook <<'SYHOOK'
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Path
+Target = usr/share/applications/*.desktop
+
+[Action]
+Description = [oneos-linux] Refreshing KDE Plasma application menu cache (ksycoca6)
+When = PostTransaction
+Exec = /usr/bin/sh -c 'command -v kbuildsycoca6 >/dev/null 2>&1 || exit 0; for rd in /run/user/*; do [ -S "$rd/bus" ] || continue; uid=${rd##*/}; usr=$(id -nu "$uid" 2>/dev/null) || continue; home=$(getent passwd "$usr" | cut -d: -f6); [ -d "$home" ] || continue; setpriv --reuid="$uid" --regid="$uid" --init-groups env HOME="$home" USER="$usr" XDG_RUNTIME_DIR="$rd" XDG_DATA_DIRS=/usr/local/share:/usr/share DBUS_SESSION_BUS_ADDRESS="unix:path=$rd/bus" kbuildsycoca6 >/dev/null 2>&1 || true; done'
+SYHOOK
+    fi
+  fi
+  NO_NS_SANDBOX=0
+  if [ -r /proc/config.gz ] && ! zcat /proc/config.gz 2>/dev/null | grep -q '^CONFIG_USER_NS=y$' && ! zcat /proc/config.gz 2>/dev/null | grep -q '^CONFIG_PID_NS=y$'; then
+    NO_NS_SANDBOX=1
+  fi
+  if [ "$NO_NS_SANDBOX" = 1 ]; then
+    export QTWEBENGINE_DISABLE_SANDBOX=1 ELECTRON_DISABLE_SANDBOX=1
+    if [ -d /etc/profile.d ] && [ -w /etc/profile.d ] 2>/dev/null; then
+      printf 'export TMPDIR=/tmp QTWEBENGINE_DISABLE_SANDBOX=1 ELECTRON_DISABLE_SANDBOX=1 XDG_DATA_DIRS=/usr/local/share:/usr/share\n' > /etc/profile.d/oneos-sandbox.sh
+      chmod 644 /etc/profile.d/oneos-sandbox.sh 2>/dev/null || true
+    fi
+    mkdir -p "$UH/.config"
+    for cf in chromium-flags.conf electron-flags.conf code-flags.conf; do
+      if [ ! -f "$UH/.config/$cf" ]; then
+        printf '%s\n' \
+          '--no-sandbox' \
+          '--ozone-platform-hint=auto' \
+          '--enable-features=WaylandWindowDecorations' > "$UH/.config/$cf"
+        [ "$U" != root ] && chown "$UIDN:$UIDN" "$UH/.config/$cf" 2>/dev/null || true
+      fi
+    done
+  fi
   echo "oneos-linux: Plasma Mobile shell" >> /tmp/gpu-choice.txt
 fi
 [ "$MOBILE" = 1 ] && MOBILE_UNSET="unset QT_QUICK_BACKEND; "
@@ -733,8 +792,8 @@ if [ -c /dev/video32 ]; then
   fi
 fi
 if [ "$SD_USER" = 1 ]; then
-  as_user systemctl --user import-environment WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_MENU_PREFIX KDE_FULL_SESSION KDE_SESSION_VERSION VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER QSG_RHI_BACKEND QT_QUICK_CONTROLS_STYLE QT_QUICK_CONTROLS_MOBILE QT_QPA_PLATFORMTHEME PLASMA_PLATFORM PLASMA_DEFAULT_SHELL XDG_CONFIG_DIRS MOZ_ENABLE_WAYLAND MOZ_USE_XINPUT2 MOZ_DISABLE_RDD_SANDBOX ${VPU_SHIM:+LD_PRELOAD} 2>/dev/null || true
-  command -v dbus-update-activation-environment >/dev/null && as_user dbus-update-activation-environment --systemd WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_MENU_PREFIX KDE_FULL_SESSION KDE_SESSION_VERSION VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER QSG_RHI_BACKEND QT_QUICK_CONTROLS_STYLE QT_QUICK_CONTROLS_MOBILE QT_QPA_PLATFORMTHEME PLASMA_PLATFORM PLASMA_DEFAULT_SHELL XDG_CONFIG_DIRS MOZ_ENABLE_WAYLAND MOZ_USE_XINPUT2 MOZ_DISABLE_RDD_SANDBOX ${VPU_SHIM:+LD_PRELOAD} 2>/dev/null || true
+  as_user systemctl --user import-environment WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_MENU_PREFIX KDE_FULL_SESSION KDE_SESSION_VERSION VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER QSG_RHI_BACKEND QT_QUICK_CONTROLS_STYLE QT_QUICK_CONTROLS_MOBILE QT_QPA_PLATFORMTHEME PLASMA_PLATFORM PLASMA_DEFAULT_SHELL XDG_DATA_DIRS XDG_CONFIG_DIRS MOZ_ENABLE_WAYLAND MOZ_USE_XINPUT2 MOZ_DISABLE_RDD_SANDBOX QTWEBENGINE_DISABLE_SANDBOX ELECTRON_DISABLE_SANDBOX ${VPU_SHIM:+LD_PRELOAD} 2>/dev/null || true
+  command -v dbus-update-activation-environment >/dev/null && as_user dbus-update-activation-environment --systemd WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_MENU_PREFIX KDE_FULL_SESSION KDE_SESSION_VERSION VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER QSG_RHI_BACKEND QT_QUICK_CONTROLS_STYLE QT_QUICK_CONTROLS_MOBILE QT_QPA_PLATFORMTHEME PLASMA_PLATFORM PLASMA_DEFAULT_SHELL XDG_DATA_DIRS XDG_CONFIG_DIRS MOZ_ENABLE_WAYLAND MOZ_USE_XINPUT2 MOZ_DISABLE_RDD_SANDBOX QTWEBENGINE_DISABLE_SANDBOX ELECTRON_DISABLE_SANDBOX ${VPU_SHIM:+LD_PRELOAD} 2>/dev/null || true
 fi
 
 if [ "${DISPLAY_BACKEND:-wlhost}" = drm ] && command -v kscreen-doctor >/dev/null; then
