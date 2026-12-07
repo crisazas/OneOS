@@ -573,6 +573,13 @@ if { [ -e /tmp/x400-plasma-mobile ] || [ "${X400_PLASMA_MOBILE:-0}" = 1 ]; } && 
          PLASMA_PLATFORM=phone:handset QT_QPA_PLATFORMTHEME=KDE PLASMA_DEFAULT_SHELL=org.kde.plasma.mobileshell XDG_CONFIG_DIRS=$UH/.config/plasma-mobile:/etc/xdg
   mkdir -p "$UH/.config/plasma-mobile" && chown "$U:$U" "$UH/.config/plasma-mobile"
   as_user env QT_QPA_PLATFORM=offscreen plasma-mobile-envmanager --apply-settings > /tmp/envmanager.log 2>&1
+  # Guard against upstream Plasma Mobile 6.8.3 + Qt 6.12 QML syntax error in mobiletaskswitcher
+  MTS_UI=/usr/share/kwin/effects/mobiletaskswitcher/contents/ui
+  if [ -w "$MTS_UI/TaskList.qml" ] 2>/dev/null; then
+    sed -i -E \
+      's/function (setTaskOffsetValue|openApp|animateGoToTaskIndex)\(([a-zA-Z0-9_]+): [a-zA-Z0-9_]+,(.*)\): void \{/function \1(\2,\3) {/' \
+      "$MTS_UI/TaskList.qml" "$MTS_UI/TaskSwitcherHelpers.qml" 2>/dev/null || true
+  fi
   echo "oneos-linux: Plasma Mobile shell" >> /tmp/gpu-choice.txt
 fi
 [ "$MOBILE" = 1 ] && MOBILE_UNSET="unset QT_QUICK_BACKEND; "

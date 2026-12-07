@@ -114,6 +114,15 @@ if [ -d "$R/usr/lib/firefox" ] && [ -n "${MCF_URL:-}" ]; then
     sudo make -C "$MCF_DIR" DESTDIR="$R" FIREFOX_DIR=/usr/lib/firefox install
 fi
 
+# Workaround upstream Plasma Mobile 6.8.3 + Qt 6.12 QML syntax error in mobiletaskswitcher
+# ("Type annotations on default parameters are not supported") so multitasking loads cleanly.
+MTS_UI="$R/usr/share/kwin/effects/mobiletaskswitcher/contents/ui"
+if [ -d "$MTS_UI" ]; then
+    sudo sed -i -E \
+        's/function (setTaskOffsetValue|openApp|animateGoToTaskIndex)\(([a-zA-Z0-9_]+): [a-zA-Z0-9_]+,(.*)\): void \{/function \1(\2,\3) {/' \
+        "$MTS_UI/TaskList.qml" "$MTS_UI/TaskSwitcherHelpers.qml"
+fi
+
 # Locale & hostname
 sudo sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' "$R/etc/locale.gen"
 printf 'LANG=en_US.UTF-8\n' | sudo tee "$R/etc/locale.conf" >/dev/null
