@@ -245,7 +245,10 @@ if [ "$SD_USER" = 0 ] && [ "$U" != root ]; then
 fi
 
 # Start PipeWire directly if systemd --user is inactive OR if masking dbus-broker prevented pipewire.service from starting
-if [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ]; then
+# (systemd socket units can leave stale pipewire-0/pulse/native sockets even when pipewire itself never started).
+if ! pidof pipewire >/dev/null 2>&1; then
+  [ "$SD_USER" = 1 ] && as_user systemctl --user stop pipewire.socket pipewire-pulse.socket pipewire.service pipewire-pulse.service wireplumber.service 2>/dev/null || true
+  rm -f "$XDG_RUNTIME_DIR"/pipewire-0* "$XDG_RUNTIME_DIR"/pulse/native 2>/dev/null || true
   as_user pipewire > /tmp/pw.log 2>&1 &
   n=0; while [ $n -lt 25 ] && [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ]; do sleep 0.2; n=$((n + 1)); done
   command -v pipewire-pulse > /dev/null && { as_user pipewire-pulse > /tmp/pw-pulse.log 2>&1 & }
