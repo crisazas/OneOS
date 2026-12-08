@@ -340,8 +340,12 @@ class RtpSession:
         self.tx_pkts = 0
         self.plc_frames = 0
         self.drop_frames = 0
+        self.seq_lost = 0
+        self.ign_pkts = 0
+        self.last_rx_seq = None
         self.last_rx_ts = 0
         self.last_rx_t = 0.0
+        self.last_stat_t = time.monotonic()
 
     def update(self, remote_ip: str, remote_port: int, codec: str, pt: int, octet_align: bool, dtmf_pt: int):
         changed = (remote_ip, remote_port) != self.remote or codec != self.codec or pt != self.pt or octet_align != self.octet_align
@@ -490,7 +494,8 @@ class RtpSession:
             elif pt == 8:
                 pcm = _decode_alaw(payload)
             else:
-                if self.rx_pkts < 5:
+                self.ign_pkts += 1
+                if self.ign_pkts <= 5:
                     vlog(f"RTP RX ignored pt={pt} len={len(payload)}")
                 continue
             if not pcm:
@@ -502,9 +507,15 @@ class RtpSession:
                     self.pcm_fifo.clear()
                     self.rx_ssrc = ssrc
                     self.expect_seq = seq
+                    self.last_rx_seq = None
                     self.jbuf_primed = False
                     self.last_rx_ts = rtp_ts
                     self.last_rx_t = now
+                if self.last_rx_seq is not None:
+                    sd = self._seq_diff(seq, (self.last_rx_seq + 1) & 0xFFFF)
+                    if 0 < sd < 100:
+                        self.seq_lost += sd
+                self.last_rx_seq = seq
                 if self.rx_pkts < 6:
                     dts = (rtp_ts - self.last_rx_ts) & 0xFFFFFFFF
                     dt_ms = (now - self.last_rx_t) * 1000.0 if self.last_rx_t else 0.0
@@ -516,6 +527,9 @@ class RtpSession:
                     self.pkt_q[seq] = pcm
                     self._flush_reorder_locked(force=False)
                 self.rx_pkts += 1
+                if now - self.last_stat_t >= 5.0:
+                    self.last_stat_t = now
+                    vlog(f"RTP live: rx={self.rx_pkts} tx={self.tx_pkts} lost={self.seq_lost} plc={self.plc_frames} drop={self.drop_frames} ign={self.ign_pkts} fifo={len(self.pcm_fifo)}B")
 
     def _playout_loop(self):
         # Pace exact 20ms (320B) frames continuously into pw-cat so PipeWire never underruns
@@ -540,8 +554,8 @@ class RtpSession:
                 if len(self.pcm_fifo) < 320 and self.pkt_q:
                     self._flush_reorder_locked(force=True)
                 if not self.jbuf_primed:
-                    # Pre-buffer 100ms (1600B = 5 frames) before starting playout to absorb 4G LTE jitter
-                    if len(self.pcm_fifo) >= 1600:
+                    # Pre-buffer 80ms (1280B = 4 frames) before starting playout to absorb 4G LTE jitter
+                    if len(self.pcm_fifo) >= 1280:
                         self.jbuf_primed = True
                 if self.jbuf_primed and len(self.pcm_fifo) >= 320:
                     frame = bytes(self.pcm_fifo[:320])
@@ -559,7 +573,8 @@ class RtpSession:
                     self.plc_frames += 1
                 else:
                     out = _SILENCE_320
-                    if plc_streak >= 2:
+                    # Only re-prime after an extended silence/DTX pause (300ms), never on brief glitches
+                    if plc_streak >= 15:
                         with self.jbuf_lock:
                             if len(self.pcm_fifo) < 320:
                                 self.jbuf_primed = False
@@ -604,14 +619,13 @@ class RtpSession:
         next_t = time.monotonic()
         while not self.stop_ev.is_set():
             if not self.mic_enabled or not self.pw_rec or not self.pw_rec.stdout:
-                # Send 20ms silence keepalive RTP during 183 early media so LTE QCI-1 bearer
-                # and carrier symmetric-RTP SBC stay active without downlink packet loss!
+                # Send lightweight silence keepalive (5 pkt/s) during 183 early media to keep
+                # carrier symmetric-RTP pinholes open without consuming uplink QCI-1 budget.
                 now = time.monotonic()
                 if next_t > now:
-                    time.sleep(next_t - now)
-                next_t += 0.020
-                if next_t < now - 0.100:
-                    next_t = time.monotonic() + 0.020
+                    time.sleep(min(next_t - now, 0.05))
+                    continue
+                next_t = now + 0.200
                 self._send_tx_frame(_SILENCE_320, first)
                 first = False
                 continue
@@ -636,7 +650,7 @@ class RtpSession:
 
     def stop(self):
         self.stop_ev.set()
-        vlog(f"RTP stats: rx={self.rx_pkts} tx={self.tx_pkts} plc={self.plc_frames} drop={self.drop_frames}")
+        vlog(f"RTP stats: rx={self.rx_pkts} tx={self.tx_pkts} lost={self.seq_lost} plc={self.plc_frames} drop={self.drop_frames} ign={self.ign_pkts}")
         for p in (self.pw_play, self.pw_rec):
             if p:
                 try:
@@ -1081,12 +1095,15 @@ class VolteDaemon:
 
     def _build_sdp(self, rtp_port: int, answer_codec=None) -> str:
         sid = int(time.time())
+        # IPv6 + UDP + RTP + 160B PCMU/PCMA @ 20ms = 220B * 50 * 8 = 88 kbps!
+        # Advertising b=AS:38 caused LTE QCI-1 PGW policers to drop ~40% of PCMU packets!
+        bw_as = 49 if (answer_codec and answer_codec[0] == "AMR") else 96
         lines = [
             "v=0",
             f"o=- {sid} {sid} IN IP6 {self.local_ip}",
             "s=OneOS VoLTE",
             f"c=IN IP6 {self.local_ip}",
-            "b=AS:38",
+            f"b=AS:{bw_as}",
             "t=0 0",
         ]
         if answer_codec:
@@ -1094,7 +1111,9 @@ class VolteDaemon:
             if cname == "AMR":
                 lines += [
                     f"m=audio {rtp_port} RTP/AVP {pt} {dtmf_pt}",
-                    "b=AS:38",
+                    f"b=AS:{bw_as}",
+                    "b=RS:0",
+                    "b=RR:2500",
                     f"a=rtpmap:{pt} AMR/8000/1",
                     f"a=fmtp:{pt} mode-set=0,1,2,3,4,5,6,7; octet-align={1 if oa else 0}",
                     f"a=rtpmap:{dtmf_pt} telephone-event/8000",
@@ -1103,6 +1122,9 @@ class VolteDaemon:
             else:
                 lines += [
                     f"m=audio {rtp_port} RTP/AVP {pt} {dtmf_pt}",
+                    f"b=AS:{bw_as}",
+                    "b=RS:0",
+                    "b=RR:2500",
                     f"a=rtpmap:{pt} {cname}/8000",
                     f"a=rtpmap:{dtmf_pt} telephone-event/8000",
                     f"a=fmtp:{dtmf_pt} 0-15",
@@ -1110,7 +1132,9 @@ class VolteDaemon:
         else:
             lines += [
                 f"m=audio {rtp_port} RTP/AVP 96 97 0 8 101",
-                "b=AS:38",
+                f"b=AS:{bw_as}",
+                "b=RS:0",
+                "b=RR:2500",
                 "a=rtpmap:96 AMR/8000/1",
                 "a=fmtp:96 mode-set=0,1,2,3,4,5,6,7; octet-align=1",
                 "a=rtpmap:97 AMR/8000/1",
@@ -1343,6 +1367,12 @@ class VolteDaemon:
     def _start_or_update_rtp(self, c: ActiveCall, sdp: str, send_tx: bool):
         if not sdp or not c.rtp_sock:
             return
+        sdp_sum = " | ".join(
+            ln.strip() for ln in sdp.replace("\r\n", "\n").split("\n")
+            if ln.strip().startswith(("m=audio", "b=", "a=rtpmap:", "a=fmtp:", "a=ptime", "a=send", "a=recv"))
+        )
+        if sdp_sum:
+            vlog(f"SDP remote: {sdp_sum}")
         rip, rport, cname, pt, oa, dtmf_pt = parse_sdp(sdp)
         if not rip or rport <= 0:
             return
