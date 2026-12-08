@@ -327,16 +327,20 @@ class RtpSession:
         self.tx_lock = threading.Lock()
         self.tx_started = False
 
-        # Adaptive sequence-ordered jitter buffer (target 80ms = 4 frames, max 200ms = 10 frames)
+        # Sequence-ordered packet reorder queue -> continuous PCM byte FIFO
+        # Preserves ANY packet duration (10ms/20ms/30ms/40ms) without truncating frames!
         self.jbuf_lock = threading.Lock()
-        self.jbuf = {}            # seq (uint16) -> 320-byte s16le PCM frame
+        self.pkt_q = {}           # seq (uint16) -> decoded s16le PCM bytes (any valid length)
+        self.pcm_fifo = bytearray()
         self.rx_ssrc = None
-        self.next_play_seq = None
+        self.expect_seq = None
         self.jbuf_primed = False
         self.rx_pkts = 0
         self.tx_pkts = 0
         self.plc_frames = 0
         self.drop_frames = 0
+        self.last_rx_ts = 0
+        self.last_rx_t = 0.0
 
     def update(self, remote_ip: str, remote_port: int, codec: str, pt: int, octet_align: bool, dtmf_pt: int):
         changed = (remote_ip, remote_port) != self.remote or codec != self.codec or pt != self.pt or octet_align != self.octet_align
@@ -351,9 +355,10 @@ class RtpSession:
             if codec == "AMR" and not self.amr:
                 self.amr = AmrNbCodec()
         with self.jbuf_lock:
-            self.jbuf.clear()
+            self.pkt_q.clear()
+            self.pcm_fifo.clear()
             self.rx_ssrc = None
-            self.next_play_seq = None
+            self.expect_seq = None
             self.jbuf_primed = False
         vlog(f"RTP updated -> [{remote_ip}]:{remote_port} codec={codec} pt={pt} oa={int(octet_align)}")
 
@@ -421,6 +426,31 @@ class RtpSession:
         d = (a - b) & 0xFFFF
         return d - 0x10000 if d >= 0x8000 else d
 
+    def _flush_reorder_locked(self, force: bool = False):
+        # Move in-order packets from pkt_q into continuous pcm_fifo
+        if not self.pkt_q:
+            return
+        if self.expect_seq is None:
+            self.expect_seq = min(self.pkt_q.keys())
+        while self.expect_seq in self.pkt_q:
+            self.pcm_fifo.extend(self.pkt_q.pop(self.expect_seq))
+            self.expect_seq = (self.expect_seq + 1) & 0xFFFF
+        # If reorder queue has >= 3 packets waiting behind a lost seq (or forced by playout), skip the missing seq
+        while self.pkt_q and (len(self.pkt_q) >= 3 or force):
+            earliest = min(self.pkt_q.keys(), key=lambda s: self._seq_diff(s, self.expect_seq))
+            self.expect_seq = earliest
+            while self.expect_seq in self.pkt_q:
+                self.pcm_fifo.extend(self.pkt_q.pop(self.expect_seq))
+                self.expect_seq = (self.expect_seq + 1) & 0xFFFF
+            if force:
+                break
+        # Cap FIFO at 280ms (4480 bytes @ 8kHz s16le) to prevent latency drift
+        if len(self.pcm_fifo) > 4480:
+            excess = len(self.pcm_fifo) - 1920  # trim back to 120ms
+            excess -= excess % 2
+            del self.pcm_fifo[:excess]
+            self.drop_frames += excess // 320
+
     def _rx_loop(self):
         self.sock.settimeout(0.25)
         while not self.stop_ev.is_set():
@@ -432,7 +462,8 @@ class RtpSession:
                 break
             if len(data) < 13:
                 continue
-            b0, b1, seq, _ts, ssrc = struct.unpack("!BBHII", data[:12])
+            now = time.monotonic()
+            b0, b1, seq, rtp_ts, ssrc = struct.unpack("!BBHII", data[:12])
             csrc = b0 & 0x0F
             has_ext = (b0 & 0x10) != 0
             has_pad = (b0 & 0x20) != 0
@@ -455,33 +486,32 @@ class RtpSession:
             elif pt == 8:
                 pcm = _decode_alaw(payload)
             else:
+                if self.rx_pkts < 5:
+                    vlog(f"RTP RX ignored pt={pt} len={len(payload)}")
                 continue
             if not pcm:
                 continue
 
-            # Split multi-frame packets (e.g., 40ms = 640B) into 20ms (320B) chunks
             with self.jbuf_lock:
                 if self.rx_ssrc != ssrc:
-                    self.jbuf.clear()
+                    self.pkt_q.clear()
+                    self.pcm_fifo.clear()
                     self.rx_ssrc = ssrc
-                    self.next_play_seq = seq
+                    self.expect_seq = seq
                     self.jbuf_primed = False
-                if len(pcm) == 320:
-                    self.jbuf[seq] = pcm
-                else:
-                    # Normalize non-20ms packets sequentially
-                    for k in range(0, len(pcm), 320):
-                        chunk = pcm[k : k + 320]
-                        if len(chunk) == 320:
-                            self.jbuf[(seq + k // 320) & 0xFFFF] = chunk
-                # Bound jitter buffer to avoid unbounded drift (> 12 frames = 240ms)
-                while len(self.jbuf) > 12:
-                    oldest = min(self.jbuf.keys(), key=lambda s: self._seq_diff(s, self.next_play_seq))
-                    del self.jbuf[oldest]
-                    self.drop_frames += 1
+                    self.last_rx_ts = rtp_ts
+                    self.last_rx_t = now
+                if self.rx_pkts < 6:
+                    dts = (rtp_ts - self.last_rx_ts) & 0xFFFFFFFF
+                    dt_ms = (now - self.last_rx_t) * 1000.0 if self.last_rx_t else 0.0
+                    vlog(f"RTP RX pkt#{self.rx_pkts+1}: pt={pt} pay={len(payload)}B pcm={len(pcm)}B seq={seq} dts={dts} dt={dt_ms:.1f}ms")
+                self.last_rx_ts = rtp_ts
+                self.last_rx_t = now
+                # Drop very stale duplicate/late packets
+                if self._seq_diff(seq, self.expect_seq) >= 0:
+                    self.pkt_q[seq] = pcm
+                    self._flush_reorder_locked(force=False)
                 self.rx_pkts += 1
-                if self.rx_pkts == 1:
-                    vlog("RTP RX: first voice audio packet decoded -> jitter buffer!")
 
     def _playout_loop(self):
         # Pace exact 20ms (320B) frames continuously into pw-cat so PipeWire never underruns
@@ -503,45 +533,31 @@ class RtpSession:
 
             frame = None
             with self.jbuf_lock:
+                if len(self.pcm_fifo) < 320 and self.pkt_q:
+                    self._flush_reorder_locked(force=True)
                 if not self.jbuf_primed:
-                    # Wait until 4 frames (80ms) buffered before starting speech playout
-                    if len(self.jbuf) >= 4:
-                        self.next_play_seq = min(self.jbuf.keys(), key=lambda s: self._seq_diff(s, self.next_play_seq or 0))
+                    # Pre-buffer 100ms (1600B = 5 frames) before starting playout to absorb 4G LTE jitter
+                    if len(self.pcm_fifo) >= 1600:
                         self.jbuf_primed = True
-                if self.jbuf_primed:
-                    # If backlog grew > 8 frames (160ms) due to clock drift, fast-forward 1 frame
-                    if len(self.jbuf) > 8:
-                        self.jbuf.pop(self.next_play_seq, None)
-                        self.next_play_seq = (self.next_play_seq + 1) & 0xFFFF
-                        self.drop_frames += 1
-                    frame = self.jbuf.pop(self.next_play_seq, None)
-                    if frame is not None:
-                        self.next_play_seq = (self.next_play_seq + 1) & 0xFFFF
-                    elif self.jbuf:
-                        # If next_play_seq fell behind all queued packets (gap > 1), resync cleanly
-                        earliest = min(self.jbuf.keys(), key=lambda s: self._seq_diff(s, self.next_play_seq))
-                        gap = self._seq_diff(earliest, self.next_play_seq)
-                        if gap > 2 or gap < -10:
-                            self.next_play_seq = (earliest + 1) & 0xFFFF
-                            frame = self.jbuf.pop(earliest)
-                        else:
-                            self.next_play_seq = (self.next_play_seq + 1) & 0xFFFF
+                if self.jbuf_primed and len(self.pcm_fifo) >= 320:
+                    frame = bytes(self.pcm_fifo[:320])
+                    del self.pcm_fifo[:320]
 
             if frame is not None:
                 last_pcm = frame
                 plc_streak = 0
                 out = frame
             else:
-                # Smooth PLC on first missing frame, then comfort silence (never starve PipeWire!)
+                # Smooth PLC on brief underrun, then comfort silence (never starve PipeWire!)
                 plc_streak += 1
                 if plc_streak == 1 and last_pcm != _SILENCE_320:
                     out = _attenuate_half(last_pcm)
                     self.plc_frames += 1
                 else:
                     out = _SILENCE_320
-                    if plc_streak > 8:
+                    if plc_streak > 10:
                         with self.jbuf_lock:
-                            if not self.jbuf:
+                            if len(self.pcm_fifo) < 320:
                                 self.jbuf_primed = False
 
             try:
