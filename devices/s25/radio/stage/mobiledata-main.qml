@@ -19,7 +19,7 @@ QS.QuickSetting {
 
     function reloadPrefs() {
         var xhr = new XMLHttpRequest();
-        xhr.open("GET", "file:///etc/oneos-sim.conf", true);
+        xhr.open("GET", "file:///home/x400/.config/oneos-sim.conf", true);
         xhr.onreadystatechange = function() {
             if (xhr.readyState === XMLHttpRequest.DONE && xhr.responseText) {
                 var lines = xhr.responseText.split("\n");

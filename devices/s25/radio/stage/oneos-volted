@@ -326,6 +326,7 @@ class RtpSession:
         self.tx_thread = None
         self.tx_lock = threading.Lock()
         self.tx_started = False
+        self.mic_enabled = False
 
         # Sequence-ordered packet reorder queue -> continuous PCM byte FIFO
         # Preserves ANY packet duration (10ms/20ms/30ms/40ms) without truncating frames!
@@ -386,6 +387,10 @@ class RtpSession:
             self.play_thread = threading.Thread(target=self._playout_loop, daemon=True)
             self.play_thread.start()
 
+        if self.tx_thread is None:
+            self.tx_thread = threading.Thread(target=self._tx_loop, daemon=True)
+            self.tx_thread.start()
+
         if send_tx and not self.tx_started:
             self.tx_started = True
             try:
@@ -396,10 +401,9 @@ class RtpSession:
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     bufsize=0, env=self._pw_env(),
                 )
+                self.mic_enabled = True
             except Exception as e:
                 vlog(f"pw-cat record start failed: {e}")
-            self.tx_thread = threading.Thread(target=self._tx_loop, daemon=True)
-            self.tx_thread.start()
         vlog(f"RTP started -> [{self.remote[0]}]:{self.remote[1]} codec={self.codec} pt={self.pt} oa={int(self.octet_align)} tx={int(send_tx)}")
 
     def send_dtmf(self, digit: str):
@@ -555,7 +559,7 @@ class RtpSession:
                     self.plc_frames += 1
                 else:
                     out = _SILENCE_320
-                    if plc_streak > 10:
+                    if plc_streak >= 2:
                         with self.jbuf_lock:
                             if len(self.pcm_fifo) < 320:
                                 self.jbuf_primed = False
@@ -565,13 +569,54 @@ class RtpSession:
             except Exception:
                 break
 
+    def _send_tx_frame(self, pcm: bytes, first: bool):
+        with self.tx_lock:
+            codec = self.codec
+            pt = self.pt
+            oa = self.octet_align
+            remote = self.remote
+            amr = self.amr
+            if codec == "AMR" and amr:
+                pay = amr.encode_rtp(pcm, oa)
+            elif codec == "PCMU":
+                pay = _encode_ulaw(pcm)
+            elif codec == "PCMA":
+                pay = _encode_alaw(pcm)
+            else:
+                pay = b""
+            if not pay:
+                return
+            pt_b = pt | (0x80 if first else 0)
+            hdr = struct.pack("!BBHII", 0x80, pt_b, self.seq & 0xFFFF, self.ts & 0xFFFFFFFF, self.ssrc)
+            self.seq = (self.seq + 1) & 0xFFFF
+            self.ts = (self.ts + 160) & 0xFFFFFFFF
+            try:
+                self.sock.sendto(hdr + pay, remote)
+                self.tx_pkts += 1
+                if self.tx_pkts == 1:
+                    vlog("RTP TX: first voice/keepalive packet sent -> carrier!")
+            except Exception:
+                pass
+
     def _tx_loop(self):
-        if not self.pw_rec or not self.pw_rec.stdout:
-            return
-        fd = self.pw_rec.stdout.fileno()
         first = True
         acc = bytearray()
+        next_t = time.monotonic()
         while not self.stop_ev.is_set():
+            if not self.mic_enabled or not self.pw_rec or not self.pw_rec.stdout:
+                # Send 20ms silence keepalive RTP during 183 early media so LTE QCI-1 bearer
+                # and carrier symmetric-RTP SBC stay active without downlink packet loss!
+                now = time.monotonic()
+                if next_t > now:
+                    time.sleep(next_t - now)
+                next_t += 0.020
+                if next_t < now - 0.100:
+                    next_t = time.monotonic() + 0.020
+                self._send_tx_frame(_SILENCE_320, first)
+                first = False
+                continue
+
+            fd = self.pw_rec.stdout.fileno()
             try:
                 chunk = os.read(fd, 320 - len(acc))
             except Exception:
@@ -586,35 +631,8 @@ class RtpSession:
                 continue
             pcm = bytes(acc[:320])
             del acc[:320]
-
-            with self.tx_lock:
-                codec = self.codec
-                pt = self.pt
-                oa = self.octet_align
-                remote = self.remote
-                amr = self.amr
-                if codec == "AMR" and amr:
-                    pay = amr.encode_rtp(pcm, oa)
-                elif codec == "PCMU":
-                    pay = _encode_ulaw(pcm)
-                elif codec == "PCMA":
-                    pay = _encode_alaw(pcm)
-                else:
-                    pay = b""
-                if not pay:
-                    continue
-                pt_b = pt | (0x80 if first else 0)
-                first = False
-                hdr = struct.pack("!BBHII", 0x80, pt_b, self.seq & 0xFFFF, self.ts & 0xFFFFFFFF, self.ssrc)
-                self.seq = (self.seq + 1) & 0xFFFF
-                self.ts = (self.ts + 160) & 0xFFFFFFFF
-                try:
-                    self.sock.sendto(hdr + pay, remote)
-                    self.tx_pkts += 1
-                    if self.tx_pkts == 1:
-                        vlog("RTP TX: first mic voice packet encoded -> carrier!")
-                except Exception:
-                    pass
+            self._send_tx_frame(pcm, first)
+            first = False
 
     def stop(self):
         self.stop_ev.set()

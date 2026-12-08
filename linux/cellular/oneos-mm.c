@@ -258,10 +258,11 @@ static void mmlog(const char *fmt, ...) {
     va_end(ap);
 }
 
-// Read persistent user SIM routing preferences from /etc/oneos-sim.conf:
+// Read persistent user SIM routing preferences from /home/x400/.config/oneos-sim.conf:
 //   data_slot=0|1, voice_slot=-1|0|1 (-1 = ask in Calls), sms_slot=0|1
 static int read_sim_pref(const char *key, int def_val) {
-    FILE *f = fopen("/etc/oneos-sim.conf", "r");
+    FILE *f = fopen("/home/x400/.config/oneos-sim.conf", "r");
+    if (!f) f = fopen("/etc/oneos-sim.conf", "r");
     if (!f) return def_val;
     char line[128];
     size_t klen = strlen(key);

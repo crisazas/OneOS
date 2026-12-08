@@ -69,12 +69,11 @@ Item {
                 visible: MobileShell.SignalStrengthInfo.showIndicator
 
                 PlasmaComponents.Label {
-                    visible: rat.length > 0
-                    text: dataActive ? (rat + "⇅") : rat
+                    visible: dataActive && rat.length > 0
+                    text: rat + "⇅"
                     font.pixelSize: Math.max(8, Math.round(root.height * 0.48))
-                    font.bold: dataActive
-                    color: dataActive ? Kirigami.Theme.highlightColor : Kirigami.Theme.textColor
-                    opacity: dataActive ? 1.0 : 0.72
+                    font.bold: true
+                    color: Kirigami.Theme.highlightColor
                     Layout.alignment: Qt.AlignVCenter
                 }
 

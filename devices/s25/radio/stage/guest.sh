@@ -68,8 +68,13 @@ elif on wifi; then
   if on cellular && ! alive mm; then
     # Install Dual-SIM CLI, Kirigami SIM Manager app, Mobile Data quicksetting override,
     # and Dual-SIM + RAT (5G/LTE/3G/E) status bar indicator (all BEFORE plasmashell starts).
-    [ -f /etc/oneos-sim.conf ] || printf 'data_slot=0\nvoice_slot=-1\nsms_slot=0\n' > /etc/oneos-sim.conf
-    chmod 644 /etc/oneos-sim.conf 2>/dev/null || true
+    SIM_CONF=/home/x400/.config/oneos-sim.conf
+    mkdir -p /home/x400/.config
+    if [ ! -f "$SIM_CONF" ]; then
+      printf 'data_slot=0\nvoice_slot=-1\nsms_slot=0\n' > "$SIM_CONF"
+      chown 12000:12000 "$SIM_CONF" 2>/dev/null || true
+      chmod 644 "$SIM_CONF" 2>/dev/null || true
+    fi
     [ -f "$G/oneos-sim-ctl" ] && install -m 755 "$G/oneos-sim-ctl" /usr/local/bin/oneos-sim-ctl
     if [ -f "$G/oneos-sim-manager" ] && [ -f "$G/oneos-sim-manager.qml" ]; then
       mkdir -p /usr/local/share/oneos /usr/local/share/applications
@@ -111,7 +116,7 @@ if old in s:
 ' 2>/dev/null || true
     fi
     # Ensure GNOME Calls shows the SIM selector when voice_slot=-1 (default)
-    if grep -q '^voice_slot=-1' /etc/oneos-sim.conf 2>/dev/null; then
+    if grep -q '^voice_slot=-1' "$SIM_CONF" 2>/dev/null; then
       setpriv --reuid=12000 --regid=12000 --init-groups env HOME=/home/x400 XDG_RUNTIME_DIR=/run/user/12000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/12000/bus \
         gsettings set org.gnome.Calls auto-use-default-origins false 2>/dev/null || true
     fi
