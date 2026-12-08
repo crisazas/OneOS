@@ -54,6 +54,27 @@ if [ -f "$G/oneos-wps-locate" ]; then
   install -m 755 "$G/oneos-wps-locate" /usr/local/bin/oneos-wps-locate 2>/dev/null || true
 fi
 
+# Install DeX Touchpad + External Display app and Security (PIN & Fingerprint) app
+NEED_SYC=0
+mkdir -p /usr/local/share/oneos /usr/local/share/applications
+for app in oneos-dex-pad oneos-security; do
+  if [ -f "$G/$app" ] && [ -f "$G/$app.qml" ]; then
+    install -m 755 "$G/$app" "/usr/local/bin/$app" 2>/dev/null || true
+    install -m 644 "$G/$app.qml" "/usr/local/share/oneos/$app.qml" 2>/dev/null || true
+    if [ -f "$G/$app.desktop" ]; then
+      if ! cmp -s "$G/$app.desktop" "/usr/local/share/applications/$app.desktop" 2>/dev/null; then
+        install -m 644 "$G/$app.desktop" "/usr/local/share/applications/$app.desktop" 2>/dev/null || true
+        NEED_SYC=1
+      fi
+    fi
+  fi
+done
+[ -f "$G/oneos-display-ctl" ] && install -m 755 "$G/oneos-display-ctl" /usr/local/bin/oneos-display-ctl 2>/dev/null || true
+[ -f "$G/oneos-security-ctl" ] && install -m 755 "$G/oneos-security-ctl" /usr/local/bin/oneos-security-ctl 2>/dev/null || true
+if [ "$NEED_SYC" = 1 ] && command -v kbuildsycoca6 >/dev/null 2>&1; then
+  ( sleep 4; setpriv --reuid=12000 --regid=12000 --init-groups env HOME=/home/x400 USER=x400 XDG_RUNTIME_DIR=/run/user/12000 XDG_MENU_PREFIX=plasma- XDG_DATA_DIRS=/usr/local/share:/usr/share DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/12000/bus kbuildsycoca6 --noincremental >/dev/null 2>&1 || true ) &
+fi
+
 # Install Knox-KDP-safe PAM module (pam_oneos.so) and /etc/pam.d/kde for Plasma Mobile lockscreen
 if [ -f "$G/pam_oneos.so" ] && [ -d /usr/lib/security ]; then
   install -m 755 "$G/pam_oneos.so" /usr/lib/security/pam_oneos.so 2>/dev/null || true

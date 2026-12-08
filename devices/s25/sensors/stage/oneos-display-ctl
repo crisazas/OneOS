@@ -1,0 +1,49 @@
+#!/bin/sh
+# OneOS Linux (Galaxy S25): External USB-C DisplayPort (DP-1) controller for oneos-dex-pad.
+export QT_QPA_PLATFORM=wayland
+export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-x400}
+
+cmd=${1:-status}
+case "$cmd" in
+  status)
+    st=$(cat /sys/class/drm/card0-DP-1/status 2>/dev/null || echo disconnected)
+    mode=$(head -n 1 /sys/class/drm/card0-DP-1/modes 2>/dev/null || true)
+    printf '{"connected":%s,"mode":"%s"}\n' "$([ "$st" = connected ] && echo true || echo false)" "$mode"
+    ;;
+  extend-right)
+    kscreen-doctor output.DSI-1.enable output.DSI-1.position.0,0 output.DSI-1.scale.3 output.DSI-1.primary \
+                   output.DP-1.enable output.DP-1.position.360,0 >/dev/null 2>&1
+    echo "ok"
+    ;;
+  extend-left)
+    # Place DP-1 to the left; query DP-1 logical width if possible, fallback 1920
+    w=$(kscreen-doctor -o 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '/DP-1/{f=1} f && /Geometry:/{split($3,a,"x"); print a[1]; exit}')
+    case "$w" in ''|*[!0-9]*) w=1920 ;; esac
+    kscreen-doctor output.DP-1.enable output.DP-1.position.0,0 \
+                   output.DSI-1.enable output.DSI-1.position."$w",0 output.DSI-1.scale.3 >/dev/null 2>&1
+    echo "ok"
+    ;;
+  mirror)
+    kscreen-doctor output.DSI-1.enable output.DSI-1.position.0,0 output.DP-1.enable output.DP-1.position.0,0 >/dev/null 2>&1
+    echo "ok"
+    ;;
+  external-primary)
+    # Make DP-1 primary (desktop monitor) while keeping DSI-1 awake as Touchpad
+    kscreen-doctor output.DSI-1.enable output.DSI-1.position.0,0 output.DSI-1.scale.3 \
+                   output.DP-1.enable output.DP-1.position.360,0 output.DP-1.primary >/dev/null 2>&1
+    echo "ok"
+    ;;
+  scale)
+    sc=${2:-1}
+    kscreen-doctor "output.DP-1.scale.$sc" output.DP-1.position.360,0 >/dev/null 2>&1
+    echo "ok"
+    ;;
+  open-kcm)
+    plasma-open-settings kcm_kscreen >/dev/null 2>&1 &
+    echo "ok"
+    ;;
+  *)
+    echo "usage: oneos-display-ctl status|extend-right|extend-left|mirror|external-primary|scale <S>|open-kcm" >&2
+    exit 2
+    ;;
+esac

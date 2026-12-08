@@ -7,11 +7,15 @@
 // Build: cross-compiled by linux/common/build-guest-bins.sh with -lsystemd.
 
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <crypt.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/uinput.h>
 #include <math.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <shadow.h>
@@ -22,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -313,6 +318,72 @@ static int hw_verify_password(sd_bus_message *msg, void *ud, sd_bus_error *err) 
     return sd_bus_reply_method_return(msg, "b", match);
 }
 
+static int hw_change_password(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    const char *user = NULL, *old_p = NULL, *new_p = NULL;
+    int r = sd_bus_message_read(msg, "sss", &user, &old_p, &new_p);
+    if (r < 0 || !user || !old_p || !new_p || strcmp(user, "x400") != 0 || strlen(new_p) < 4 || strlen(new_p) > 128)
+        return sd_bus_reply_method_return(msg, "b", 0);
+
+    struct spwd *sp = getspnam(user);
+    if (!sp || !sp->sp_pwdp || sp->sp_pwdp[0] == '!' || sp->sp_pwdp[0] == '*')
+        return sd_bus_reply_method_return(msg, "b", 0);
+
+    struct crypt_data cd;
+    memset(&cd, 0, sizeof(cd));
+    char *chk = crypt_r(old_p, sp->sp_pwdp, &cd);
+    if (!chk || strcmp(chk, sp->sp_pwdp) != 0)
+        return sd_bus_reply_method_return(msg, "b", 0);
+
+    char salt[128];
+    if (!crypt_gensalt_rn("$y$", 0, NULL, 0, salt, (int)sizeof(salt))) {
+        if (!crypt_gensalt_rn("$6$", 0, NULL, 0, salt, (int)sizeof(salt)))
+            return sd_bus_reply_method_return(msg, "b", 0);
+    }
+    memset(&cd, 0, sizeof(cd));
+    char *newhash = crypt_r(new_p, salt, &cd);
+    if (!newhash || !newhash[0])
+        return sd_bus_reply_method_return(msg, "b", 0);
+
+    FILE *in = fopen("/etc/shadow", "r");
+    if (!in) return sd_bus_reply_method_return(msg, "b", 0);
+    int out_fd = open("/etc/shadow.oneos.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (out_fd < 0) { fclose(in); return sd_bus_reply_method_return(msg, "b", 0); }
+    FILE *out = fdopen(out_fd, "w");
+    if (!out) { close(out_fd); fclose(in); return sd_bus_reply_method_return(msg, "b", 0); }
+
+    char line[1024];
+    bool replaced = false;
+    size_t ulen = strlen(user);
+    while (fgets(line, sizeof(line), in)) {
+        if (strncmp(line, user, ulen) == 0 && line[ulen] == ':') {
+            char *p2 = strchr(line + ulen + 1, ':');
+            if (p2) {
+                fprintf(out, "%s:%s%s", user, newhash, p2);
+                replaced = true;
+                continue;
+            }
+        }
+        fputs(line, out);
+    }
+    fclose(in);
+    fflush(out);
+    fsync(fileno(out));
+    fclose(out);
+    if (!replaced) {
+        unlink("/etc/shadow.oneos.tmp");
+        return sd_bus_reply_method_return(msg, "b", 0);
+    }
+    chmod("/etc/shadow.oneos.tmp", 0600);
+    chown("/etc/shadow.oneos.tmp", 0, 0);
+    if (rename("/etc/shadow.oneos.tmp", "/etc/shadow") != 0) {
+        unlink("/etc/shadow.oneos.tmp");
+        return sd_bus_reply_method_return(msg, "b", 0);
+    }
+    hwlog("password/PIN updated cleanly for user '%s'", user);
+    return sd_bus_reply_method_return(msg, "b", 1);
+}
+
 static int hw_prop_get(sd_bus *bus, const char *path, const char *iface, const char *prop,
                        sd_bus_message *reply, void *ud, sd_bus_error *err) {
     (void)bus; (void)path; (void)iface; (void)ud; (void)err;
@@ -334,7 +405,8 @@ static const sd_bus_vtable g_hw_vtable[] = {
     SD_BUS_METHOD("WakeScreen",           "",  "b", hw_wake_screen,           SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_METHOD("ToggleAutoBrightness", "",  "b", hw_toggle_autobrightness, SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_METHOD("SetAutoBrightness",    "b", "b", hw_set_autobrightness,    SD_BUS_VTABLE_UNPRIVILEGED),
-    SD_BUS_METHOD("VerifyPassword",       "ss","b", hw_verify_password,       SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("VerifyPassword",       "ss",  "b", hw_verify_password,       SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("ChangePassword",       "sss", "b", hw_change_password,       SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_PROPERTY("TorchEnabled",          "b", hw_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
     SD_BUS_PROPERTY("NfcEnabled",            "b", hw_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
     SD_BUS_PROPERTY("ScreenOff",             "b", hw_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
@@ -1435,6 +1507,265 @@ static const sd_bus_vtable g_fp_dev_vtable[] = {
     SD_BUS_VTABLE_END
 };
 
+// =========================================================================
+// 120 Hz DeX Virtual Touchpad Server (WebSocket on 127.0.0.1:47471 -> /dev/uinput)
+// =========================================================================
+
+static void sha1_compute(const uint8_t *msg, size_t len, uint8_t out[20]) {
+    uint32_t h0 = 0x67452301, h1 = 0xEFCDAB89, h2 = 0x98BADCFE, h3 = 0x10325476, h4 = 0xC3D2E1F0;
+    size_t new_len = ((len + 8) / 64 + 1) * 64;
+    uint8_t *buf = calloc(1, new_len);
+    if (!buf) return;
+    memcpy(buf, msg, len);
+    buf[len] = 0x80;
+    uint64_t bits = (uint64_t)len * 8;
+    for (int i = 0; i < 8; i++) buf[new_len - 1 - i] = (uint8_t)(bits >> (i * 8));
+    for (size_t off = 0; off < new_len; off += 64) {
+        uint32_t w[80];
+        for (int i = 0; i < 16; i++)
+            w[i] = ((uint32_t)buf[off + i*4] << 24) | ((uint32_t)buf[off + i*4 + 1] << 16) |
+                   ((uint32_t)buf[off + i*4 + 2] << 8) | buf[off + i*4 + 3];
+        for (int i = 16; i < 80; i++) {
+            uint32_t x = w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16];
+            w[i] = (x << 1) | (x >> 31);
+        }
+        uint32_t a = h0, b = h1, c = h2, d = h3, e = h4;
+        for (int i = 0; i < 80; i++) {
+            uint32_t f, k;
+            if (i < 20)      { f = (b & c) | ((~b) & d); k = 0x5A827999; }
+            else if (i < 40) { f = b ^ c ^ d;            k = 0x6ED9EBA1; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDC; }
+            else             { f = b ^ c ^ d;            k = 0xCA62C1D6; }
+            uint32_t t = ((a << 5) | (a >> 27)) + f + e + k + w[i];
+            e = d; d = c; c = (b << 30) | (b >> 2); b = a; a = t;
+        }
+        h0 += a; h1 += b; h2 += c; h3 += d; h4 += e;
+    }
+    free(buf);
+    uint32_t hs[5] = { h0, h1, h2, h3, h4 };
+    for (int i = 0; i < 5; i++) {
+        out[i*4]     = (uint8_t)(hs[i] >> 24);
+        out[i*4 + 1] = (uint8_t)(hs[i] >> 16);
+        out[i*4 + 2] = (uint8_t)(hs[i] >> 8);
+        out[i*4 + 3] = (uint8_t)(hs[i]);
+    }
+}
+
+static void b64_encode(const uint8_t *in, size_t len, char *out) {
+    static const char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t j = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = ((uint32_t)in[i] << 16) |
+                     ((i + 1 < len ? (uint32_t)in[i + 1] : 0) << 8) |
+                     (i + 2 < len ? (uint32_t)in[i + 2] : 0);
+        out[j++] = T[(v >> 18) & 63];
+        out[j++] = T[(v >> 12) & 63];
+        out[j++] = (i + 1 < len) ? T[(v >> 6) & 63] : '=';
+        out[j++] = (i + 2 < len) ? T[v & 63] : '=';
+    }
+    out[j] = '\0';
+}
+
+static int g_uinput_fd = -1;
+
+static bool uinput_ensure_open(void) {
+    if (g_uinput_fd >= 0) return true;
+    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        hwlog("dex-pad: open(/dev/uinput) failed: %s", strerror(errno));
+        return false;
+    }
+    ioctl(fd, UI_SET_EVBIT, EV_KEY);
+    ioctl(fd, UI_SET_KEYBIT, BTN_LEFT);
+    ioctl(fd, UI_SET_KEYBIT, BTN_RIGHT);
+    ioctl(fd, UI_SET_KEYBIT, BTN_MIDDLE);
+    ioctl(fd, UI_SET_EVBIT, EV_REL);
+    ioctl(fd, UI_SET_RELBIT, REL_X);
+    ioctl(fd, UI_SET_RELBIT, REL_Y);
+    ioctl(fd, UI_SET_RELBIT, REL_WHEEL);
+    ioctl(fd, UI_SET_RELBIT, REL_HWHEEL);
+    ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_POINTER);
+
+    struct uinput_setup us;
+    memset(&us, 0, sizeof(us));
+    us.id.bustype = BUS_VIRTUAL;
+    us.id.vendor  = 0x18d1;
+    us.id.product = 0x4f50;
+    us.id.version = 1;
+    snprintf(us.name, sizeof(us.name), "OneOS DeX Touchpad");
+    if (ioctl(fd, UI_DEV_SETUP, &us) < 0 || ioctl(fd, UI_DEV_CREATE) < 0) {
+        hwlog("dex-pad: UI_DEV_CREATE failed: %s", strerror(errno));
+        close(fd);
+        return false;
+    }
+    g_uinput_fd = fd;
+    hwlog("dex-pad: virtual mouse 'OneOS DeX Touchpad' created via /dev/uinput");
+    return true;
+}
+
+static void uinput_emit(uint16_t type, uint16_t code, int32_t val) {
+    if (g_uinput_fd < 0) return;
+    struct input_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = type;
+    ev.code = code;
+    ev.value = val;
+    (void)write(g_uinput_fd, &ev, sizeof(ev));
+}
+
+static void uinput_handle_cmd(const char *s) {
+    if (!uinput_ensure_open()) return;
+    if (s[0] == 'M') {
+        int dx = 0, dy = 0;
+        if (sscanf(s + 1, "%d %d", &dx, &dy) == 2) {
+            if (dx) uinput_emit(EV_REL, REL_X, dx);
+            if (dy) uinput_emit(EV_REL, REL_Y, dy);
+            if (dx || dy) uinput_emit(EV_SYN, SYN_REPORT, 0);
+        }
+    } else if (s[0] == 'W') {
+        int dy = 0, dx = 0;
+        int n = sscanf(s + 1, "%d %d", &dy, &dx);
+        if (n >= 1 && dy) uinput_emit(EV_REL, REL_WHEEL, dy);
+        if (n >= 2 && dx) uinput_emit(EV_REL, REL_HWHEEL, dx);
+        if (n >= 1 && (dy || dx)) uinput_emit(EV_SYN, SYN_REPORT, 0);
+    } else if (s[0] == 'B') {
+        int btn = 1, st = 0;
+        if (sscanf(s + 1, "%d %d", &btn, &st) == 2) {
+            uint16_t code = (btn == 2) ? BTN_RIGHT : (btn == 3 ? BTN_MIDDLE : BTN_LEFT);
+            uinput_emit(EV_KEY, code, st ? 1 : 0);
+            uinput_emit(EV_SYN, SYN_REPORT, 0);
+        }
+    } else if (s[0] == 'C') {
+        int btn = 1;
+        sscanf(s + 1, "%d", &btn);
+        uint16_t code = (btn == 2) ? BTN_RIGHT : (btn == 3 ? BTN_MIDDLE : BTN_LEFT);
+        uinput_emit(EV_KEY, code, 1);
+        uinput_emit(EV_SYN, SYN_REPORT, 0);
+        usleep(12000);
+        uinput_emit(EV_KEY, code, 0);
+        uinput_emit(EV_SYN, SYN_REPORT, 0);
+    }
+}
+
+static bool recv_exact(int fd, uint8_t *buf, size_t n) {
+    size_t got = 0;
+    while (got < n && !g_stop) {
+        ssize_t r = recv(fd, buf + got, n - got, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        got += (size_t)r;
+    }
+    return got == n;
+}
+
+static void handle_ws_client(int cfd) {
+    int one = 1;
+    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    char hdr[2048];
+    size_t hlen = 0;
+    while (hlen < sizeof(hdr) - 1) {
+        struct pollfd pf = { .fd = cfd, .events = POLLIN };
+        if (poll(&pf, 1, 2000) <= 0) return;
+        ssize_t r = recv(cfd, hdr + hlen, sizeof(hdr) - 1 - hlen, 0);
+        if (r <= 0) return;
+        hlen += (size_t)r;
+        hdr[hlen] = '\0';
+        if (strstr(hdr, "\r\n\r\n")) break;
+    }
+    const char *kp = strcasestr(hdr, "Sec-WebSocket-Key:");
+    if (!kp) return;
+    kp += 18;
+    while (*kp == ' ' || *kp == '\t') kp++;
+    char key[128] = "";
+    size_t ki = 0;
+    while (kp[ki] && kp[ki] != '\r' && kp[ki] != '\n' && ki < sizeof(key) - 1) {
+        key[ki] = kp[ki];
+        ki++;
+    }
+    key[ki] = '\0';
+    char concat[200];
+    snprintf(concat, sizeof(concat), "%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key);
+    uint8_t digest[20];
+    sha1_compute((const uint8_t *)concat, strlen(concat), digest);
+    char accept_b64[64];
+    b64_encode(digest, 20, accept_b64);
+    char resp[256];
+    int rn = snprintf(resp, sizeof(resp),
+                      "HTTP/1.1 101 Switching Protocols\r\n"
+                      "Upgrade: websocket\r\n"
+                      "Connection: Upgrade\r\n"
+                      "Sec-WebSocket-Accept: %s\r\n\r\n", accept_b64);
+    (void)send(cfd, resp, (size_t)rn, MSG_NOSIGNAL);
+    uinput_ensure_open();
+
+    while (!g_stop) {
+        uint8_t b[2];
+        if (!recv_exact(cfd, b, 2)) break;
+        uint8_t op = b[0] & 0x0F;
+        bool masked = (b[1] & 0x80) != 0;
+        uint64_t plen = b[1] & 0x7F;
+        if (plen == 126) {
+            uint8_t ext[2];
+            if (!recv_exact(cfd, ext, 2)) break;
+            plen = ((uint64_t)ext[0] << 8) | ext[1];
+        } else if (plen == 127) {
+            uint8_t ext[8];
+            if (!recv_exact(cfd, ext, 8)) break;
+            plen = 0;
+            for (int i = 0; i < 8; i++) plen = (plen << 8) | ext[i];
+        }
+        uint8_t mask[4] = {0, 0, 0, 0};
+        if (masked && !recv_exact(cfd, mask, 4)) break;
+        if (plen > 2048) break;
+        uint8_t pay[2049];
+        if (plen > 0 && !recv_exact(cfd, pay, (size_t)plen)) break;
+        if (masked) for (size_t i = 0; i < plen; i++) pay[i] ^= mask[i & 3];
+        pay[plen] = '\0';
+        if (op == 0x8) break; // Close
+        if (op == 0x9) {      // Ping -> Pong
+            uint8_t pong[2] = { 0x8A, 0x00 };
+            (void)send(cfd, pong, 2, MSG_NOSIGNAL);
+            continue;
+        }
+        if (op == 0x1 || op == 0x2) uinput_handle_cmd((const char *)pay);
+    }
+}
+
+static void *dex_pad_thread(void *arg) {
+    (void)arg;
+    int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (ls < 0) return NULL;
+    int one = 1;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons(47471);
+    if (bind(ls, (struct sockaddr *)&sa, sizeof(sa)) < 0 || listen(ls, 4) < 0) {
+        hwlog("dex-pad: bind 127.0.0.1:47471 failed: %s", strerror(errno));
+        close(ls);
+        return NULL;
+    }
+    hwlog("dex-pad: WebSocket touchpad bridge listening on ws://127.0.0.1:47471");
+    while (!g_stop) {
+        struct pollfd pf = { .fd = ls, .events = POLLIN };
+        if (poll(&pf, 1, 500) <= 0) continue;
+        int cfd = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
+        if (cfd >= 0) {
+            handle_ws_client(cfd);
+            close(cfd);
+        }
+    }
+    close(ls);
+    if (g_uinput_fd >= 0) {
+        ioctl(g_uinput_fd, UI_DEV_DESTROY);
+        close(g_uinput_fd);
+        g_uinput_fd = -1;
+    }
+    return NULL;
+}
+
 static int run_system_daemon(void) {
     for (int i = 0; i < 40 && !g_stop; i++) {
         if (hw_connect()) break;
@@ -1494,6 +1825,9 @@ static int run_system_daemon(void) {
         }
     }
     hwlog("auto-brightness=%s max_bl=%d", g_ab_enabled ? "ON" : "OFF", g_ab_max_bl);
+    pthread_t dex_thr;
+    bool dex_thr_ok = (pthread_create(&dex_thr, NULL, dex_pad_thread, NULL) == 0);
+    if (dex_thr_ok) pthread_detach(dex_thr);
 
     while (!g_stop) {
         while ((r = sd_bus_process(g_bus, NULL)) > 0) {}

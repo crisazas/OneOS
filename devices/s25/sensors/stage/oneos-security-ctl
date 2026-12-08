@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""OneOS Linux (Galaxy S25): Security helper for PIN/password, lockscreen, and ultrasonic fingerprint."""
+import json
+import os
+import subprocess
+import sys
+
+CFG = os.path.expanduser("~/.config/kscreenlockerrc")
+SYS_ENV = dict(os.environ, DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/dbus/system_bus_socket")
+
+
+def read_lock_cfg():
+    autolock = True
+    timeout = 5
+    if os.path.isfile(CFG):
+        for line in open(CFG, "r", errors="ignore"):
+            line = line.strip()
+            if line.startswith("Autolock="):
+                autolock = line.split("=", 1)[1].lower() == "true"
+            elif line.startswith("Timeout="):
+                try:
+                    timeout = int(line.split("=", 1)[1])
+                except ValueError:
+                    pass
+    return autolock, timeout
+
+
+def write_lock_cfg(autolock, timeout):
+    os.makedirs(os.path.dirname(CFG), exist_ok=True)
+    with open(CFG, "w") as f:
+        f.write(f"[Daemon]\nAutolock={'true' if autolock else 'false'}\nLockOnResume=true\nTimeout={int(timeout)}\n")
+    subprocess.run(["qdbus6", "org.freedesktop.ScreenSaver", "/ScreenSaver", "configure"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def cmd_status():
+    autolock, timeout = read_lock_cfg()
+    fp = {"available": False, "enrolled": 0}
+    try:
+        out = subprocess.check_output(["/tmp/x400/sensors/oneos-hwd", "--fp-status"],
+                                      env=SYS_ENV, text=True, timeout=4).strip()
+        fp = json.loads(out)
+    except Exception:
+        pass
+    print(json.dumps({
+        "autolock": autolock,
+        "timeout": timeout,
+        "fp_available": bool(fp.get("available")),
+        "fp_enrolled": int(fp.get("enrolled", 0)),
+    }))
+
+
+def cmd_change_pin():
+    if len(sys.argv) < 4:
+        print(json.dumps({"ok": False, "msg": "Faltan argumentos"}))
+        return
+    old_p, new_p = sys.argv[2], sys.argv[3]
+    if len(new_p) < 4:
+        print(json.dumps({"ok": False, "msg": "El nuevo PIN debe tener al menos 4 caracteres"}))
+        return
+    try:
+        out = subprocess.check_output(
+            ["busctl", "--system", "call", "org.oneos.Hardware", "/org/oneos/Hardware",
+             "org.oneos.Hardware", "ChangePassword", "sss", "x400", old_p, new_p],
+            env=SYS_ENV, text=True, timeout=5
+        ).strip()
+        ok = out.endswith("true")
+        print(json.dumps({"ok": ok, "msg": "PIN actualizado correctamente" if ok else "PIN actual incorrecto"}))
+    except Exception as e:
+        print(json.dumps({"ok": False, "msg": f"Error: {e}"}))
+
+
+def cmd_set_lock():
+    if len(sys.argv) < 4:
+        return
+    al = sys.argv[2] in ("1", "true", "True")
+    to = max(1, int(sys.argv[3]))
+    write_lock_cfg(al, to)
+    print(json.dumps({"ok": True}))
+
+
+def cmd_lock_now():
+    subprocess.run(["loginctl", "lock-session", "c1"], env=SYS_ENV,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print(json.dumps({"ok": True}))
+
+
+def cmd_test_fp():
+    try:
+        out = subprocess.check_output(["/tmp/x400/sensors/oneos-hwd", "--fp-auth", "10"],
+                                      env=SYS_ENV, text=True, timeout=15).strip()
+        print(out)
+    except Exception as e:
+        print(json.dumps({"ok": False, "matched": False, "status": str(e)}))
+
+
+if __name__ == "__main__":
+    act = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if act == "status":
+        cmd_status()
+    elif act == "change-pin":
+        cmd_change_pin()
+    elif act == "set-lock":
+        cmd_set_lock()
+    elif act == "lock-now":
+        cmd_lock_now()
+    elif act == "test-fp":
+        cmd_test_fp()

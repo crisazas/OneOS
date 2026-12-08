@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Touchpad & External Display
+Name[es]=Touchpad y Pantalla externa
+Comment=Use your phone screen as a DeX-style touchpad and configure USB-C external display
+Comment[es]=Usa la pantalla como touchpad estilo DeX y configura el monitor externo USB-C
+Exec=/usr/local/bin/oneos-dex-pad
+Icon=input-touchpad
+Categories=System;Settings;Utility;
+Terminal=false

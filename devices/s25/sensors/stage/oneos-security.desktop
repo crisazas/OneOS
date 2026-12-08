@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Security (PIN & Fingerprint)
+Name[es]=Seguridad (PIN y Huella)
+Comment=Change lockscreen PIN/password, auto-lock settings, and test ultrasonic fingerprint
+Comment[es]=Cambiar PIN/contraseña de bloqueo, bloqueo automático y probar huella ultrasónica
+Exec=/usr/local/bin/oneos-security
+Icon=preferences-desktop-user-password
+Categories=System;Settings;Security;
+Terminal=false
