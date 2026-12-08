@@ -105,9 +105,22 @@ get_output_width() {
   case "$w" in ''|*[!0-9]*) echo "$def" ;; *) echo "$w" ;; esac
 }
 
+apply_dp_below() {
+  # DEFAULT: DSI-1 stays at 0,0 (screen 0, primary, 1080x2340@120 scale 3) so Plasma Mobile's
+  # Status Bar, Folio, and Navigation Bar NEVER migrate onto DP-1!
+  # DP-1 sits cleanly at 0,780 (below portrait DSI-1): ZERO overlap in BOTH portrait (360x780)
+  # AND landscape (780x360), and horizontal cursor motion across DP-1 never slips onto the phone!
+  sc_arg=""
+  [ -n "${1:-}" ] && sc_arg="output.DP-1.scale.$1"
+  kscreen-doctor \
+    output.DSI-1.enable output.DSI-1.mirror.none output.DSI-1.mode.1080x2340@120 \
+    output.DSI-1.scale.3 output.DSI-1.position.0,0 output.DSI-1.primary \
+    output.DP-1.enable output.DP-1.mirror.none output.DP-1.position.0,780 $sc_arg >/dev/null 2>&1 || true
+  printf 'D\n' > /tmp/oneos-dp-side 2>/dev/null || true
+  configure_input_devices
+}
+
 apply_dp_left() {
-  # DP-1 at 0,0 (fixed landscape) and DSI-1 at DP_W,0 (1080x2340@120 scale 3 primary, mirror none).
-  # Placing DSI-1 to the right of DP-1 guarantees portrait<->landscape phone rotation NEVER overlaps DP-1!
   sc_arg=""
   [ -n "${1:-}" ] && sc_arg="output.DP-1.scale.$1"
   kscreen-doctor output.DP-1.enable output.DP-1.mirror.none $sc_arg >/dev/null 2>&1 || true
@@ -133,9 +146,30 @@ apply_dp_right() {
   configure_input_devices
 }
 
+jump_cursor_to_dp() {
+  # Place pointer inside DP-1 BEFORE launching oneos-dex-session so ActiveMouseScreen spawns it directly on DP-1!
+  side=$(cat /tmp/oneos-dp-side 2>/dev/null || echo D)
+  python3 - "$side" <<'PY' >/dev/null 2>&1 || true
+import base64, os, socket, struct, sys
+side = sys.argv[1]
+s = socket.create_connection(("127.0.0.1", 47471), timeout=1.5)
+key = base64.b64encode(os.urandom(16)).decode()
+req = f"GET / HTTP/1.1\r\nHost: 127.0.0.1:47471\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+s.sendall(req.encode())
+s.recv(512)
+msg = f"JUMP {side}".encode()
+mask = os.urandom(4)
+pay = bytes(b ^ mask[i & 3] for i, b in enumerate(msg))
+s.sendall(bytes([0x81, 0x80 | len(pay)]) + mask + pay)
+s.close()
+PY
+}
+
 start_dex_desktop() {
   # Stop legacy custom dock if left running
   pkill -f 'qml6.*oneos-dex-dock\.qml' >/dev/null 2>&1 || true
+  jump_cursor_to_dp
+  sleep 0.15
   if [ -x /usr/local/bin/oneos-dex-session ]; then
     setsid /usr/local/bin/oneos-dex-session start </dev/null >/dev/null 2>&1 &
   fi
@@ -155,7 +189,7 @@ case "$cmd" in
     mode=$(head -n 1 /sys/class/drm/card0-DP-1/modes 2>/dev/null || true)
     ioff=$(cat /run/x400-hw/internal_off 2>/dev/null || echo 0)
     dgrab=$(cat /run/x400-hw/dex_grab 2>/dev/null || echo 0)
-    side=$(cat /tmp/oneos-dp-side 2>/dev/null || echo L)
+    side=$(cat /tmp/oneos-dp-side 2>/dev/null || echo D)
     printf '{"connected":%s,"mode":"%s","internal_off":%s,"dex_grab":%s,"side":"%s"}\n' \
       "$([ "$st" = connected ] && echo true || echo false)" "$mode" \
       "$([ "$ioff" = 1 ] && echo true || echo false)" \
@@ -176,9 +210,9 @@ case "$cmd" in
       sleep 0.3
       i=$((i + 1))
     done
-    apply_dp_left
+    apply_dp_below
     sleep 0.6
-    apply_dp_left
+    apply_dp_below
     qdbus6 org.kde.KWin /Scripting start >/dev/null 2>&1 || true
     stop_dex_desktop
     sleep 0.3
@@ -242,11 +276,13 @@ case "$cmd" in
     ;;
   scale)
     sc=${2:-1}
-    side=$(cat /tmp/oneos-dp-side 2>/dev/null || echo L)
+    side=$(cat /tmp/oneos-dp-side 2>/dev/null || echo D)
     if [ "$side" = R ]; then
       apply_dp_right "$sc"
-    else
+    elif [ "$side" = L ]; then
       apply_dp_left "$sc"
+    else
+      apply_dp_below "$sc"
     fi
     stop_dex_desktop
     sleep 0.3

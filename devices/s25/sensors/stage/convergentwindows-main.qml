@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2023 Plata Hill <plata.hill@kdemail.net>
 // SPDX-FileCopyrightText: 2023 Devin Lin <devin@kde.org>
-// SPDX-FileCopyrightText: 2026 OneOS Linux (isolated nested DeX on DP-1, pure Plasma Mobile on DSI-1)
+// SPDX-FileCopyrightText: 2026 OneOS Linux (isolated nested KDE Plasma Desktop on DP-1, pure Plasma Mobile on DSI-1)
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 import QtQuick
@@ -32,8 +32,14 @@ Loader {
         if (!window) return false;
         const rc = String(window.resourceClass || "").toLowerCase();
         const rn = String(window.resourceName || "").toLowerCase();
-        const cap = String(window.caption || "");
-        return rc === "kwin_wayland" || rn === "kwin_wayland" || rc.indexOf("kwin") === 0 || cap.indexOf("KWin") >= 0;
+        const cap = String(window.caption || "").toLowerCase();
+        const df = String(window.desktopFileName || "").toLowerCase();
+        return rc.indexOf("kwin") >= 0
+            || rn.indexOf("kwin") >= 0
+            || df.indexOf("kwin") >= 0
+            || cap.indexOf("kwin") >= 0
+            || cap.indexOf("wayland output") >= 0
+            || cap.indexOf("wl-1") >= 0;
     }
 
     function isExternalOutput(window) {
@@ -47,6 +53,25 @@ Loader {
         return ShellSettings.Settings.convergenceModeEnabled || isExternalOutput(window);
     }
 
+    function pinNestedDexToExternal(window) {
+        const extOut = findScreenByPredicate(s => s.name && s.name !== "DSI-1");
+        if (!extOut) return;
+        window.setMaximize(false, false);
+        window.fullScreen = false;
+        window.noBorder = true;
+        KWinComponents.Workspace.sendClientToScreen(window, extOut);
+        window.frameGeometry = extOut.geometry;
+        Qt.callLater(() => {
+            if (!window) return;
+            const outNow = root.findScreenByPredicate(s => s.name && s.name !== "DSI-1");
+            if (!outNow) return;
+            KWinComponents.Workspace.sendClientToScreen(window, outNow);
+            window.noBorder = true;
+            window.frameGeometry = outNow.geometry;
+            window.fullScreen = true;
+        });
+    }
+
     function run(window, fromOutputChange) {
         if (!window || !window.normalWindow) {
             return;
@@ -57,13 +82,8 @@ Loader {
 
         // 1. Nested KDE Plasma Desktop (kwin_wayland DeX): ALWAYS pin fullscreen onto external monitor (DP-1)!
         if (isNestedDexWindow(window)) {
-            const extOut = findScreenByPredicate(s => s.name && s.name !== "DSI-1");
-            if (extOut) {
-                window.noBorder = true;
-                window.frameGeometry = extOut.geometry;
-                window.fullScreen = true;
-                return;
-            }
+            pinNestedDexToExternal(window);
+            return;
         }
 
         // 2. Touchpad DeX: ALWAYS stay on phone screen (DSI-1), never migrate to DP-1!
@@ -74,7 +94,9 @@ Loader {
                     ? window.desktops[0]
                     : KWinComponents.Workspace.currentDesktop;
                 if (desktop) {
+                    window.fullScreen = false;
                     window.noBorder = true;
+                    KWinComponents.Workspace.sendClientToScreen(window, dsiOut);
                     window.frameGeometry = KWinComponents.Workspace.clientArea(KWinComponents.Workspace.MaximizeArea, dsiOut, desktop);
                     window.setMaximize(true, true);
                 }
@@ -118,8 +140,17 @@ Loader {
         window.outputChanged.connect(() => {
             root.run(window, true);
         });
+        if (window.captionChanged) {
+            window.captionChanged.connect(() => {
+                if (root.isNestedDexWindow(window)) {
+                    root.pinNestedDexToExternal(window);
+                }
+            });
+        }
         window.interactiveMoveResizeFinished.connect(() => {
-            if (!root.isDocked(window) && !root.isNestedDexWindow(window)) {
+            if (root.isNestedDexWindow(window)) {
+                root.pinNestedDexToExternal(window);
+            } else if (!root.isDocked(window)) {
                 root.run(window, false);
             }
         });
@@ -171,7 +202,7 @@ Loader {
             if (window && window.normalWindow) {
                 root.watchWindow(window);
                 if (root.isNestedDexWindow(window)) {
-                    root.run(window, false);
+                    root.pinNestedDexToExternal(window);
                 } else if (!root.isDocked(window)) {
                     root.run(window, false);
                 }

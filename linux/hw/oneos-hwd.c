@@ -174,7 +174,7 @@ static bool g_internal_only_blanked = false;
 static atomic_bool g_dex_grab_want = false;
 static atomic_bool g_dex_grab_active = false;
 static double g_dex_sens = 2.3;
-static int g_dex_jump_dir = -1;
+static int g_dex_jump_dir = 2; // 2=D (below DSI-1 at 0,780), -1=L, 1=R
 static bool g_pending_lock_after_blank = false;
 static bool g_sess_locked = false;
 static bool g_dpms_was_on = false;
@@ -2039,6 +2039,7 @@ static int read_dp_side_dir(void) {
         ssize_t n = read(fd, b, sizeof(b) - 1);
         close(fd);
         if (n > 0) {
+            if (b[0] == 'D' || b[0] == 'd') return 2;
             if (b[0] == 'R' || b[0] == 'r') return 1;
             if (b[0] == 'L' || b[0] == 'l') return -1;
         }
@@ -2048,8 +2049,23 @@ static int read_dp_side_dir(void) {
 
 static void uinput_jump_external(int dir) {
     // Sweep deterministically onto DP-1 regardless of resolution/rotation:
-    // dir < 0 (DP-1 on left at 0,0): sweep far left to x=0, then step right into DP-1 center.
-    // dir >= 0 (DP-1 on right): sweep far right to DP-1 right edge, then step left into DP-1 center.
+    // dir == 2 (DP-1 below DSI-1 at 0,780): sweep far down (+Y), then step up & right into DP-1 center.
+    // dir < 0  (DP-1 on left at 0,0):       sweep far left (-X), then step right into DP-1 center.
+    // dir == 1 (DP-1 on right):             sweep far right (+X), then step left into DP-1 center.
+    if (dir == 2) {
+        for (int i = 0; i < 14; i++) {
+            uinput_emit(EV_REL, REL_Y, 200);
+            uinput_emit(EV_SYN, SYN_REPORT, 0);
+            usleep(3000);
+        }
+        for (int i = 0; i < 4; i++) {
+            uinput_emit(EV_REL, REL_Y, -120);
+            uinput_emit(EV_REL, REL_X, 140);
+            uinput_emit(EV_SYN, SYN_REPORT, 0);
+            usleep(3000);
+        }
+        return;
+    }
     int step = (dir < 0) ? -200 : 200;
     for (int i = 0; i < 14; i++) {
         uinput_emit(EV_REL, REL_X, step);
@@ -2096,7 +2112,12 @@ static void uinput_handle_cmd(const char *s) {
         uinput_emit(EV_KEY, code, 0);
         uinput_emit(EV_SYN, SYN_REPORT, 0);
     } else if (strncmp(s, "JUMP", 4) == 0) {
-        int dir = (s[4] == ' ' && (s[5] == 'L' || s[5] == 'l')) ? -1 : 1;
+        int dir = read_dp_side_dir();
+        if (s[4] == ' ') {
+            if (s[5] == 'L' || s[5] == 'l') dir = -1;
+            else if (s[5] == 'R' || s[5] == 'r') dir = 1;
+            else if (s[5] == 'D' || s[5] == 'd') dir = 2;
+        }
         g_dex_jump_dir = dir;
         uinput_jump_external(dir);
     } else if (strncmp(s, "GRAB", 4) == 0) {
