@@ -94,6 +94,11 @@ if [ "$HAS_PWP" = 1 ] && [ -n "$XDG_OUT_XML" ]; then
 fi
 $CC $COMMON_CF "$ROOT/linux/services/input/keys.c" -o "$OUT/keys" $COMMON_LD
 $CC $COMMON_CF "$ROOT/linux/services/input/pend.c" -o "$OUT/pend" $COMMON_LD -lm
+if [ -f "$ROOT/linux/common/oneos-privd.c" ] && [ -f "$ROOT/linux/common/oneos-privc.c" ]; then
+    echo "== [$DISTRO] building oneos-privd, oneos-privc (Knox-KDP-safe sudo/pkexec/passwd/fusermount3 broker)"
+    $CC $COMMON_CF "$ROOT/linux/common/oneos-privd.c" -o "$OUT/oneos-privd" $COMMON_LD
+    $CC $COMMON_CF "$ROOT/linux/common/oneos-privc.c" -o "$OUT/oneos-privc" $COMMON_LD
+fi
 if [ -f "$ROOT/linux/bluetooth/bthci-pty.c" ]; then
     $CC $COMMON_CF "$ROOT/linux/bluetooth/bthci-pty.c" -o "$OUT/bthci-pty" $COMMON_LD
 fi

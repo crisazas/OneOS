@@ -153,6 +153,7 @@ if [ -f "$G/pam_oneos.so" ] && [ -d /usr/lib/security ]; then
 auth       sufficient   pam_oneos.so
 auth       required     pam_deny.so
 account    required     pam_permit.so
+password   sufficient   pam_oneos.so
 password   required     pam_deny.so
 session    required     pam_permit.so
 PAMEOF

@@ -286,7 +286,7 @@ if [ -d "$LSTAGE/libcamera/lib" ]; then
     [ "$LC_BOUND" -gt 0 ] && say "OneOS libcamera bound ($LC_BOUND libs over $LIBDIR)"
 fi
 
-for f in capture wlhost inputd keys pend x400_kwin_input.so x400_kwin_hz.so x400_wlr_rgba.so drm_filter_virtual.so libv4l2_msm_vidc.so session-inner.sh cpu-sample.sh; do
+for f in capture wlhost inputd keys pend oneos-privd oneos-privc x400_kwin_input.so x400_kwin_hz.so x400_wlr_rgba.so drm_filter_virtual.so libv4l2_msm_vidc.so session-inner.sh cpu-sample.sh; do
     [ -f "$LSTAGE/$f" ] || continue
     : > "$R/tmp/$f"; $BB mount --bind "$LSTAGE/$f" "$R/tmp/$f"
 done

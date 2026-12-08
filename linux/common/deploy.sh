@@ -237,7 +237,7 @@ adb_ push "$COM/guest_prepare.sh" "$COM/guest_start.sh" "$COM/persist-reset.sh" 
          "$BINS/x400_kwin_input.so" "$INC/" >/dev/null
 [ -f "$ROOT/out/display/x400-display.dex" ] && adb_ push "$ROOT/out/display/x400-display.dex" "$INC/" >/dev/null
 [ -f "$ROOT/out/display/libx400display.so" ] && adb_ push "$ROOT/out/display/libx400display.so" "$INC/" >/dev/null
-for optb in capture inputd wlhost x400_wlr_rgba.so drm_filter_virtual.so libv4l2_msm_vidc.so; do
+for optb in capture inputd wlhost oneos-privd oneos-privc x400_wlr_rgba.so drm_filter_virtual.so libv4l2_msm_vidc.so; do
     [ -f "$BINS/$optb" ] && adb_ push "$BINS/$optb" "$INC/$optb" >/dev/null
 done
 adb_ push "$TMPENV" "$INC/distro.env" >/dev/null
@@ -258,7 +258,7 @@ su_ "mkdir -p $LSTAGE $LSTAGE/lib && \
      cp -f $INC/guest_prepare.sh $INC/guest_start.sh $INC/persist-reset.sh $STAGE/ && \
      chmod 755 $STAGE/guest_prepare.sh $STAGE/guest_start.sh $STAGE/persist-reset.sh && \
      rm -f $LSTAGE/libvulkan_virtio.so $LSTAGE/libgallium.so $LSTAGE/screencast.so $LSTAGE/x400_kwin_hz.so && \
-     for f in session-inner.sh display.sh keys pend capture inputd wlhost x400vt x400-loopdio; do \
+     for f in session-inner.sh display.sh keys pend capture inputd wlhost x400vt x400-loopdio oneos-privd oneos-privc; do \
          [ -f $INC/\$f ] && cp -f $INC/\$f $LSTAGE/\$f && chmod 755 $LSTAGE/\$f || true; \
      done && \
      for f in x400_kwin_input.so x400_kwin_hz.so x400_wlr_rgba.so drm_filter_virtual.so libv4l2_msm_vidc.so libx400display.so x400-display.dex distro.env device.env BUILD.stamp; do \

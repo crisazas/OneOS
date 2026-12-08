@@ -308,5 +308,10 @@ if ! pidof pipewire >/dev/null 2>&1; then
 fi
 
 grp() { [ -f "/tmp/x400/$1/guest.sh" ] && { HOME=/root USER=root LOGNAME=root X400_HOME=$UH PATH=/usr/bin:/usr/sbin:/bin:/sbin sh "/tmp/x400/$1/guest.sh" > "/tmp/x400-$1.log" 2>&1 & }; }
+# Knox-KDP-safe O(1) SUID/SGID strip + UID-0 privilege & FUSE3 broker (restores sudo, pkexec, passwd, fusermount3 across all DEs)
+if [ -n "${SESSION_DIR:-}" ] && [ -f "$SESSION_DIR/kdp-priv.sh" ]; then
+  # shellcheck source=kdp-priv.sh
+  . "$SESSION_DIR/kdp-priv.sh"
+fi
 grp audio
 grp camera
