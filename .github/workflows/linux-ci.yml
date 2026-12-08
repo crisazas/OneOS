@@ -31,7 +31,7 @@ jobs:
       - name: Install shellcheck and aarch64 cross-compiler
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends shellcheck gcc-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends shellcheck gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 
       - name: POSIX sh -n syntax check across linux/ and devices/
         run: |
