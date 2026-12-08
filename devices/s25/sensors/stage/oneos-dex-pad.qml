@@ -1,5 +1,5 @@
-// OneOS Linux (Galaxy S25): DeX Touchpad, Keyboard & External Display Controller
-// Clean high-contrast AMOLED UI (100% legible in both Dark & Light Plasma themes, zero theme clash)
+// OneOS Linux (Galaxy S25): Native libinput DeX Touchpad, Keyboard & External Display Controller
+// Zero fake QML trackpad: tapping the touchpad immediately enters 1:1 kernel uinput -> KWin libinput mode!
 import QtQuick
 import QtQuick.Controls as Controls
 import QtQuick.Layouts
@@ -16,19 +16,17 @@ Controls.ApplicationWindow {
 
     property bool dpConnected: false
     property string dpMode: ""
+    property string dpScale: ""
     property bool internalOff: false
     property bool dexGrab: false
     property string jumpDir: "D"
-    property bool jumpedOnce: false
     property bool showDisplayPanel: false
     property bool showKeyboard: false
-    property real sensitivity: 2.3
     property string statusMsg: ""
     property bool statusWarn: false
 
     visibility: (internalOff || dexGrab) ? Window.FullScreen : Window.AutomaticVisibility
 
-    // Reusable high-contrast dark-safe pill button (never inherits illegible Breeze dark-on-dark colors)
     component PadBtn: Rectangle {
         id: btn
         property string label: ""
@@ -37,8 +35,6 @@ Controls.ApplicationWindow {
         property bool danger: false
         property bool btnEnabled: true
         signal clicked()
-        signal pressedDown()
-        signal releasedUp()
 
         implicitHeight: 42
         radius: 10
@@ -69,8 +65,6 @@ Controls.ApplicationWindow {
             anchors.fill: parent
             enabled: btn.btnEnabled
             onClicked: btn.clicked()
-            onPressed: btn.pressedDown()
-            onReleased: btn.releasedUp()
         }
     }
 
@@ -79,12 +73,7 @@ Controls.ApplicationWindow {
         url: "ws://127.0.0.1:47471"
         active: true
         onStatusChanged: {
-            if (ws.status === WebSocket.Open) {
-                if (win.dpConnected && !win.jumpedOnce) {
-                    win.jumpedOnce = true;
-                    win.sendPad("JUMP " + win.jumpDir);
-                }
-            } else if (ws.status === WebSocket.Error || ws.status === WebSocket.Closed) {
+            if (ws.status === WebSocket.Error || ws.status === WebSocket.Closed) {
                 reconnectTimer.restart();
             }
         }
@@ -99,6 +88,15 @@ Controls.ApplicationWindow {
 
     function sendPad(msg) {
         if (ws.status === WebSocket.Open) ws.sendTextMessage(msg);
+    }
+
+    function enterNativeTouchpad() {
+        if (ws.status !== WebSocket.Open) {
+            toast("Conectando servicio touchpad...", true);
+            return;
+        }
+        sendPad("GRAB 1");
+        win.dexGrab = true;
     }
 
     function toast(msg, isWarn) {
@@ -116,17 +114,12 @@ Controls.ApplicationWindow {
             if (sourceName.indexOf("status") !== -1) {
                 try {
                     var j = JSON.parse(out);
-                    var wasConn = win.dpConnected;
                     win.dpConnected = !!j.connected;
                     win.dpMode = j.mode || "";
+                    win.dpScale = j.scale || "";
                     win.internalOff = !!j.internal_off;
                     win.dexGrab = !!j.dex_grab;
                     if (j.side === "L" || j.side === "R" || j.side === "D") win.jumpDir = j.side;
-                    if (win.dpConnected && (!wasConn || !win.jumpedOnce) && ws.status === WebSocket.Open) {
-                        win.jumpedOnce = true;
-                        win.sendPad("JUMP " + win.jumpDir);
-                    }
-                    if (!win.dpConnected) win.jumpedOnce = false;
                 } catch (e) {}
             } else if (out === "ok") {
                 win.toast("Configuración aplicada", false);
@@ -144,7 +137,7 @@ Controls.ApplicationWindow {
 
     Component.onCompleted: pollDisplay()
 
-    // Fullscreen Pure #000000 AMOLED Blackout overlay (0.000 nit pixels OFF, NEVER disables DSI-1 DRM!)
+    // 1. Fullscreen Pure #000000 AMOLED Blackout overlay (0.000 nit pixels OFF, NEVER disables DSI-1 DRM!)
     Rectangle {
         anchors.fill: parent
         z: 999
@@ -152,7 +145,7 @@ Controls.ApplicationWindow {
         color: "#000000"
     }
 
-    // Fullscreen Raw EVIOCGRAB Trackpad Mode overlay (bottom 10% matches oneos-hwd.c raw bar)
+    // 2. Fullscreen Native libinput Multitouch Touchpad Mode (100% handled by KWin's libinput driver!)
     Rectangle {
         anchors.fill: parent
         z: 500
@@ -172,22 +165,16 @@ Controls.ApplicationWindow {
                 Text { anchors.centerIn: parent; text: "🖱"; font.pixelSize: 26 }
             }
             Text {
-                text: "Touchpad nativo libinput activo"
+                text: "Touchpad nativo libinput"
                 color: "#f8fafc"
                 font.pixelSize: 18; font.bold: true
                 anchors.horizontalCenter: parent.horizontalCenter
             }
             Text {
-                text: "Gestos nativos de portátil en el monitor"
-                color: "#60a5fa"
-                font.pixelSize: 13; font.bold: true
-                anchors.horizontalCenter: parent.horizontalCenter
-            }
-            Text {
-                text: "1 dedo: mover · toque: clic izq.\nDoble toque sin soltar: arrastrar\n2 dedos: scroll suave · toque: clic der.\nBotón Power o \"✕ Salir\" abajo para volver"
+                text: "1 dedo: mover · toque: clic izq.\nDoble toque sin soltar: arrastrar\n2 dedos: scroll suave · toque: clic der.\nMantén \"Clic Izq.\" + mueve otro dedo: arrastrar\nPower o \"✕ Salir\" abajo para volver"
                 color: "#94a3b8"
                 font.pixelSize: 12
-                lineHeight: 1.35
+                lineHeight: 1.4
                 horizontalAlignment: Text.AlignHCenter
                 anchors.horizontalCenter: parent.horizontalCenter
             }
@@ -218,13 +205,13 @@ Controls.ApplicationWindow {
         }
     }
 
-    // Main Clean Portrait Layout
+    // 3. Clean Main Control Layout (ZERO fake QML touchpad — tapping the pad launches native libinput directly!)
     ColumnLayout {
         anchors.fill: parent
         visible: !win.internalOff && !win.dexGrab
         spacing: 0
 
-        // 1. Clean Top Header + Always-Visible Primary Action Row
+        // Top Header + Monitor Config
         Rectangle {
             Layout.fillWidth: true
             implicitHeight: headerCol.implicitHeight + 20
@@ -236,7 +223,6 @@ Controls.ApplicationWindow {
                 anchors.margins: 10
                 spacing: 10
 
-                // Status row
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 8
@@ -249,7 +235,7 @@ Controls.ApplicationWindow {
                         Layout.fillWidth: true
                         spacing: 1
                         Text {
-                            text: win.dpConnected ? "Monitor externo (DP-1)" : "Sin monitor externo"
+                            text: win.dpConnected ? "Monitor externo (DeX)" : "Sin monitor externo"
                             color: "#f8fafc"
                             font.pixelSize: 14; font.bold: true
                             elide: Text.ElideRight
@@ -257,7 +243,7 @@ Controls.ApplicationWindow {
                         }
                         Text {
                             text: win.dpConnected
-                                  ? (win.dpMode ? win.dpMode + " · Listo" : "DisplayPort conectado")
+                                  ? (win.dpMode + (win.dpScale ? " · Escala " + win.dpScale + "×" : " · KDE Plasma Desktop"))
                                   : "Conecta un cable USB-C a HDMI/DP"
                             color: "#94a3b8"
                             font.pixelSize: 11
@@ -266,43 +252,11 @@ Controls.ApplicationWindow {
                         }
                     }
                     PadBtn {
-                        label: win.showDisplayPanel ? "Pantalla ▲" : "Pantalla ▾"
+                        label: win.showDisplayPanel ? "Monitor ▲" : "Monitor ▾"
                         implicitWidth: 96
                         implicitHeight: 34
                         active: win.showDisplayPanel
                         onClicked: win.showDisplayPanel = !win.showDisplayPanel
-                    }
-                }
-
-                // Always-visible 2-button primary actions: Activar Touchpad + Apagar pantalla
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 8
-
-                    PadBtn {
-                        label: "Activar Touchpad"
-                        primary: true
-                        btnEnabled: ws.status === WebSocket.Open
-                        Layout.fillWidth: true
-                        implicitHeight: 44
-                        onClicked: {
-                            win.sendPad("SENS " + win.sensitivity.toFixed(2));
-                            win.sendPad("GRAB 1");
-                            win.dexGrab = true;
-                        }
-                    }
-                    PadBtn {
-                        label: "Apagar pantalla"
-                        Layout.fillWidth: true
-                        implicitHeight: 44
-                        onClicked: {
-                            if (!win.dpConnected) {
-                                win.toast("Conecta un monitor externo primero", true);
-                                return;
-                            }
-                            win.runDisp("dex-only");
-                            win.internalOff = true;
-                        }
                     }
                 }
 
@@ -322,270 +276,94 @@ Controls.ApplicationWindow {
                         anchors.margins: 8
                         spacing: 8
 
-                        PadBtn {
-                            label: "Reiniciar escritorio DeX (Monitor)"
+                        RowLayout {
                             Layout.fillWidth: true
-                            implicitHeight: 38
-                            onClicked: {
-                                win.runDisp("dex-restart");
-                            }
+                            spacing: 5
+                            Text { text: "Escala:"; color: "#cbd5e1"; font.pixelSize: 12; font.bold: true }
+                            PadBtn { label: "1×"; Layout.fillWidth: true; implicitHeight: 34; active: win.dpScale === "1"; onClicked: win.runDisp("scale 1") }
+                            PadBtn { label: "1.25×"; Layout.fillWidth: true; implicitHeight: 34; active: win.dpScale === "1.25"; onClicked: win.runDisp("scale 1.25") }
+                            PadBtn { label: "1.5×"; Layout.fillWidth: true; implicitHeight: 34; active: win.dpScale === "1.5"; onClicked: win.runDisp("scale 1.5") }
+                            PadBtn { label: "2×"; Layout.fillWidth: true; implicitHeight: 34; active: win.dpScale === "2"; onClicked: win.runDisp("scale 2") }
                         }
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 6
                             PadBtn {
-                                label: "Monitor →"
+                                label: "Reiniciar escritorio DeX"
                                 Layout.fillWidth: true; implicitHeight: 36
-                                onClicked: { win.jumpDir = "R"; win.runDisp("extend-right"); win.sendPad("JUMP R"); }
+                                onClicked: win.runDisp("dex-restart")
                             }
                             PadBtn {
-                                label: "← Monitor"
-                                Layout.fillWidth: true; implicitHeight: 36
-                                onClicked: { win.jumpDir = "L"; win.runDisp("extend-left"); win.sendPad("JUMP L"); }
-                            }
-                        }
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: 5
-                            Text { text: "Escala:"; color: "#cbd5e1"; font.pixelSize: 12; font.bold: true }
-                            PadBtn { label: "1×"; Layout.fillWidth: true; implicitHeight: 34; onClicked: win.runDisp("scale 1") }
-                            PadBtn { label: "1.25×"; Layout.fillWidth: true; implicitHeight: 34; onClicked: win.runDisp("scale 1.25") }
-                            PadBtn { label: "1.5×"; Layout.fillWidth: true; implicitHeight: 34; onClicked: win.runDisp("scale 1.5") }
-                            PadBtn { label: "2×"; Layout.fillWidth: true; implicitHeight: 34; onClicked: win.runDisp("scale 2") }
-                        }
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: 8
-                            Text { text: "Velocidad"; color: "#cbd5e1"; font.pixelSize: 12 }
-                            Controls.Slider {
-                                from: 0.8; to: 4.5; value: win.sensitivity
-                                Layout.fillWidth: true
-                                onMoved: {
-                                    win.sensitivity = value;
-                                    win.sendPad("SENS " + value.toFixed(2));
-                                }
-                            }
-                            PadBtn {
-                                label: "Más"
-                                implicitWidth: 56; implicitHeight: 34
+                                label: "Ajustes"
+                                implicitWidth: 74; implicitHeight: 36
                                 onClicked: win.runDisp("open-kcm")
                             }
                         }
                     }
                 }
 
-                // Feedback toast
                 Text {
                     visible: win.statusMsg.length > 0
                     text: win.statusMsg
                     color: win.statusWarn ? "#fbbf24" : "#4ade80"
-                    font.pixelSize: 12
-                    font.bold: true
+                    font.pixelSize: 12; font.bold: true
                     Layout.fillWidth: true
                 }
             }
         }
 
-        // Subtle divider
         Rectangle { Layout.fillWidth: true; height: 1; color: "#1e293b" }
 
-        // 2. Spacious Touchpad Area
+        // Big Single-Tap Launch Surface -> Immediately Enters Native libinput Touchpad!
         Rectangle {
-            id: padSurface
+            id: padLaunch
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.margins: 10
-            radius: 14
-            color: mpta.tapDragging ? "#172554" : "#0f172a"
-            border.color: ws.status === WebSocket.Open
-                          ? (mpta.tapDragging ? "#3b82f6" : "#1e293b")
-                          : "#dc2626"
-            border.width: mpta.tapDragging ? 2 : 1
+            Layout.margins: 12
+            radius: 16
+            color: launchMa.pressed ? "#172554" : "#0f172a"
+            border.color: ws.status === WebSocket.Open ? "#2563eb" : "#dc2626"
+            border.width: 2
 
             Column {
                 anchors.centerIn: parent
-                spacing: 8
+                spacing: 12
                 width: parent.width - 32
 
-                Text {
-                    text: ws.status === WebSocket.Open
-                          ? "Área de Touchpad"
-                          : "Conectando servicio touchpad..."
-                    color: "#e2e8f0"
-                    font.pixelSize: 15; font.bold: true
+                Rectangle {
+                    width: 68; height: 68; radius: 34
+                    color: "#1e3a8a"; border.color: "#60a5fa"; border.width: 2
                     anchors.horizontalCenter: parent.horizontalCenter
+                    Text { anchors.centerIn: parent; text: "🖱"; font.pixelSize: 30 }
                 }
                 Text {
-                    text: "Pulsa \"Activar Touchpad\" arriba para\nmantener el cursor 100% visible en el monitor.\n\nAl apagar pantalla, pulsa el botón Power\npara volver a encenderla."
-                    color: "#94a3b8"
-                    font.pixelSize: 12
-                    lineHeight: 1.35
+                    text: ws.status === WebSocket.Open ? "Toca aquí para usar el Touchpad" : "Conectando servicio..."
+                    color: "#f8fafc"
+                    font.pixelSize: 16; font.bold: true
                     horizontalAlignment: Text.AlignHCenter
                     anchors.horizontalCenter: parent.horizontalCenter
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                }
+                Text {
+                    text: "Usa el driver nativo libinput de Linux:\n• 1 dedo: mover · toque: clic izq.\n• Doble toque sin soltar: arrastrar\n• 2 dedos: scroll suave · toque: clic der.\n• Clic Izq. abajo + otro dedo: arrastrar"
+                    color: "#94a3b8"
+                    font.pixelSize: 12
+                    lineHeight: 1.45
+                    horizontalAlignment: Text.AlignHCenter
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: parent.width
                 }
             }
 
-            Rectangle {
-                visible: mpta.activeTouch
-                x: mpta.visX - 14
-                y: mpta.visY - 14
-                width: 28; height: 28; radius: 14
-                color: mpta.tapDragging ? "#663b82f6" : "#33ffffff"
-                border.color: "#93c5fd"
-                border.width: 1
-            }
-
-            Timer {
-                id: singleTapTimer
-                interval: 210
-                repeat: false
-                onTriggered: {
-                    if (mpta.pendingTap) {
-                        mpta.pendingTap = false;
-                        win.sendPad("C 1");
-                    }
-                }
-            }
-
-            MultiPointTouchArea {
-                id: mpta
+            MouseArea {
+                id: launchMa
                 anchors.fill: parent
-                mouseEnabled: false
-                maximumTouchPoints: 3
-
-                property var activeMap: ({})
-                property int activeCount: 0
-                property int primaryId: -1
-                property real lastX: 0
-                property real lastY: 0
-                property real startX: 0
-                property real startY: 0
-                property real visX: 0
-                property real visY: 0
-                property bool activeTouch: false
-                property real scrollAccY: 0
-                property real scrollAccX: 0
-                property real fracX: 0
-                property real fracY: 0
-                property double pressTime: 0
-                property int maxPts: 0
-                property bool moved: false
-                property bool pendingTap: false
-                property bool tapDragging: false
-
-                function countKeys(obj) {
-                    var n = 0;
-                    for (var k in obj) { if (obj.hasOwnProperty(k)) n++; }
-                    return n;
-                }
-                function firstId(obj) {
-                    for (var k in obj) { if (obj.hasOwnProperty(k)) return Number(k); }
-                    return -1;
-                }
-
-                onPressed: (pts) => {
-                    if (!pts || pts.length === 0) return;
-                    var now = Date.now();
-                    for (var i = 0; i < pts.length; i++) {
-                        activeMap[pts[i].pointId] = { x: pts[i].x, y: pts[i].y };
-                    }
-                    activeCount = countKeys(activeMap);
-                    activeTouch = true;
-                    if (primaryId === -1) {
-                        var p0 = pts[0];
-                        primaryId = p0.pointId;
-                        lastX = startX = visX = p0.x;
-                        lastY = startY = visY = p0.y;
-                        pressTime = now;
-                        moved = false;
-                        maxPts = activeCount;
-                        scrollAccY = scrollAccX = fracX = fracY = 0;
-                        if (pendingTap && maxPts === 1) {
-                            singleTapTimer.stop();
-                            pendingTap = false;
-                            tapDragging = true;
-                            win.sendPad("B 1 1");
-                        }
-                    } else {
-                        if (activeCount > maxPts) maxPts = activeCount;
-                        var cur = activeMap[primaryId];
-                        if (cur) { lastX = cur.x; lastY = cur.y; }
-                    }
-                }
-
-                onUpdated: (pts) => {
-                    if (!pts || pts.length === 0) return;
-                    for (var i = 0; i < pts.length; i++) {
-                        activeMap[pts[i].pointId] = { x: pts[i].x, y: pts[i].y };
-                    }
-                    activeCount = countKeys(activeMap);
-                    if (activeCount === 0) return;
-                    if (primaryId === -1 || !activeMap.hasOwnProperty(primaryId)) {
-                        primaryId = firstId(activeMap);
-                        var np = activeMap[primaryId];
-                        if (!np) return;
-                        lastX = np.x; lastY = np.y;
-                    }
-                    var p = activeMap[primaryId];
-                    if (!p) return;
-                    visX = p.x; visY = p.y;
-                    var dx = p.x - lastX, dy = p.y - lastY;
-                    lastX = p.x; lastY = p.y;
-                    if (dx === 0 && dy === 0) return;
-
-                    if (activeCount >= 2) {
-                        if (activeCount > maxPts) maxPts = activeCount;
-                        if (Math.abs(dx) > 1.5 || Math.abs(dy) > 1.5) moved = true;
-                        scrollAccY += dy; scrollAccX += dx;
-                        var sy = 0, sx = 0;
-                        if (Math.abs(scrollAccY) >= 16) { sy = Math.trunc(scrollAccY / 16); scrollAccY -= sy * 16; }
-                        if (Math.abs(scrollAccX) >= 22) { sx = Math.trunc(scrollAccX / 22); scrollAccX -= sx * 22; }
-                        if (sy !== 0 || sx !== 0) win.sendPad("W " + sy + " " + (-sx));
-                        return;
-                    }
-                    if (Math.abs(p.x - startX) > 5 || Math.abs(p.y - startY) > 5) moved = true;
-                    var spd = Math.sqrt(dx * dx + dy * dy);
-                    var gain = win.sensitivity * (1.0 + Math.min(spd / 20.0, 1.8));
-                    fracX += dx * gain; fracY += dy * gain;
-                    var ix = Math.trunc(fracX), iy = Math.trunc(fracY);
-                    fracX -= ix; fracY -= iy;
-                    if (ix !== 0 || iy !== 0) win.sendPad("M " + ix + " " + iy);
-                }
-
-                onReleased: (pts) => {
-                    if (pts) { for (var i = 0; i < pts.length; i++) delete activeMap[pts[i].pointId]; }
-                    activeCount = countKeys(activeMap);
-                    if (activeCount > 0) {
-                        if (!activeMap.hasOwnProperty(primaryId)) {
-                            primaryId = firstId(activeMap);
-                            var np = activeMap[primaryId];
-                            if (np) { lastX = np.x; lastY = np.y; }
-                        }
-                        return;
-                    }
-                    activeMap = ({}); activeTouch = false; primaryId = -1;
-                    var dt = Date.now() - pressTime;
-                    if (tapDragging) {
-                        tapDragging = false;
-                        win.sendPad("B 1 0");
-                        if (!moved && dt < 220) win.sendPad("C 1");
-                    } else if (!moved && dt < 260) {
-                        if (maxPts >= 3) win.sendPad("C 3");
-                        else if (maxPts === 2) win.sendPad("C 2");
-                        else { pendingTap = true; singleTapTimer.restart(); }
-                    }
-                    maxPts = 0; moved = false;
-                }
-
-                onCanceled: (pts) => {
-                    activeMap = ({}); activeCount = 0; activeTouch = false; primaryId = -1;
-                    if (tapDragging) { tapDragging = false; win.sendPad("B 1 0"); }
-                    maxPts = 0; moved = false;
-                }
+                onClicked: win.enterNativeTouchpad()
             }
         }
 
-        // 3. Collapsible On-Screen Keyboard Bar (high contrast dark input)
+        // Collapsible On-Screen Keyboard Bar
         Rectangle {
             Layout.fillWidth: true
             visible: win.showKeyboard
@@ -633,7 +411,7 @@ Controls.ApplicationWindow {
 
                             Text {
                                 anchors.fill: parent
-                                verticalAlignment: Text.AlignVCenter
+                                verticalAlignment: TextInput.AlignVCenter
                                 text: "Escribe aquí para enviar al monitor..."
                                 color: "#64748b"
                                 font.pixelSize: 12
@@ -665,7 +443,7 @@ Controls.ApplicationWindow {
             }
         }
 
-        // 4. Clean Bottom Tactile Bar
+        // Clean 2-Button Bottom Utility Bar
         Rectangle {
             Layout.fillWidth: true
             implicitHeight: 58
@@ -674,28 +452,28 @@ Controls.ApplicationWindow {
             RowLayout {
                 anchors.fill: parent
                 anchors.margins: 8
-                spacing: 6
+                spacing: 8
 
-                PadBtn {
-                    label: "Clic Izq."
-                    Layout.fillWidth: true; Layout.fillHeight: true
-                    onPressedDown: win.sendPad("B 1 1")
-                    onReleasedUp: win.sendPad("B 1 0")
-                }
                 PadBtn {
                     label: "Teclado"
                     active: win.showKeyboard
-                    implicitWidth: 92; Layout.fillHeight: true
+                    Layout.fillWidth: true; Layout.fillHeight: true
                     onClicked: {
                         win.showKeyboard = !win.showKeyboard;
                         if (win.showKeyboard) kbdInput.forceActiveFocus();
                     }
                 }
                 PadBtn {
-                    label: "Clic Der."
+                    label: "Apagar pantalla"
                     Layout.fillWidth: true; Layout.fillHeight: true
-                    onPressedDown: win.sendPad("B 2 1")
-                    onReleasedUp: win.sendPad("B 2 0")
+                    onClicked: {
+                        if (!win.dpConnected) {
+                            win.toast("Conecta un monitor externo primero", true);
+                            return;
+                        }
+                        win.runDisp("dex-only");
+                        win.internalOff = true;
+                    }
                 }
             }
         }

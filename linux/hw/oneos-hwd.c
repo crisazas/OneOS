@@ -786,6 +786,9 @@ static void run_kscreen_args(const char *const *args, int timeout_ms) {
         argv[k++] = "--regid=12000";
         argv[k++] = "--init-groups";
         argv[k++] = "env";
+        argv[k++] = "-i";
+        argv[k++] = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+        argv[k++] = "TMPDIR=/tmp";
         argv[k++] = "HOME=/home/x400";
         argv[k++] = "USER=x400";
         argv[k++] = "XDG_RUNTIME_DIR=/run/user/12000";
@@ -923,7 +926,10 @@ static void spawn_user_bg(const char *bin, const char *arg1) {
             if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); close(dn); }
             const char *argv[] = {
                 "setpriv", "--reuid=12000", "--regid=12000", "--init-groups",
-                "env", "HOME=/home/x400", "USER=x400", "XDG_RUNTIME_DIR=/run/user/12000",
+                "env", "-i",
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "TMPDIR=/tmp", "HOME=/home/x400", "USER=x400",
+                "XDG_RUNTIME_DIR=/run/user/12000",
                 "QT_QPA_PLATFORM=wayland", "WAYLAND_DISPLAY=wayland-x400",
                 "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/12000/bus",
                 bin, arg1, NULL
@@ -1865,6 +1871,11 @@ static void uinput_chmod_and_uevent(const char *dev_name) {
                 chmod(dp, 0666);
                 usleep(20000);
                 write_small_file(up, "add\n");
+                // Second pass after 180ms defeats Android ueventd resetting /dev/input/eventN back to 0660
+                usleep(180000);
+                chmod(dp, 0666);
+                usleep(20000);
+                write_small_file(up, "add\n");
                 hwlog("dex-pad: '%s' ready at %s (0666 + uevent add)", dev_name, dp);
                 return;
             }
@@ -1917,9 +1928,10 @@ static bool uinput_touchpad_ensure_open(int max_x, int max_y) {
     }
     if (max_x < 100) max_x = 4095;
     if (max_y < 100) max_y = 4095;
-    // Galaxy S25 active digitizer dimensions: ~65 mm x 142 mm -> accurate units/mm so libinput physics are exact!
-    int res_x = max_x / 65;  if (res_x < 1) res_x = 1;
-    int res_y = max_y / 142; if (res_y < 1) res_y = 1;
+    // Map to a comfortable laptop-sized virtual touchpad (~100 mm x 145 mm) so 1 swipe glides smoothly
+    // across a 1440p/4K monitor while keeping pinpoint slow-speed control!
+    int res_x = max_x / 100; if (res_x < 1) res_x = 1;
+    int res_y = max_y / 145; if (res_y < 1) res_y = 1;
 
     ioctl(fd, UI_SET_EVBIT, EV_KEY);
     ioctl(fd, UI_SET_KEYBIT, BTN_LEFT);
@@ -1939,9 +1951,9 @@ static bool uinput_touchpad_ensure_open(int max_x, int max_y) {
     ioctl(fd, UI_SET_ABSBIT, ABS_MT_POSITION_X);
     ioctl(fd, UI_SET_ABSBIT, ABS_MT_POSITION_Y);
 
-    // INPUT_PROP_POINTER (NOT DIRECT!) + BUTTONPAD tells libinput this is a real multitouch laptop touchpad!
+    // INPUT_PROP_POINTER (NOT DIRECT and NOT BUTTONPAD!) tells libinput this is a classic
+    // multitouch touchpad with dedicated buttons: 100% of the surface tracks & taps with zero dead zone!
     ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_POINTER);
-    ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_BUTTONPAD);
 
     struct uinput_abs_setup abs_cfg;
     memset(&abs_cfg, 0, sizeof(abs_cfg));
@@ -2232,12 +2244,6 @@ static void handle_ws_client(int cfd) {
     }
 }
 
-static uint64_t now_ms_mono(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
-}
-
 static int open_sec_touchscreen(int *max_x, int *max_y) {
     *max_x = 4095;
     *max_y = 4095;
@@ -2302,16 +2308,20 @@ static void *dex_raw_trackpad_thread(void *arg) {
         pthread_mutex_unlock(&g_uinput_mu);
 
         // 1:1 Multitouch Protocol B pass-through to KWin's native libinput touchpad driver!
-        // ZERO custom gesture math: libinput natively handles acceleration, tap-to-click,
-        // double-tap-and-drag, 2-finger smooth scrolling, 2-finger right-click, 3-finger middle-click!
-        struct { bool active; int tid; int x, y; } sl[10], prev[10];
+        // - Assigns clean monotonic tracking IDs (1..32767) so ABS_MT_TRACKING_ID is always valid.
+        // - Bottom 10% [Clic Izq. | Salir | Clic Der.] tracks its own btn_slot independently,
+        //   so holding Clic Izq. with thumb while dragging with another finger ALSO works natively!
+        // - 100% of upper 90% goes straight to libinput (native tap, double-tap-and-drag, 2-finger scroll!).
+        struct { bool active; int raw_tid; int my_tid; int x, y; } sl[10], prev[10];
         memset(sl, 0, sizeof(sl));
         memset(prev, 0, sizeof(prev));
-        for (int k = 0; k < 10; k++) { sl[k].tid = -1; prev[k].tid = -1; }
+        for (int k = 0; k < 10; k++) { sl[k].raw_tid = -1; sl[k].my_tid = -1; prev[k].raw_tid = -1; prev[k].my_tid = -1; }
         int cur_slot = 0;
-        int prev_cnt = 0;
-        int held_zone_btn = 0; // 1=left, 2=right, 9=exit zone
-        int bar_y = (max_y * 90) / 100; // bottom 10% = [Izq. | Salir | Der.]
+        int next_tid = 1;
+        int prev_pad_cnt = 0;
+        int btn_slot = -1;      // which MT slot owns the bottom tactile bar
+        int held_zone_btn = 0;  // 1=left, 2=right, 9=exit zone
+        int bar_y = (max_y * 90) / 100;
 
         while (!g_stop && atomic_load(&g_dex_grab_want)) {
             struct pollfd pf = { .fd = tfd, .events = POLLIN };
@@ -2327,88 +2337,123 @@ static void *dex_raw_trackpad_thread(void *arg) {
                     if (e->code == ABS_MT_SLOT) {
                         if (e->value >= 0 && e->value < 10) cur_slot = e->value;
                     } else if (e->code == ABS_MT_TRACKING_ID) {
-                        sl[cur_slot].tid = e->value;
-                        sl[cur_slot].active = (e->value >= 0);
+                        sl[cur_slot].raw_tid = e->value;
+                        if (e->value >= 0) {
+                            if (!sl[cur_slot].active) {
+                                sl[cur_slot].my_tid = next_tid;
+                                next_tid = (next_tid % 32000) + 1;
+                            }
+                            sl[cur_slot].active = true;
+                        } else {
+                            sl[cur_slot].active = false;
+                            sl[cur_slot].my_tid = -1;
+                        }
                     } else if (e->code == ABS_MT_POSITION_X) {
                         sl[cur_slot].x = e->value;
                     } else if (e->code == ABS_MT_POSITION_Y) {
                         sl[cur_slot].y = e->value;
                     }
                 } else if (e->type == EV_SYN && e->code == SYN_REPORT) {
-                    int cnt = 0, first_s = -1;
-                    for (int k = 0; k < 10; k++) {
-                        if (sl[k].active) { cnt++; if (first_s < 0) first_s = k; }
-                    }
-
-                    // Bottom 10% zone [Clic Izq. | Salir | Clic Der.] when starting fresh touch
-                    if (prev_cnt == 0 && cnt == 1 && sl[first_s].y > bar_y) {
-                        if (sl[first_s].x < max_x / 3) {
-                            held_zone_btn = 1;
-                            pthread_mutex_lock(&g_uinput_mu);
-                            tpad_emit(EV_KEY, BTN_LEFT, 1);
-                            tpad_emit(EV_SYN, SYN_REPORT, 0);
-                            pthread_mutex_unlock(&g_uinput_mu);
-                        } else if (sl[first_s].x > (max_x * 2) / 3) {
-                            held_zone_btn = 2;
-                            pthread_mutex_lock(&g_uinput_mu);
-                            tpad_emit(EV_KEY, BTN_RIGHT, 1);
-                            tpad_emit(EV_SYN, SYN_REPORT, 0);
-                            pthread_mutex_unlock(&g_uinput_mu);
-                        } else {
-                            held_zone_btn = 9;
-                        }
-                        prev_cnt = cnt;
-                        continue;
-                    }
-                    if (held_zone_btn) {
-                        if (cnt == 0) {
-                            if (held_zone_btn == 1 || held_zone_btn == 2) {
-                                uint16_t code = (held_zone_btn == 2) ? BTN_RIGHT : BTN_LEFT;
-                                pthread_mutex_lock(&g_uinput_mu);
-                                tpad_emit(EV_KEY, code, 0);
-                                tpad_emit(EV_SYN, SYN_REPORT, 0);
-                                pthread_mutex_unlock(&g_uinput_mu);
-                            } else if (held_zone_btn == 9) {
-                                atomic_store(&g_dex_grab_want, false);
-                                write_small_file("/run/x400-hw/dex_grab", "0\n");
+                    // 1. Detect fresh press on bottom 10% tactile bar [Clic Izq. | Salir | Clic Der.]
+                    if (btn_slot < 0) {
+                        for (int k = 0; k < 10; k++) {
+                            if (sl[k].active && !prev[k].active && sl[k].y > bar_y) {
+                                btn_slot = k;
+                                if (sl[k].x < max_x / 3) {
+                                    held_zone_btn = 1;
+                                    pthread_mutex_lock(&g_uinput_mu);
+                                    tpad_emit(EV_KEY, BTN_LEFT, 1);
+                                    tpad_emit(EV_SYN, SYN_REPORT, 0);
+                                    pthread_mutex_unlock(&g_uinput_mu);
+                                } else if (sl[k].x > (max_x * 2) / 3) {
+                                    held_zone_btn = 2;
+                                    pthread_mutex_lock(&g_uinput_mu);
+                                    tpad_emit(EV_KEY, BTN_RIGHT, 1);
+                                    tpad_emit(EV_SYN, SYN_REPORT, 0);
+                                    pthread_mutex_unlock(&g_uinput_mu);
+                                } else {
+                                    held_zone_btn = 9;
+                                }
+                                break;
                             }
-                            held_zone_btn = 0;
                         }
-                        prev_cnt = cnt;
-                        continue;
+                    } else if (!sl[btn_slot].active) {
+                        // Bottom bar finger lifted -> release button or exit grab
+                        if (held_zone_btn == 1 || held_zone_btn == 2) {
+                            uint16_t code = (held_zone_btn == 2) ? BTN_RIGHT : BTN_LEFT;
+                            pthread_mutex_lock(&g_uinput_mu);
+                            tpad_emit(EV_KEY, code, 0);
+                            tpad_emit(EV_SYN, SYN_REPORT, 0);
+                            pthread_mutex_unlock(&g_uinput_mu);
+                        } else if (held_zone_btn == 9) {
+                            atomic_store(&g_dex_grab_want, false);
+                            write_small_file("/run/x400-hw/dex_grab", "0\n");
+                        }
+                        btn_slot = -1;
+                        held_zone_btn = 0;
                     }
 
-                    // Forward exact MT Protocol B state + single-touch + BTN_TOOL_* to libinput touchpad!
-                    pthread_mutex_lock(&g_uinput_mu);
+                    // 2. Forward all non-button touchpad slots 1:1 to libinput!
+                    int pad_cnt = 0, first_s = -1;
                     for (int k = 0; k < 10; k++) {
-                        bool ch_tid = (sl[k].tid != prev[k].tid);
+                        if (k == btn_slot) continue;
+                        if (sl[k].active) { pad_cnt++; if (first_s < 0) first_s = k; }
+                    }
+
+                    pthread_mutex_lock(&g_uinput_mu);
+                    bool any_emit = false;
+                    for (int k = 0; k < 10; k++) {
+                        if (k == btn_slot) {
+                            // Never leak the bottom-bar finger onto the touchpad surface
+                            if (prev[k].active) {
+                                tpad_emit(EV_ABS, ABS_MT_SLOT, k);
+                                tpad_emit(EV_ABS, ABS_MT_TRACKING_ID, -1);
+                                any_emit = true;
+                            }
+                            prev[k].active = false;
+                            prev[k].my_tid = -1;
+                            prev[k].raw_tid = -1;
+                            continue;
+                        }
+                        bool ch_tid = (sl[k].my_tid != prev[k].my_tid);
                         bool ch_x = sl[k].active && (ch_tid || sl[k].x != prev[k].x);
                         bool ch_y = sl[k].active && (ch_tid || sl[k].y != prev[k].y);
                         if (ch_tid || ch_x || ch_y) {
                             tpad_emit(EV_ABS, ABS_MT_SLOT, k);
-                            if (ch_tid) tpad_emit(EV_ABS, ABS_MT_TRACKING_ID, sl[k].tid);
+                            if (ch_tid) tpad_emit(EV_ABS, ABS_MT_TRACKING_ID, sl[k].my_tid);
                             if (ch_x)   tpad_emit(EV_ABS, ABS_MT_POSITION_X, sl[k].x);
                             if (ch_y)   tpad_emit(EV_ABS, ABS_MT_POSITION_Y, sl[k].y);
+                            any_emit = true;
                         }
                         prev[k] = sl[k];
                     }
-                    if (first_s >= 0) {
+                    if (first_s >= 0 && any_emit) {
                         tpad_emit(EV_ABS, ABS_X, sl[first_s].x);
                         tpad_emit(EV_ABS, ABS_Y, sl[first_s].y);
                     }
-                    if ((cnt > 0) != (prev_cnt > 0))
-                        tpad_emit(EV_KEY, BTN_TOUCH, cnt > 0 ? 1 : 0);
-                    if ((cnt == 1) != (prev_cnt == 1))
-                        tpad_emit(EV_KEY, BTN_TOOL_FINGER, cnt == 1 ? 1 : 0);
-                    if ((cnt == 2) != (prev_cnt == 2))
-                        tpad_emit(EV_KEY, BTN_TOOL_DOUBLETAP, cnt == 2 ? 1 : 0);
-                    if ((cnt == 3) != (prev_cnt == 3))
-                        tpad_emit(EV_KEY, BTN_TOOL_TRIPLETAP, cnt == 3 ? 1 : 0);
-                    if ((cnt >= 4) != (prev_cnt >= 4))
-                        tpad_emit(EV_KEY, BTN_TOOL_QUADTAP, cnt >= 4 ? 1 : 0);
-                    tpad_emit(EV_SYN, SYN_REPORT, 0);
+                    if ((pad_cnt > 0) != (prev_pad_cnt > 0)) {
+                        tpad_emit(EV_KEY, BTN_TOUCH, pad_cnt > 0 ? 1 : 0);
+                        any_emit = true;
+                    }
+                    if ((pad_cnt == 1) != (prev_pad_cnt == 1)) {
+                        tpad_emit(EV_KEY, BTN_TOOL_FINGER, pad_cnt == 1 ? 1 : 0);
+                        any_emit = true;
+                    }
+                    if ((pad_cnt == 2) != (prev_pad_cnt == 2)) {
+                        tpad_emit(EV_KEY, BTN_TOOL_DOUBLETAP, pad_cnt == 2 ? 1 : 0);
+                        any_emit = true;
+                    }
+                    if ((pad_cnt == 3) != (prev_pad_cnt == 3)) {
+                        tpad_emit(EV_KEY, BTN_TOOL_TRIPLETAP, pad_cnt == 3 ? 1 : 0);
+                        any_emit = true;
+                    }
+                    if ((pad_cnt >= 4) != (prev_pad_cnt >= 4)) {
+                        tpad_emit(EV_KEY, BTN_TOOL_QUADTAP, pad_cnt >= 4 ? 1 : 0);
+                        any_emit = true;
+                    }
+                    if (any_emit) tpad_emit(EV_SYN, SYN_REPORT, 0);
                     pthread_mutex_unlock(&g_uinput_mu);
-                    prev_cnt = cnt;
+                    prev_pad_cnt = pad_cnt;
                 }
             }
         }

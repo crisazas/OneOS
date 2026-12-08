@@ -2,8 +2,18 @@
 # OneOS Linux (Galaxy S25): True Isolated KDE Plasma Desktop (DeX) Session on External Monitor (DP-1).
 # Runs a fullscreen nested kwin_wayland (--wayland-display wayland-x400 --socket wayland-dex)
 # inside its OWN dbus-run-session hosting real KDE Plasma Desktop (plasmashell -p org.kde.plasma.desktop).
-# DSI-1 remains 100% untouched native Plasma Mobile; DP-1 gets a 100% independent desktop environment!
+# DSI-1 remains 100% untouched native Plasma Mobile; DP-1 gets a 100% independent HiDPI desktop!
 set -u
+
+# Sanitize Android host environment (prevents TMPDIR=/data/local/tmp & Android PATH from breaking Chrome/KDE apps!)
+unset ANDROID_ROOT ANDROID_DATA ANDROID_ASSETS ANDROID_STORAGE ANDROID_ART_ROOT ANDROID_I18N_ROOT \
+      ANDROID_TZDATA_ROOT BOOTCLASSPATH DEX2OATBOOTCLASSPATH SYSTEMSERVERCLASSPATH \
+      STANDALONE_SYSTEMSERVER_JARS EXTERNAL_STORAGE ASEC_MOUNTPOINT KNOX_STORAGE DOWNLOAD_CACHE
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export TMPDIR=/tmp
+export HOME=${HOME:-/home/x400}
+export USER=${USER:-x400}
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/12000}
 
 PIDFILE=/tmp/oneos-dex-session.pid
 LOG=/tmp/oneos-dex-session.log
@@ -12,7 +22,6 @@ stop_existing() {
   if [ -f "$PIDFILE" ]; then
     OLD=$(cat "$PIDFILE" 2>/dev/null || true)
     if [ -n "$OLD" ]; then
-      # Kill entire process group cleanly
       kill -TERM -- "-$OLD" 2>/dev/null || kill -TERM "$OLD" 2>/dev/null || true
       sleep 0.4
       kill -KILL -- "-$OLD" 2>/dev/null || kill -KILL "$OLD" 2>/dev/null || true
@@ -21,7 +30,7 @@ stop_existing() {
   fi
   pkill -TERM -f 'kwin_wayland.*--socket wayland-dex' 2>/dev/null || true
   pkill -TERM -f 'plasmashell -p org\.kde\.plasma\.desktop' 2>/dev/null || true
-  rm -f "${XDG_RUNTIME_DIR:-/run/user/12000}/wayland-dex" "${XDG_RUNTIME_DIR:-/run/user/12000}/wayland-dex.lock"
+  rm -f "$XDG_RUNTIME_DIR/wayland-dex" "$XDG_RUNTIME_DIR/wayland-dex.lock"
 }
 
 if [ "${1:-start}" = "stop" ]; then
@@ -38,27 +47,25 @@ if [ -f "$PIDFILE" ]; then
   stop_existing
 fi
 
-# Query DP-1 logical geometry from outer KWin (fallback 1920x1080)
-export HOME=${HOME:-/home/x400}
-export USER=${USER:-x400}
-export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/12000}
+# Query DP-1 logical geometry AND scale from outer KWin (fallback 1600x900 @ 1.5)
 OUTER_WD=${WAYLAND_DISPLAY:-wayland-x400}
+KS_OUT=$(WAYLAND_DISPLAY="$OUTER_WD" QT_QPA_PLATFORM=wayland kscreen-doctor -o 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g')
+GEOM=$(printf '%s\n' "$KS_OUT" | awk '$1 == "Output:" && $3 == "DP-1" {f=1; next} $1 == "Output:" {f=0} f && /Geometry:/ {print $3; exit}')
+DP_SCALE=$(printf '%s\n' "$KS_OUT" | awk '$1 == "Output:" && $3 == "DP-1" {f=1; next} $1 == "Output:" {f=0} f && /Scale:/ {print $2; exit}')
 
-GEOM=$(WAYLAND_DISPLAY="$OUTER_WD" QT_QPA_PLATFORM=wayland kscreen-doctor -o 2>/dev/null \
-  | sed 's/\x1b\[[0-9;]*m//g' \
-  | awk '$1 == "Output:" && $3 == "DP-1" {f=1; next} $1 == "Output:" {f=0} f && /Geometry:/ {print $3; exit}')
 DP_W=${GEOM%x*}
 DP_H=${GEOM#*x}
-case "$DP_W" in ''|*[!0-9]*) DP_W=1920 ;; esac
-case "$DP_H" in ''|*[!0-9]*) DP_H=1080 ;; esac
-[ "$DP_W" -lt 640 ] && DP_W=1920
-[ "$DP_H" -lt 480 ] && DP_H=1080
+case "$DP_W" in ''|*[!0-9]*) DP_W=1600 ;; esac
+case "$DP_H" in ''|*[!0-9]*) DP_H=900 ;; esac
+case "$DP_SCALE" in ''|*[!0-9.]*) DP_SCALE=1.25 ;; esac
+[ "$DP_W" -lt 640 ] && DP_W=1600
+[ "$DP_H" -lt 480 ] && DP_H=900
 
 echo "$$" > "$PIDFILE"
 exec > "$LOG" 2>&1
-echo "$(date +%T) oneos-dex-session: starting real KDE Plasma Desktop (${DP_W}x${DP_H}) nested on $OUTER_WD -> wayland-dex"
+echo "$(date +%T) oneos-dex-session: starting KDE Plasma Desktop (${DP_W}x${DP_H} @ ${DP_SCALE}x) nested on $OUTER_WD -> wayland-dex (TMPDIR=$TMPDIR)"
 
-# Pure Desktop environment (deliberately excludes ~/.config/plasma-mobile from XDG_CONFIG_DIRS!)
+# Pure Desktop environment (excludes ~/.config/plasma-mobile from XDG_CONFIG_DIRS!)
 export XDG_CONFIG_DIRS=/etc/xdg
 export XDG_DATA_DIRS=/usr/local/share:/usr/share
 export XDG_CURRENT_DESKTOP=KDE
@@ -92,9 +99,12 @@ fi
 # Run inside an isolated dbus-run-session so Plasma Desktop's org.kde.plasmashell & org.kde.KWin
 # NEVER collide with Plasma Mobile's session D-Bus on DSI-1!
 exec dbus-run-session -- /bin/sh -c '
+  export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  export TMPDIR=/tmp
   OUTER_WD="'"$OUTER_WD"'"
   DP_W="'"$DP_W"'"
   DP_H="'"$DP_H"'"
+  DP_SCALE="'"$DP_SCALE"'"
   VPU_SHIM="'"$VPU_SHIM"'"
   PIDFILE="'"$PIDFILE"'"
 
@@ -108,12 +118,12 @@ exec dbus-run-session -- /bin/sh -c '
 
   rm -f "$XDG_RUNTIME_DIR/wayland-dex" "$XDG_RUNTIME_DIR/wayland-dex.lock"
 
-  # Nested KWin Wayland compositor on DP-1 (Turnip Vulkan native, no mobile kwinrc;
+  # Nested KWin Wayland compositor on DP-1 (crisp HiDPI --scale matching outer DP-1;
   # outer convergentwindows pins it fullscreen strictly onto DP-1!)
   env -u QSG_RHI_BACKEND -u LD_PRELOAD \
     WAYLAND_DISPLAY="$OUTER_WD" \
     kwin_wayland --wayland-display "$OUTER_WD" --socket wayland-dex \
-    --xwayland --width "$DP_W" --height "$DP_H" --no-lockscreen \
+    --xwayland --width "$DP_W" --height "$DP_H" --scale "$DP_SCALE" --no-lockscreen \
     > /tmp/oneos-dex-kwin.log 2>&1 &
   KWIN_PID=$!
 
@@ -131,7 +141,7 @@ exec dbus-run-session -- /bin/sh -c '
   fi
 
   command -v dbus-update-activation-environment >/dev/null 2>&1 && \
-    dbus-update-activation-environment WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP KDE_FULL_SESSION KDE_SESSION_VERSION PLASMA_PLATFORM PLASMA_DEFAULT_SHELL QT_QUICK_CONTROLS_MOBILE QT_QUICK_CONTROLS_STYLE QT_QPA_PLATFORMTHEME QSG_RHI_BACKEND XDG_DATA_DIRS XDG_CONFIG_DIRS VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER MOZ_ENABLE_WAYLAND MOZ_USE_XINPUT2 MOZ_DISABLE_RDD_SANDBOX QTWEBENGINE_DISABLE_SANDBOX ELECTRON_DISABLE_SANDBOX ${VPU_SHIM:+LD_PRELOAD} 2>/dev/null || true
+    dbus-update-activation-environment PATH TMPDIR WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP KDE_FULL_SESSION KDE_SESSION_VERSION PLASMA_PLATFORM PLASMA_DEFAULT_SHELL QT_QUICK_CONTROLS_MOBILE QT_QUICK_CONTROLS_STYLE QT_QPA_PLATFORMTHEME QSG_RHI_BACKEND XDG_DATA_DIRS XDG_CONFIG_DIRS VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER MOZ_ENABLE_WAYLAND MOZ_USE_XINPUT2 MOZ_DISABLE_RDD_SANDBOX QTWEBENGINE_DISABLE_SANDBOX ELECTRON_DISABLE_SANDBOX ${VPU_SHIM:+LD_PRELOAD} 2>/dev/null || true
 
   # Lightweight desktop support daemons inside isolated D-Bus
   kded6 > /tmp/oneos-dex-kded.log 2>&1 &
@@ -150,6 +160,6 @@ exec dbus-run-session -- /bin/sh -c '
   ) &
   PLASMA_LOOP_PID=$!
 
-  echo "$(date +%T) oneos-dex-session: KDE Plasma Desktop live on wayland-dex (kwin=$KWIN_PID)"
+  echo "$(date +%T) oneos-dex-session: KDE Plasma Desktop live on wayland-dex (${DP_W}x${DP_H}@${DP_SCALE}x, kwin=$KWIN_PID)"
   wait "$KWIN_PID"
 '

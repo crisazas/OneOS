@@ -666,7 +666,7 @@ ip.set(tp, "TapDragLock", "false")
 ip.set(tp, "LmrTapButtonMap", "false")
 ip.set(tp, "NaturalScroll", "true")
 ip.set(tp, "ScrollMethod", "TwoFinger")
-ip.set(tp, "PointerAcceleration", "0.25")
+ip.set(tp, "PointerAcceleration", "0.45")
 with open(kci, "w") as f:
     ip.write(f, space_around_delimiters=False)
 KWINPY
@@ -873,6 +873,7 @@ SUBSYSTEM=="drm", ENV{ID_SEAT}="seat0"
 SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_SEAT}="seat0", IMPORT{builtin}="input_id"
 SUBSYSTEM=="input", ATTRS{name}=="sec_touchscreen", ENV{ID_SEAT}="seat0", ENV{ID_INPUT}="1", ENV{ID_INPUT_TOUCHSCREEN}="1", ENV{WL_OUTPUT}="DSI-1"
 SUBSYSTEM=="input", ATTRS{name}=="OneOS DeX Touchpad", ENV{ID_SEAT}="seat0", ENV{ID_INPUT}="1", ENV{ID_INPUT_TOUCHPAD}="1"
+SUBSYSTEM=="input", ENV{ID_INPUT_TOUCHSCREEN}=="1", ATTRS{name}!="sec_touchscreen", ENV{WL_OUTPUT}="DP-1"
 UDEVR
     /usr/lib/systemd/systemd-udevd --daemon > /tmp/udevd.log 2>&1 || true
     udevadm trigger --action=add --subsystem-match=drm --subsystem-match=input 2>/dev/null || true
