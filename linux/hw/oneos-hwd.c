@@ -9,6 +9,7 @@
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -17,7 +18,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <systemd/sd-bus.h>
 #include <time.h>
 #include <unistd.h>
@@ -357,6 +360,24 @@ static bool g_earpiece_active = false;
 static bool g_prox_near = false;
 static bool g_prox_blanked = false;
 
+static void set_wayland_dpms(bool on) {
+    pid_t p = fork();
+    if (p == 0) {
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); close(dn); }
+        execlp("setpriv", "setpriv", "--reuid=12000", "--regid=12000", "--init-groups",
+               "env", "HOME=/home/x400", "USER=x400", "XDG_RUNTIME_DIR=/run/user/12000",
+               "QT_QPA_PLATFORM=wayland", "WAYLAND_DISPLAY=wayland-x400",
+               "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/12000/bus",
+               "kscreen-doctor", "--dpms", on ? "on" : "off", (char *)NULL);
+        _exit(127);
+    }
+    if (p > 0) {
+        int st = 0;
+        waitpid(p, &st, 0);
+    }
+}
+
 static void sync_call_proximity(void) {
     char b[32] = "";
     int fd = open("/tmp/x400-audio-route", O_RDONLY | O_CLOEXEC);
@@ -374,6 +395,7 @@ static void sync_call_proximity(void) {
             g_prox_near = false;
             write_small_file("/run/x400-hw/prox_near", "0\n");
             if (g_prox_blanked) {
+                set_wayland_dpms(true);
                 hw_cmd("SCREEN_BLANK 0", rep, sizeof(rep), 1000);
                 g_prox_blanked = false;
             }
@@ -381,7 +403,14 @@ static void sync_call_proximity(void) {
         hwlog("earpiece call mode=%d (proximity %s)", ear ? 1 : 0, ear ? "armed" : "off");
     }
     if (g_earpiece_active && g_prox_near != g_prox_blanked) {
-        hw_cmd(g_prox_near ? "SCREEN_BLANK 1" : "SCREEN_BLANK 0", rep, sizeof(rep), 1000);
+        if (g_prox_near) {
+            // Grab touchscreen FIRST so ear touches cannot wake DPMS, then turn OLED panel off
+            hw_cmd("SCREEN_BLANK 1", rep, sizeof(rep), 1000);
+            set_wayland_dpms(false);
+        } else {
+            set_wayland_dpms(true);
+            hw_cmd("SCREEN_BLANK 0", rep, sizeof(rep), 1000);
+        }
         g_prox_blanked = g_prox_near;
     }
 }

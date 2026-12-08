@@ -19,14 +19,17 @@
 #include <android/looper.h>
 #include <android/sensor.h>
 #include <dlfcn.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/input.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -77,7 +80,7 @@ static constexpr uint32_t    kGnssCbSv   = 3;
 static constexpr const char *kTorchBright = "/sys/class/leds/led:torch_0/brightness";
 static constexpr const char *kTorchSwitch = "/sys/class/leds/led:switch_0/brightness";
 static constexpr const char *kPanelBright = "/sys/class/backlight/panel0-backlight/brightness";
-static constexpr const char *kTouchEnable = "/sys/class/sec/tsp/enabled";
+static constexpr const char *kPanelPower  = "/sys/class/backlight/panel0-backlight/bl_power";
 
 using fn_checkService = AIBinder *(*)(const char *);
 using fn_markVintf    = void (*)(AIBinder *);
@@ -102,6 +105,60 @@ static std::atomic<bool> g_prox_near{false};
 static std::atomic<float> g_light_lux{-1.0f};
 static bool g_screen_blanked = false;
 static int g_saved_brightness = 1800;
+static int g_touch_grab_fd = -1;
+
+static void logi(const char *fmt, ...);
+
+static std::string find_touchscreen_dev() {
+    DIR *d = opendir("/sys/class/input");
+    if (!d) return "";
+    std::string found;
+    struct dirent *de;
+    while ((de = readdir(d)) != nullptr) {
+        if (strncmp(de->d_name, "event", 5) != 0) continue;
+        std::string np = std::string("/sys/class/input/") + de->d_name + "/device/name";
+        FILE *f = fopen(np.c_str(), "r");
+        if (!f) continue;
+        char name[128] = "";
+        if (fgets(name, sizeof(name), f)) {
+            size_t len = strlen(name);
+            while (len > 0 && (name[len - 1] == '\n' || name[len - 1] == '\r')) name[--len] = '\0';
+            if (strcmp(name, "sec_touchscreen") == 0) {
+                found = std::string("/dev/input/") + de->d_name;
+                fclose(f);
+                break;
+            }
+        }
+        fclose(f);
+    }
+    closedir(d);
+    return found;
+}
+
+static void touch_grab_set(bool grab) {
+    if (grab) {
+        if (g_touch_grab_fd >= 0) return;
+        std::string dev = find_touchscreen_dev();
+        if (dev.empty()) return;
+        int fd = ::open(dev.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0) {
+            if (::ioctl(fd, EVIOCGRAB, 1) == 0) {
+                g_touch_grab_fd = fd;
+                logi("touch grabbed (%s)", dev.c_str());
+            } else {
+                logi("EVIOCGRAB(%s) failed: %s", dev.c_str(), strerror(errno));
+                ::close(fd);
+            }
+        }
+    } else {
+        if (g_touch_grab_fd >= 0) {
+            ::ioctl(g_touch_grab_fd, EVIOCGRAB, 0);
+            ::close(g_touch_grab_fd);
+            g_touch_grab_fd = -1;
+            logi("touch released");
+        }
+    }
+}
 
 static std::mutex g_clients_mtx;
 static std::vector<int> g_client_fds;
@@ -546,16 +603,18 @@ static std::string handle_cmd(const std::string &line) {
                 if (fscanf(bf, "%d", &cur) == 1 && cur > 0) g_saved_brightness = cur;
                 fclose(bf);
             }
+            touch_grab_set(true);
             write_sysfs(kPanelBright, "0");
-            write_sysfs(kTouchEnable, "2,0");
+            write_sysfs(kPanelPower, "4");
             g_screen_blanked = true;
-            logi("SCREEN_BLANK 1 (saved brightness=%d)", g_saved_brightness);
+            logi("SCREEN_BLANK 1 (saved brightness=%d, touch grabbed)", g_saved_brightness);
         } else if (!blank && g_screen_blanked) {
-            write_sysfs(kTouchEnable, "2,1");
+            write_sysfs(kPanelPower, "0");
             int restore = g_saved_brightness > 50 ? g_saved_brightness : 1800;
             write_sysfs(kPanelBright, std::to_string(restore).c_str());
+            touch_grab_set(false);
             g_screen_blanked = false;
-            logi("SCREEN_BLANK 0 (restored brightness=%d)", restore);
+            logi("SCREEN_BLANK 0 (restored brightness=%d, touch released)", restore);
         }
         return std::string("{\"ok\":true,\"blanked\":") + (g_screen_blanked ? "true" : "false") + "}";
     }
@@ -769,8 +828,9 @@ int main(int argc, char **argv) {
     logi("shutting down cleanly");
     if (sensor_thr.joinable()) sensor_thr.join();
     if (g_screen_blanked) {
-        write_sysfs(kTouchEnable, "2,1");
+        write_sysfs(kPanelPower, "0");
         write_sysfs(kPanelBright, std::to_string(g_saved_brightness > 50 ? g_saved_brightness : 1800).c_str());
+        touch_grab_set(false);
         g_screen_blanked = false;
     }
     set_torch(false);
