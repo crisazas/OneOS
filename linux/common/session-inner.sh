@@ -663,64 +663,9 @@ KSEOF
   fi
   # Keep external monitors (DP-1) as a clean independent desktop wallpaper (hide cloned phone Folio grid)
   DESK_QML=/usr/share/plasma/shells/org.kde.plasma.mobileshell/contents/views/Desktop.qml
-  if [ -w "$DESK_QML" ] && ! grep -q 'oneosScreenName' "$DESK_QML" 2>/dev/null; then
-    python3 - "$DESK_QML" <<'DKPY' 2>/dev/null || true
-import re, sys
-p = sys.argv[1]
-s = open(p).read()
-if "import QtQuick.Window" not in s:
-    s = s.replace("import QtQuick 2.15\n", "import QtQuick 2.15\nimport QtQuick.Window\n", 1)
-new_block = """    readonly property string oneosScreenName: (Window.window && Window.window.screen && Window.window.screen.name) ? Window.window.screen.name : ((typeof Screen !== "undefined" && Screen.name) ? Screen.name : "")
-    readonly property bool isExternalDesktop: oneosScreenName !== "" && oneosScreenName !== "DSI-1"
-
-    function oneosExternalSync() {
-        if (!containment) return;
-        var hideFolio = root.isExternalDesktop;
-        for (var i = 0; i < containment.children.length; i++) {
-            var ch = containment.children[i];
-            if (!ch || ch === containment.wallpaper) continue;
-            ch.visible = !hideFolio;
-            ch.enabled = !hideFolio;
-        }
-    }
-
-    onIsExternalDesktopChanged: oneosExternalSync()
-    Window.onWindowChanged: { oneosExternalSync(); oneosExternalTimer.restart(); }
-
-    Connections {
-        target: containment
-        ignoreUnknownSignals: true
-        function onChildrenChanged() { root.oneosExternalSync(); }
-    }
-
-    Timer {
-        id: oneosExternalTimer
-        interval: 350
-        repeat: false
-        onTriggered: root.oneosExternalSync()
-    }
-
-    onContainmentChanged: {
-        if (containment == null) {
-            return;
-        }
-
-        containment.parent = root;
-        containment.visible = true;
-        containment.anchors.fill = root;
-        oneosExternalSync();
-        oneosExternalTimer.restart();
-    }"""
-# Replace either stock onContainmentChanged or our earlier oneosExternalSync block cleanly
-pat_prev = re.compile(r'    readonly property bool isExternalDesktop:.*?    onContainmentChanged: \{.*?    \}', re.S)
-pat_orig = re.compile(r'    onContainmentChanged: \{\n        if \(containment == null\) \{\n            return;\n        \}\n\n        containment\.parent = root;\n        containment\.visible = true;\n        containment\.anchors\.fill = root;\n    \}')
-if pat_prev.search(s):
-    s = pat_prev.sub(new_block, s, count=1)
-    open(p, "w").write(s)
-elif pat_orig.search(s):
-    s = pat_orig.sub(new_block, s, count=1)
-    open(p, "w").write(s)
-DKPY
+  if [ -f /tmp/x400/sensors/Desktop.qml ] && [ -w "$DESK_QML" ]; then
+    cp -f /tmp/x400/sensors/Desktop.qml "$DESK_QML" 2>/dev/null || true
+    chmod 644 "$DESK_QML" 2>/dev/null || true
   fi
   # Guard against upstream Plasma Mobile 6.8.3 + Qt 6.12 QML syntax error in mobiletaskswitcher
   MTS_UI=/usr/share/kwin/effects/mobiletaskswitcher/contents/ui
