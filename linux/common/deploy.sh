@@ -309,7 +309,7 @@ for gn in audio camera input radio sensors shortcuts user; do
         user)    cp -f "$COM/user-setup.sh" "$gt/setup.sh"; chmod 755 "$gt/setup.sh" ;;
     esac
     if [ -n "$(ls -A "$gt")" ]; then
-        tar -C "$gt" -cf "/tmp/linux-group-$gn.tar" .
+        tar -C "$gt" --exclude='__pycache__' --exclude='*.pyc' -cf "/tmp/linux-group-$gn.tar" .
         rm -rf "$gt"
         adb_ push "/tmp/linux-group-$gn.tar" "/data/local/tmp/linux-group-$gn.tar" >/dev/null
         rm -f "/tmp/linux-group-$gn.tar"

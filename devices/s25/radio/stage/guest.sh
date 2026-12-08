@@ -69,7 +69,10 @@ elif on wifi; then
     # Install Dual-SIM CLI, Kirigami SIM Manager app, Mobile Data quicksetting override,
     # and Dual-SIM + RAT (5G/LTE/3G/E) status bar indicator (all BEFORE plasmashell starts).
     SIM_CONF=/home/x400/.config/oneos-sim.conf
-    mkdir -p /home/x400/.config
+    if [ ! -d /home/x400/.config ]; then
+      mkdir -p /home/x400/.config
+      chown 12000:12000 /home/x400 /home/x400/.config 2>/dev/null || true
+    fi
     if [ ! -f "$SIM_CONF" ]; then
       printf 'data_slot=0\nvoice_slot=-1\nsms_slot=0\n' > "$SIM_CONF"
       chown 12000:12000 "$SIM_CONF" 2>/dev/null || true
