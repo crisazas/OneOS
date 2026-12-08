@@ -35,7 +35,7 @@ if [ -e /tmp/x400-debug ]; then
 else
   export QT_LOGGING_RULES="kwin_*.debug=false" PIPEWIRE_DEBUG=${PWDBG:-1}
 fi
-[ -f /tmp/x400-kwin-perf ] && { export KWIN_LOG_PERFORMANCE_DATA=1; cd /tmp; }
+[ -f /tmp/x400-kwin-perf ] && { export KWIN_LOG_PERFORMANCE_DATA=1; cd /tmp || true; }
 
 MOBILE=0
 if { [ -e /tmp/x400-plasma-mobile ] || [ "${ONEOS_PLASMA_MOBILE:-0}" = 1 ]; } && [ -d /usr/share/plasma/shells/org.kde.plasma.mobileshell ]; then
@@ -444,7 +444,8 @@ if [ "${DISPLAY_BACKEND:-wlhost}" != drm ]; then
   /tmp/inputd --touch "$TOUCH_DEV" --pen "$INPUTD_PEN" --rot "$DISP_ROT" --size "${DISP_W}x${DISP_H}" --grab > /tmp/inputd.log 2>&1 &
   grp input
   sleep 1
-  ONEOS_MAXFR=${ONEOS_MAXFR:-zero} X400_MAXFR=${ONEOS_MAXFR:-zero} PIPEWIRE_DEBUG=${PWDBG:-1} /tmp/capture /tmp/fb/fb.bin > /tmp/capture.log 2>&1 &
+  CAP_MAXFR=${ONEOS_MAXFR:-zero}
+  ONEOS_MAXFR="$CAP_MAXFR" X400_MAXFR="$CAP_MAXFR" PIPEWIRE_DEBUG=${PWDBG:-1} /tmp/capture /tmp/fb/fb.bin > /tmp/capture.log 2>&1 &
 else
   grp input
 fi
