@@ -176,7 +176,18 @@ static AAudioStream *open_stream(int dir, int ch, int route)
 			AAudioStreamBuilder_setUsage(b, in_call ? AAUDIO_USAGE_VOICE_COMMUNICATION : AAUDIO_USAGE_MEDIA);
 		aaudio_result_t r = AAudioStreamBuilder_openStream(b, &s);
 		AAudioStreamBuilder_delete(b);
-		if (r == AAUDIO_OK) break;
+		if (r == AAUDIO_OK) {
+			/* Samsung AIDL HAL mmap_no_irq_out (burst<=192) stalls without system_server; fall back to primary_out */
+			if (dir == AAUDIO_DIRECTION_OUTPUT && perf == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY &&
+			    AAudioStream_getFramesPerBurst(s) <= 192) {
+				dlog("AAudio output low-latency burst=%d (MMAP), falling back to primary_out", AAudioStream_getFramesPerBurst(s));
+				AAudioStream_close(s);
+				s = NULL;
+				perf = AAUDIO_PERFORMANCE_MODE_NONE;
+				continue;
+			}
+			break;
+		}
 		dlog("AAudio open %s (route=%s perf=%d): %s", dir == AAUDIO_DIRECTION_INPUT ? "input" : "output", route_name(route), perf, AAudio_convertResultToText(r));
 		if (perf == AAUDIO_PERFORMANCE_MODE_NONE) return NULL;
 		perf = AAUDIO_PERFORMANCE_MODE_NONE;
