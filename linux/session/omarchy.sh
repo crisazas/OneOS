@@ -23,7 +23,7 @@ if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
     SEATD_VTBOUND=0 /usr/bin/seatd -u root -g video -l info > /tmp/seatd.log 2>&1 &
     SEATD_PID=$!
     n=0; while [ $n -lt 30 ] && [ ! -S /run/seatd.sock ]; do sleep 0.1; n=$((n + 1)); done
-    chmod 666 /run/seatd.sock 2>/dev/null || true
+    grant_guest_dev /run/seatd.sock
     export LIBSEAT_BACKEND=seatd SEATD_SOCK=/run/seatd.sock
   fi
 else

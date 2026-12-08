@@ -29,14 +29,37 @@ _CALLER_LOCK=${ONEOS_LOCKSCREEN:-}
 [ -n "$_CALLER_LOCK" ]  && ONEOS_LOCKSCREEN=$_CALLER_LOCK
 say "Linux guest (${X400_DISTRO:-unknown} on ${DEVICE_ID:-x400}) starting in mount namespace $(readlink /proc/$$/ns/mnt)"
 
-# Track background helper PIDs and host state so abnormal exits clean up mounts & sysctl cleanly
+# Track background helper PIDs and host state so abnormal exits clean up mounts, sysctl & /dev perms cleanly
 THERMAL_PID=""
 OLD_SWAP=""
 OLD_VFS=""
-OLD_FUSE_MODE=""
-OLD_BL_PATH=""
-OLD_BL_MODE=""
+DEV_PERMS_FILE="$D/orig_dev_perms"
 CLEANED_UP=0
+
+grant_dev_node() {
+    _p=$1
+    [ -e "$_p" ] || return 0
+    _om=$($BB stat -c '%a' "$_p" 2>/dev/null || echo "")
+    _oo=$($BB stat -c '%u:%g' "$_p" 2>/dev/null || echo "")
+    if [ -n "$_om" ] && [ -n "$_oo" ]; then
+        printf '%s %s %s\n' "$_om" "$_oo" "$_p" >> "$DEV_PERMS_FILE" 2>/dev/null || true
+    fi
+    # Prefer scoping strictly to root + guest desktop UID (12000) via 0660; fall back to 0666 only if chown is rejected
+    if chown 0:12000 "$_p" 2>/dev/null && chmod 0660 "$_p" 2>/dev/null; then
+        return 0
+    fi
+    chmod 0666 "$_p" 2>/dev/null || true
+}
+
+restore_dev_nodes() {
+    [ -f "$DEV_PERMS_FILE" ] || return 0
+    while IFS=' ' read -r _om _oo _p; do
+        [ -n "$_p" ] && [ -e "$_p" ] || continue
+        [ -n "$_oo" ] && chown "$_oo" "$_p" 2>/dev/null || true
+        [ -n "$_om" ] && chmod "$_om" "$_p" 2>/dev/null || true
+    done < "$DEV_PERMS_FILE"
+    rm -f "$DEV_PERMS_FILE" 2>/dev/null || true
+}
 
 cleanup() {
     [ "$CLEANED_UP" = 1 ] && return 0
@@ -44,8 +67,7 @@ cleanup() {
     [ -n "${THERMAL_PID:-}" ] && kill "$THERMAL_PID" 2>/dev/null || true
     [ -n "${OLD_SWAP:-}" ] && [ -w /proc/sys/vm/swappiness ] && echo "$OLD_SWAP" > /proc/sys/vm/swappiness 2>/dev/null || true
     [ -n "${OLD_VFS:-}" ] && [ -w /proc/sys/vm/vfs_cache_pressure ] && echo "$OLD_VFS" > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true
-    [ -n "${OLD_FUSE_MODE:-}" ] && [ -c /dev/fuse ] && chmod "$OLD_FUSE_MODE" /dev/fuse 2>/dev/null || true
-    [ -n "${OLD_BL_MODE:-}" ] && [ -n "${OLD_BL_PATH:-}" ] && [ -e "$OLD_BL_PATH" ] && chmod "$OLD_BL_MODE" "$OLD_BL_PATH" 2>/dev/null || true
+    restore_dev_nodes
     # Unmount guest submounts in reverse depth order inside our private mount namespace
     if [ -n "${R:-}" ] && [ -r /proc/mounts ]; then
         MPS=$($BB awk -v r="$R/" 'index($2, r) == 1 { print length($2), $2 }' /proc/mounts 2>/dev/null | $BB sort -rn | $BB awk '{print $2}')
@@ -359,20 +381,30 @@ if [ "${X400_VM_TUNE:-1}" != 0 ]; then
     say "VM tuned: swappiness ${OLD_SWAP}->$(cat /proc/sys/vm/swappiness 2>/dev/null), vfs_cache_pressure ${OLD_VFS}->$(cat /proc/sys/vm/vfs_cache_pressure 2>/dev/null)"
 fi
 
-# Allow unprivileged FUSE3 (xdg-document-portal, AppImages, sshfs) inside the Linux desktop; restored on return
-OLD_FUSE_MODE=""
-if [ -c /dev/fuse ]; then
-    OLD_FUSE_MODE=$($BB stat -c '%a' /dev/fuse 2>/dev/null || echo "")
-    chmod 0666 /dev/fuse 2>/dev/null || true
-fi
-# Allow desktop user to adjust panel backlight (e.g. Omarchy Control Center / brightness keys); restored on return
-OLD_BL_PATH=""
-OLD_BL_MODE=""
-for bl in /sys/class/backlight/*/brightness; do
-    [ -e "$bl" ] || continue
-    [ -z "$OLD_BL_PATH" ] && { OLD_BL_PATH="$bl"; OLD_BL_MODE=$($BB stat -c '%a' "$bl" 2>/dev/null || echo ""); }
-    chmod 0666 "$bl" 2>/dev/null || true
+# Scope device & sysfs nodes needed by desktop user (UID 12000) to 0:12000 0660 and save originals for exact restore on exit
+: > "$DEV_PERMS_FILE" 2>/dev/null || true
+[ -c /dev/fuse ] && grant_dev_node /dev/fuse
+[ -c /dev/uinput ] && grant_dev_node /dev/uinput
+for vd in /dev/video32 /dev/video33; do
+    [ -c "$vd" ] && grant_dev_node "$vd"
 done
+for bl in /sys/class/backlight/*/brightness; do
+    [ -e "$bl" ] && grant_dev_node "$bl"
+done
+if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
+    _tdev=""
+    if [ -n "${INPUT_TOUCH_NAME:-}" ]; then
+        for _nf in /sys/class/input/event*/device/name; do
+            [ -r "$_nf" ] || continue
+            if [ "$(cat "$_nf" 2>/dev/null)" = "$INPUT_TOUCH_NAME" ]; then
+                _ev=${_nf#/sys/class/input/}; _ev=${_ev%%/*}
+                [ -c "/dev/input/$_ev" ] && { _tdev="/dev/input/$_ev"; break; }
+            fi
+        done
+    fi
+    [ -n "$_tdev" ] || _tdev="${INPUT_TOUCH:-}"
+    [ -n "$_tdev" ] && [ -c "$_tdev" ] && grant_dev_node "$_tdev"
+fi
 
 # Lift One UI's leftover CPU frequency cap
 BIG_POLICY="${CPU_BIG_POLICY:-policy4}"
@@ -474,8 +506,7 @@ rm -f "$STAGE/data/oneos_rec_stop" 2>/dev/null
       fi
       [ -n "${OLD_SWAP:-}" ] && [ -w /proc/sys/vm/swappiness ] && echo "$OLD_SWAP" > /proc/sys/vm/swappiness 2>/dev/null
       [ -n "${OLD_VFS:-}" ] && [ -w /proc/sys/vm/vfs_cache_pressure ] && echo "$OLD_VFS" > /proc/sys/vm/vfs_cache_pressure 2>/dev/null
-      [ -n "${OLD_FUSE_MODE:-}" ] && [ -c /dev/fuse ] && chmod "$OLD_FUSE_MODE" /dev/fuse 2>/dev/null || true
-      [ -n "${OLD_BL_MODE:-}" ] && [ -n "${OLD_BL_PATH:-}" ] && [ -e "$OLD_BL_PATH" ] && chmod "$OLD_BL_MODE" "$OLD_BL_PATH" 2>/dev/null || true
+      restore_dev_nodes
       say "radio and camera groups stopped"
   fi ) &
 

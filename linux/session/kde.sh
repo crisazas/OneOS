@@ -15,7 +15,7 @@ PEND=0
 if [ "$DEV_HAS_PEN" = 1 ] && [ -n "$PEN_DEV" ] && [ -x /tmp/pend ] && [ -f /tmp/x400_kwin_input.so ] && [ -e /tmp/x400-pen-tablet ]; then
   mkdir -p /run/udev/data; /tmp/pend --pen "$PEN_DEV" > /tmp/pend.log 2>&1 &
   sleep 1; PEND=1
-  chmod 666 /dev/uinput 2>/dev/null || true
+  grant_guest_dev /dev/uinput
   export KWIN_WAYLAND_EMULATE_TABLET=1
   SHIM="${SHIM:+$SHIM:}/tmp/x400_kwin_input.so"
 fi
@@ -130,8 +130,8 @@ KWINPY
       'pref("gfx.webrender.all", true);' > /usr/lib/firefox/defaults/pref/oneos-video.js
   fi
 
-  # Expose Qualcomm hardware VPU (/dev/video32 decoder, /dev/video33 encoder) to unprivileged guest apps
-  for vd in /dev/video32 /dev/video33; do [ -e "$vd" ] && chmod 0666 "$vd" 2>/dev/null || true; done
+  # Expose Qualcomm hardware VPU (/dev/video32 decoder, /dev/video33 encoder) to desktop user
+  for vd in /dev/video32 /dev/video33; do [ -e "$vd" ] && grant_guest_dev "$vd"; done
 
   # Android GKI kernels commonly disable CONFIG_USER_NS & CONFIG_PID_NS, and Samsung Knox KDP
   # panics the hypervisor (WPON) if an unprivileged UID executes ANY SUID/SGID binary
@@ -219,7 +219,7 @@ if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
   printf 'I:1\nE:ID_SEAT=seat0\n' > /run/udev/data/c226:0
   printf 'I:1\nE:ID_SEAT=seat0\n' > /run/udev/data/c226:128
   if [ -c "$TOUCH_DEV" ]; then
-    chmod 0666 "$TOUCH_DEV" 2>/dev/null || true
+    grant_guest_dev "$TOUCH_DEV"
     TMN=$(stat -c '%t:%T' "$TOUCH_DEV" 2>/dev/null || true)
     if [ -n "$TMN" ]; then
       TMAJ=$((0x${TMN%%:*}))
@@ -281,7 +281,7 @@ export X400_ROTATE=${X400_ROTATE:-${DISPLAY_AUTO_ROTATE:-1}}
 # Enable Qualcomm msm_vidc hardware VPU (/dev/video32 decoder, /dev/video33 encoder)
 VPU_SHIM=""
 if [ -c /dev/video32 ]; then
-  for vd in /dev/video32 /dev/video33; do [ -e "$vd" ] && chmod 0666 "$vd" 2>/dev/null || true; done
+  for vd in /dev/video32 /dev/video33; do [ -e "$vd" ] && grant_guest_dev "$vd"; done
   if [ -f /tmp/libv4l2_msm_vidc.so ]; then
     if [ -w /usr/lib ] 2>/dev/null; then
       cp -f /tmp/libv4l2_msm_vidc.so /usr/lib/libv4l2_msm_vidc.so 2>/dev/null && chmod 755 /usr/lib/libv4l2_msm_vidc.so 2>/dev/null || true

@@ -43,7 +43,12 @@ adb_() { adb -s "$SERIAL" "$@"; }
 # Pass commands over stdin to `su -c sh` so single/double quotes inside commands never break quoting
 su_() { printf '%s\n' "$*" | adb_ shell su -c sh; }
 
-# Pick image (prefers EROFS if present, falls back to ext4) and distro profile
+# Pick image (prefers EROFS if present, falls back to ext4) and distro profile.
+# ONEOS_MAXFR (legacy X400_MAXFR) controls the PipeWire screencast maxFramerate offer in capture.c (wlhost/virtual backend):
+#   zero  - offer 0/1 to disable KWin 6.6+ scheduleRecord frame deferral (Ubuntu)
+#   range - offer 1/1..1000/1 to overlap KWin 6.3's negotiated range (Debian 13)
+#   omit  - omit maxFramerate from the PipeWire stream offer
+#   <N>   - cap screencast framerate to N fps (e.g. 90, 120; ignored on direct DRM/KMS)
 case "$DISTRO" in
     ubuntu)
         IMG="$ROOT/out/ubuntu-rootfs.erofs"; [ -f "$IMG" ] || IMG="$ROOT/out/rootfs-plasma.ext4"

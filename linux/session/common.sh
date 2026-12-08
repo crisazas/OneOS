@@ -40,7 +40,19 @@ if [ "$U" != root ] && [ -f /tmp/x400/user/setup.sh ] && PATH=/usr/bin:/usr/sbin
 else
   U=root; UH=/root; UIDN=0
 fi
-[ "$U" != root ] && chmod 666 /tmp/.virgl_test* 2>/dev/null || true
+grant_guest_dev() {
+  _gd=$1
+  [ -e "$_gd" ] || return 0
+  if [ "$U" != root ]; then
+    chown "0:$UIDN" "$_gd" 2>/dev/null && chmod 0660 "$_gd" 2>/dev/null && return 0
+  fi
+  chmod 0666 "$_gd" 2>/dev/null || true
+}
+if [ "$U" != root ]; then
+  for _vs in /tmp/.virgl_test*; do
+    [ -e "$_vs" ] && grant_guest_dev "$_vs"
+  done
+fi
 as_user() { if [ "$U" = root ]; then "$@"; else setpriv --reuid="$U" --regid="$U" --init-groups "$@"; fi; }
 
 DE=${X400_DE:-}
