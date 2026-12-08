@@ -918,10 +918,23 @@ fi
 
 if [ "$MOBILE" = 1 ]; then
   if [ "$GPU_USED" = sw ]; then
-    as_user env -u QT_QUICK_BACKEND -u VK_LAYER_PATH -u VK_INSTANCE_LAYERS -u LD_LIBRARY_PATH -u LIBGL_DRIVERS_PATH -u __EGL_VENDOR_LIBRARY_FILENAMES -u GBM_BACKENDS_PATH -u __GLX_VENDOR_LIBRARY_NAME \
-      LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=llvmpipe GALLIUM_DRIVER=llvmpipe QSG_RHI_BACKEND=opengl LP_NUM_THREADS=3 plasmashell > /tmp/plasma.log 2>&1 &
+    (
+      while pidof kwin_wayland >/dev/null 2>&1; do
+        as_user env -u QT_QUICK_BACKEND -u VK_LAYER_PATH -u VK_INSTANCE_LAYERS -u LD_LIBRARY_PATH -u LIBGL_DRIVERS_PATH -u __EGL_VENDOR_LIBRARY_FILENAMES -u GBM_BACKENDS_PATH -u __GLX_VENDOR_LIBRARY_NAME \
+          LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=llvmpipe GALLIUM_DRIVER=llvmpipe QSG_RHI_BACKEND=opengl LP_NUM_THREADS=3 plasmashell >> /tmp/plasma.log 2>&1
+        pidof kwin_wayland >/dev/null 2>&1 || break
+        sleep 1
+      done
+    ) &
   else
-    as_user env QSG_RHI_BACKEND=${QSG_RHI_BACKEND:-opengl} LP_NUM_THREADS=3 plasmashell -p org.kde.plasma.mobileshell > /tmp/plasma.log 2>&1 &
+    (
+      while pidof kwin_wayland >/dev/null 2>&1; do
+        as_user env QSG_RHI_BACKEND=${QSG_RHI_BACKEND:-opengl} LP_NUM_THREADS=3 plasmashell -p org.kde.plasma.mobileshell >> /tmp/plasma.log 2>&1
+        pidof kwin_wayland >/dev/null 2>&1 || break
+        echo "$(date +%T) oneos: plasmashell exited, respawning in 1s" >> /tmp/plasma.log
+        sleep 1
+      done
+    ) &
   fi
   if [ "$GPU_USED" != turnip ] && [ -n "$QDBUS" ]; then
     ( n=0; while [ $n -lt 10 ]; do sleep 6; n=$((n + 1)); as_user "$QDBUS" org.kde.KWin /Effects org.kde.kwin.Effects.unloadEffect mobiletaskswitcher > /dev/null 2>&1; done ) &

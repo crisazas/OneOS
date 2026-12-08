@@ -580,6 +580,7 @@ static void write_small_file(const char *path, const char *val) {
 
 static const char *kBlDir = "/sys/class/backlight/panel0-backlight";
 static const char *kAbCfg = "/home/x400/.config/oneos-autobrightness";
+static int g_saved_user_bl = 0;
 
 static int bl_read_int(const char *name) {
     char p[160], b[32];
@@ -761,31 +762,33 @@ static void apply_screen_blank_state(void) {
     if (want_blank == g_effective_blanked) return;
     char rep[128];
     if (want_blank) {
+        int pre_bl = bl_read_int("brightness");
+        if (pre_bl > 0) g_saved_user_bl = pre_bl;
         write_small_file("/run/x400-hw/screen_off", "1\n");
         // Safe order: grab touch FIRST, commit KWin DPMS off while panel is awake, THEN cut bl_power=4
         hw_cmd("TOUCH_GRAB 1", rep, sizeof(rep), 1000);
         set_wayland_dpms(false);
         hw_cmd("SCREEN_BLANK 1", rep, sizeof(rep), 1000);
         g_effective_blanked = true;
-        hwlog("screen OFF (power=%d prox=%d)", g_power_blanked ? 1 : 0, g_prox_blanked ? 1 : 0);
+        hwlog("screen OFF (power=%d prox=%d saved_bl=%d)", g_power_blanked ? 1 : 0, g_prox_blanked ? 1 : 0, g_saved_user_bl);
     } else {
-        // Safe reverse order: restore bl_power=0 + brightness, DPMS on, wait 1 frame, then kick brightness
-        // so Samsung's ss_dsi_panel driver always transitions display_on 0 -> 1 after dsi_display_post_enable.
+        // Safe reverse order: restore exact user brightness BEFORE DPMS on (avoiding any flash),
+        // then DPMS on, wait 1 frame, and pulse target-1 -> target so Samsung's ss_dsi_panel driver
+        // always sets display_on=1 while leaving the exact user brightness untouched.
         hw_cmd("SCREEN_BLANK 0", rep, sizeof(rep), 1000);
+        int target = g_saved_user_bl > 0 ? g_saved_user_bl : bl_read_int("brightness");
+        if (target < 1) target = 250;
+        bl_write_int(target);
         set_wayland_dpms(true);
         usleep(140000);
-        int cur = bl_read_int("brightness");
-        if (cur < 50) cur = 600;
-        bl_write_int(cur > 2 ? cur - 1 : cur + 1);
+        bl_write_int(target > 1 ? target - 1 : target + 1);
         usleep(15000);
-        bl_write_int(cur);
+        bl_write_int(target);
         hw_cmd("TOUCH_GRAB 0", rep, sizeof(rep), 1000);
         write_small_file("/run/x400-hw/screen_off", "0\n");
         g_effective_blanked = false;
-        g_ab_manual_override = false;
-        g_ab_last_written = cur;
-        if (g_ab_enabled && g_ab_last_lux >= 0.0) ab_on_lux(g_ab_last_lux, true);
-        hwlog("screen ON (power=%d prox=%d bl=%d)", g_power_blanked ? 1 : 0, g_prox_blanked ? 1 : 0, cur);
+        g_ab_last_written = target;
+        hwlog("screen ON (power=%d prox=%d bl=%d)", g_power_blanked ? 1 : 0, g_prox_blanked ? 1 : 0, target);
     }
     if (g_bus)
         sd_bus_emit_properties_changed(g_bus, "/org/oneos/Hardware", "org.oneos.Hardware", "ScreenOff", NULL);

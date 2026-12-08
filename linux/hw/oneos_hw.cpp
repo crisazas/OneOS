@@ -117,7 +117,7 @@ static std::atomic<bool> g_prox_want{false};
 static std::atomic<bool> g_prox_near{false};
 static std::atomic<float> g_light_lux{-1.0f};
 static bool g_screen_blanked = false;
-static int g_saved_brightness = 1800;
+static int g_saved_brightness = 250;
 static int g_touch_grab_fd = -1;
 
 // NFC state (android.hardware.nfc.INfc/default — NCI 2.0)
@@ -1148,7 +1148,7 @@ static std::string handle_cmd(const std::string &line) {
             logi("SCREEN_BLANK 1 (saved brightness=%d, touch grabbed)", g_saved_brightness);
         } else if (!blank && g_screen_blanked) {
             write_sysfs(kPanelPower, "0");
-            int restore = g_saved_brightness > 50 ? g_saved_brightness : 1800;
+            int restore = g_saved_brightness > 0 ? g_saved_brightness : 250;
             write_sysfs(kPanelBright, std::to_string(restore).c_str());
             touch_grab_set(false);
             g_screen_blanked = false;
@@ -1387,7 +1387,7 @@ int main(int argc, char **argv) {
     if (sensor_thr.joinable()) sensor_thr.join();
     if (g_screen_blanked) {
         write_sysfs(kPanelPower, "0");
-        write_sysfs(kPanelBright, std::to_string(g_saved_brightness > 50 ? g_saved_brightness : 1800).c_str());
+        write_sysfs(kPanelBright, std::to_string(g_saved_brightness > 0 ? g_saved_brightness : 250).c_str());
         touch_grab_set(false);
         g_screen_blanked = false;
     }
