@@ -975,9 +975,25 @@ if [ -n "$IM" ] && [ ! -f "$IM" ]; then
 fi
 
 [ -x "$L/kglobalacceld" ] && { as_user "$L/kglobalacceld" > /tmp/kga.log 2>&1 & }
-as_user kded6 > /tmp/kded.log 2>&1 &
+(
+  : > /tmp/kded.log
+  while pidof kwin_wayland >/dev/null 2>&1; do
+    as_user kded6 >> /tmp/kded.log 2>&1
+    pidof kwin_wayland >/dev/null 2>&1 || break
+    sleep 1
+  done
+) &
 [ -x "$L/kactivitymanagerd" ] && ! pidof kactivitymanagerd >/dev/null 2>&1 && { as_user "$L/kactivitymanagerd" > /tmp/kam.log 2>&1 & }
-[ -x "$L/org_kde_powerdevil" ] && { as_user "$L/org_kde_powerdevil" > /tmp/powerdevil.log 2>&1 & }
+if [ -x "$L/org_kde_powerdevil" ]; then
+  (
+    : > /tmp/powerdevil.log
+    while pidof kwin_wayland >/dev/null 2>&1; do
+      as_user "$L/org_kde_powerdevil" >> /tmp/powerdevil.log 2>&1
+      pidof kwin_wayland >/dev/null 2>&1 || break
+      sleep 1
+    done
+  ) &
+fi
 sleep 0.5
 if ls "$UH/.cache"/ksycoca6_* >/dev/null 2>&1; then
   as_user kbuildsycoca6 > /tmp/syc.log 2>&1 || true
