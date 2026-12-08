@@ -23,4 +23,10 @@ ARGS=""
 [ -n "$KEY_PWR" ] && ARGS="$ARGS --pwr $KEY_PWR"
 [ -n "${BACKLIGHT_DIR:-}" ] && ARGS="$ARGS --bl $BACKLIGHT_DIR"
 [ "${INPUT_KEYS_GRAB:-0}" = 1 ] && ARGS="$ARGS --grab"
-exec /tmp/keys $ARGS > /tmp/keys.log 2>&1
+# Keep side-keys daemon (Volume Up/Down + Power) alive for the entire Wayland session
+: > /tmp/keys.log
+while pidof kwin_wayland >/dev/null 2>&1 || pidof labwc >/dev/null 2>&1 || pidof cosmic-comp >/dev/null 2>&1; do
+  /tmp/keys $ARGS >> /tmp/keys.log 2>&1
+  pidof kwin_wayland >/dev/null 2>&1 || pidof labwc >/dev/null 2>&1 || pidof cosmic-comp >/dev/null 2>&1 || break
+  sleep 1
+done
