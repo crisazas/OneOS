@@ -18,6 +18,7 @@ Controls.ApplicationWindow {
     property bool dpConnected: false
     property string dpMode: ""
     property bool internalOff: false
+    property bool dexGrab: false
     property string jumpDir: "R"
     property bool jumpedOnce: false
     property bool showDisplayPanel: false
@@ -25,6 +26,8 @@ Controls.ApplicationWindow {
     property bool dragLock: false
     property real sensitivity: 2.3
     property string statusMsg: ""
+
+    visibility: (internalOff || dexGrab) ? Window.FullScreen : Window.AutomaticVisibility
 
     WebSocket {
         id: ws
@@ -66,6 +69,7 @@ Controls.ApplicationWindow {
                     win.dpConnected = !!j.connected;
                     win.dpMode = j.mode || "";
                     win.internalOff = !!j.internal_off;
+                    win.dexGrab = !!j.dex_grab;
                     if (win.dpConnected && (!wasConn || !win.jumpedOnce) && ws.status === WebSocket.Open) {
                         win.jumpedOnce = true;
                         win.sendPad("JUMP " + win.jumpDir);
@@ -82,15 +86,81 @@ Controls.ApplicationWindow {
     }
 
     Timer { id: clearMsgTimer; interval: 2400; onTriggered: win.statusMsg = "" }
-    Timer { interval: 2500; running: true; repeat: true; onTriggered: pollDisplay() }
+    Timer { interval: 700; running: true; repeat: true; onTriggered: pollDisplay() }
 
     function pollDisplay() { exec.connectSource("/usr/local/bin/oneos-display-ctl status"); }
     function runDisp(args) { exec.connectSource("/usr/local/bin/oneos-display-ctl " + args); }
 
     Component.onCompleted: pollDisplay()
 
+    // Fullscreen Pure #000000 AMOLED Blackout overlay (0.000 nit pixels OFF, NEVER touches DRM CRTC!)
+    Rectangle {
+        anchors.fill: parent
+        z: 999
+        visible: win.internalOff
+        color: "#000000"
+    }
+
+    // Fullscreen Raw EVIOCGRAB Trackpad Mode overlay (matches raw evdev bottom 10% zone [Izq. | Salir | Der.])
+    Rectangle {
+        anchors.fill: parent
+        z: 500
+        visible: win.dexGrab && !win.internalOff
+        color: "#0b0e14"
+
+        Column {
+            anchors.centerIn: parent
+            spacing: 10
+            Kirigami.Icon {
+                source: "input-touchpad"
+                width: 56; height: 56
+                anchors.horizontalCenter: parent.horizontalCenter
+                opacity: 0.55
+            }
+            Controls.Label {
+                text: "TOUCHPAD DeX ACTIVO\nCursor 100% visible en monitor externo"
+                color: "#60a5fa"
+                font.bold: true
+                horizontalAlignment: Text.AlignHCenter
+                anchors.horizontalCenter: parent.horizontalCenter
+            }
+            Controls.Label {
+                text: "1 dedo: mover · toque: clic izq.\nDoble toque y mantener: arrastrar\n2 dedos: scroll · toque: clic der.\nBotón Power o abajo al centro: salir"
+                color: "#94a3b8"
+                font.pointSize: 9
+                horizontalAlignment: Text.AlignHCenter
+                anchors.horizontalCenter: parent.horizontalCenter
+            }
+        }
+
+        // Bottom 10% zone matching oneos-hwd.c raw bar_y = max_y * 90 / 100
+        Row {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            height: parent.height * 0.10
+
+            Rectangle {
+                width: parent.width / 3; height: parent.height
+                color: "#161b26"; border.color: "#2d3748"; border.width: 1
+                Controls.Label { anchors.centerIn: parent; text: "Clic Izq."; color: "#e2e8f0"; font.bold: true }
+            }
+            Rectangle {
+                width: parent.width / 3; height: parent.height
+                color: "#2b1620"; border.color: "#ef4444"; border.width: 1
+                Controls.Label { anchors.centerIn: parent; text: "✕ Salir"; color: "#fca5a5"; font.bold: true }
+            }
+            Rectangle {
+                width: parent.width / 3; height: parent.height
+                color: "#161b26"; border.color: "#2d3748"; border.width: 1
+                Controls.Label { anchors.centerIn: parent; text: "Clic Der."; color: "#e2e8f0"; font.bold: true }
+            }
+        }
+    }
+
     ColumnLayout {
         anchors.fill: parent
+        visible: !win.internalOff && !win.dexGrab
         spacing: 0
 
         // Top bar: External monitor status + jump cursor + real screen-off + display layout toggle
@@ -123,23 +193,21 @@ Controls.ApplicationWindow {
                         Layout.fillWidth: true
                     }
                     Controls.ToolButton {
-                        visible: win.dpConnected
-                        icon.name: "go-next"
-                        text: "Cursor →"
+                        icon.name: "input-mouse"
+                        text: "Activar Touchpad"
                         onClicked: {
-                            win.sendPad("JUMP " + win.jumpDir);
-                            win.statusMsg = "Cursor movido a pantalla externa";
-                            clearMsgTimer.restart();
+                            win.sendPad("SENS " + win.sensitivity.toFixed(2));
+                            win.sendPad("GRAB 1");
+                            win.dexGrab = true;
                         }
                     }
                     Controls.ToolButton {
                         visible: win.dpConnected
                         icon.name: "system-suspend"
-                        text: "Solo monitor"
+                        text: "AMOLED Negro"
                         onClicked: {
                             win.runDisp("dex-only");
-                            win.statusMsg = "Pantalla del teléfono apagada (Power para encender)";
-                            clearMsgTimer.restart();
+                            win.internalOff = true;
                         }
                     }
                     Controls.ToolButton {
@@ -197,7 +265,10 @@ Controls.ApplicationWindow {
                         Controls.Slider {
                             from: 0.8; to: 4.5; value: win.sensitivity
                             Layout.fillWidth: true
-                            onMoved: win.sensitivity = value
+                            onMoved: {
+                                win.sensitivity = value;
+                                win.sendPad("SENS " + value.toFixed(2));
+                            }
                         }
                         Controls.Button { text: "Más"; onClicked: win.runDisp("open-kcm") }
                     }
@@ -223,22 +294,34 @@ Controls.ApplicationWindow {
 
             Column {
                 anchors.centerIn: parent
-                spacing: 6
-                opacity: 0.42
+                spacing: 10
+                z: 10
                 Kirigami.Icon {
                     source: "input-touchpad"
-                    width: 46; height: 46
+                    width: 48; height: 48
+                    opacity: 0.5
                     anchors.horizontalCenter: parent.horizontalCenter
                 }
+                Controls.Button {
+                    text: "Activar Touchpad (cursor visible)"
+                    icon.name: "input-mouse"
+                    highlighted: true
+                    enabled: ws.status === WebSocket.Open
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    onClicked: {
+                        win.sendPad("SENS " + win.sensitivity.toFixed(2));
+                        win.sendPad("GRAB 1");
+                        win.dexGrab = true;
+                    }
+                }
                 Controls.Label {
-                    text: mpta.tapDragging
-                          ? "Arrastrando (suelta para soltar)"
-                          : (ws.status === WebSocket.Open
-                             ? "1 dedo: mover · toque: clic izq.\nDoble toque y mantener: arrastrar\n2 dedos: scroll · toque: clic der."
-                             : "Conectando touchpad...")
+                    text: ws.status === WebSocket.Open
+                          ? "Al activar, el cursor permanece 100% visible\nen el monitor externo (Power o ✕ Salir para volver)"
+                          : "Conectando touchpad..."
                     horizontalAlignment: Text.AlignHCenter
-                    color: "#cbd5e1"
+                    color: "#94a3b8"
                     font.pointSize: 9
+                    anchors.horizontalCenter: parent.horizontalCenter
                 }
             }
 

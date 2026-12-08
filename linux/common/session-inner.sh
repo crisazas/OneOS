@@ -130,9 +130,8 @@ turnip_env() {
   unset LIBGL_ALWAYS_SOFTWARE EGL_PLATFORM
   export VK_DRIVER_FILES=${GPU_VK_ICD:-/opt/turnip/share/vulkan/icd.d/freedreno_icd.aarch64.json}
   export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink __GLX_VENDOR_LIBRARY_NAME=mesa
-  # Use Zink OpenGL -> Turnip Vulkan for QtQuick by default: shares one GPU heap per process (~139 MB for plasmashell)
-  # instead of Qt6 RHI Vulkan's 128 MB VMA slab per QQuickWindow (~1.23 GB for plasmashell!). Still 100% Turnip HW-accel.
-  export QSG_RHI_BACKEND=${ONEOS_QSG_RHI_BACKEND:-opengl}
+  # Keep KWin on native Turnip Vulkan; plasmashell overrides to opengl (Zink->Turnip) to avoid 128MB/window VMA slabs.
+  export QSG_RHI_BACKEND=${ONEOS_QSG_RHI_BACKEND:-vulkan}
   export MOZ_ENABLE_WAYLAND=1 MOZ_USE_XINPUT2=1 MOZ_DISABLE_RDD_SANDBOX=1
 }
 
@@ -935,7 +934,7 @@ if [ "$MOBILE" = 1 ]; then
   else
     (
       while pidof kwin_wayland >/dev/null 2>&1; do
-        as_user env QSG_RHI_BACKEND=${QSG_RHI_BACKEND:-opengl} LP_NUM_THREADS=3 plasmashell -p org.kde.plasma.mobileshell >> /tmp/plasma.log 2>&1
+        as_user env QSG_RHI_BACKEND=${ONEOS_PLASMA_RHI_BACKEND:-opengl} LP_NUM_THREADS=3 plasmashell -p org.kde.plasma.mobileshell >> /tmp/plasma.log 2>&1
         pidof kwin_wayland >/dev/null 2>&1 || break
         echo "$(date +%T) oneos: plasmashell exited, respawning in 1s" >> /tmp/plasma.log
         sleep 1

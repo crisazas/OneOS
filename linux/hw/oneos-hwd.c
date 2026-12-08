@@ -171,8 +171,14 @@ static bool g_prox_blanked = false;
 static bool g_power_blanked = false;
 static bool g_effective_blanked = false;
 static bool g_internal_only_blanked = false;
+static atomic_bool g_dex_grab_want = false;
+static atomic_bool g_dex_grab_active = false;
+static double g_dex_sens = 2.3;
+static int g_dex_jump_dir = 1;
 static bool g_pending_lock_after_blank = false;
 static bool g_sess_locked = false;
+static bool g_dpms_was_on = false;
+static int g_dpms_off_streak = 0;
 static time_t g_lock_blank_at = 0;
 static time_t g_wakelock_until = 0;
 static bool g_wakelock_held = false;
@@ -188,6 +194,7 @@ static double g_ab_override_lux = -1.0;
 
 static void apply_screen_blank_state(void);
 static void set_internal_only_blank(bool off);
+static void write_small_file(const char *path, const char *val);
 static void wakelock_sync(void);
 static void ab_save_config(bool en);
 static void ab_on_lux(double lux, bool force);
@@ -217,7 +224,14 @@ static int hw_set_torch(sd_bus_message *msg, void *ud, sd_bus_error *err) {
 
 static int hw_toggle_power_sleep(sd_bus_message *msg, void *ud, sd_bus_error *err) {
     (void)ud; (void)err;
-    // If only internal phone OLED was turned off while using DP-1 external monitor,
+    // Fail-safe: if raw DeX trackpad grab is active, Power releases grab first without locking!
+    if (atomic_load(&g_dex_grab_want) || atomic_load(&g_dex_grab_active)) {
+        atomic_store(&g_dex_grab_want, false);
+        write_small_file("/run/x400-hw/dex_grab", "0\n");
+        if (g_internal_only_blanked) set_internal_only_blank(false);
+        return sd_bus_reply_method_return(msg, "b", 0);
+    }
+    // If only internal phone OLED was blacked out while using DP-1 external monitor,
     // Power button simply wakes the phone's internal screen without locking or touching DP-1!
     if (g_internal_only_blanked) {
         set_internal_only_blank(false);
@@ -853,47 +867,26 @@ static void set_internal_only_blank(bool off) {
     if (off == g_internal_only_blanked) return;
     char rep[128];
     if (off) {
+        // SAFE AMOLED BLACKOUT (SM8750 Qualcomm SDE):
+        // NEVER call output.DSI-1.disable while DP-1 is active (it wedges SDE TE/CRTC & kills DP-1!).
+        // Instead, oneos-dex-pad renders fullscreen pure #000000 AMOLED black (0.000 nit pixels OFF!),
+        // backlight drops to minimum (1), and touchscreen is grabbed (unless raw trackpad grab is active).
         int pre_bl = bl_read_int("brightness");
-        if (pre_bl > 0) g_saved_user_bl = pre_bl;
-        bl_write_raw(0);
-        hw_cmd("TOUCH_GRAB 1", rep, sizeof(rep), 1000);
-        // Disable DSI-1 CRTC via DRM so Samsung's ss_dsi_panel truly powers OFF (display_on=0, 0 nit!)
-        // while DP-1 becomes the clean standalone primary monitor at 0,0!
-        const char *args[] = {
-            "output.DP-1.enable", "output.DP-1.position.0,0", "output.DP-1.primary",
-            "output.DSI-1.disable", NULL
-        };
-        run_kscreen_args(args, 2500);
-        hw_cmd("SCREEN_BLANK 1", rep, sizeof(rep), 1000);
+        if (pre_bl > 1) g_saved_user_bl = pre_bl;
+        bl_write_int(1);
+        if (!atomic_load(&g_dex_grab_want))
+            hw_cmd("TOUCH_GRAB 1", rep, sizeof(rep), 1000);
         g_internal_only_blanked = true;
         write_small_file("/run/x400-hw/internal_off", "1\n");
-        hwlog("internal phone OLED truly OFF via DSI-1.disable (DP-1 standalone at 0,0, saved_bl=%d)", g_saved_user_bl);
+        hwlog("internal phone AMOLED blackout ON (DP-1 untouched & unlocked, saved_bl=%d)", g_saved_user_bl);
     } else {
-        hw_cmd("SCREEN_BLANK 0", rep, sizeof(rep), 1000);
-        int target = g_saved_user_bl > 0 ? g_saved_user_bl : bl_read_int("brightness");
-        if (target < 1) target = 250;
+        int target = g_saved_user_bl > 1 ? g_saved_user_bl : 250;
         bl_write_int(target);
-        if (g_dp_connected) {
-            const char *args[] = {
-                "output.DSI-1.enable", "output.DSI-1.position.0,0", "output.DSI-1.scale.3",
-                "output.DP-1.enable", "output.DP-1.position.360,0", "output.DP-1.primary", NULL
-            };
-            run_kscreen_args(args, 2500);
-        } else {
-            const char *args[] = {
-                "output.DSI-1.enable", "output.DSI-1.position.0,0", "output.DSI-1.scale.3",
-                "output.DSI-1.primary", NULL
-            };
-            run_kscreen_args(args, 2500);
-        }
-        usleep(140000);
-        bl_write_int(target > 1 ? target - 1 : target + 1);
-        usleep(15000);
-        bl_write_int(target);
-        hw_cmd("TOUCH_GRAB 0", rep, sizeof(rep), 1000);
+        if (!atomic_load(&g_dex_grab_want))
+            hw_cmd("TOUCH_GRAB 0", rep, sizeof(rep), 1000);
         g_internal_only_blanked = false;
         write_small_file("/run/x400-hw/internal_off", "0\n");
-        hwlog("internal phone OLED ON (bl=%d)", target);
+        hwlog("internal phone AMOLED blackout OFF (bl=%d)", target);
     }
     if (g_bus)
         sd_bus_emit_properties_changed(g_bus, "/org/oneos/Hardware", "org.oneos.Hardware", "InternalScreenOff", NULL);
@@ -917,9 +910,13 @@ static void check_dp_hotplug(void) {
         if (conn) {
             // DSI-1 is 1080x2340 at scale 3x -> 360x780 logical; place DP-1 flush at x=360 (no gap!)
             run_kscreen_timeout("output.DP-1.enable", "output.DP-1.position.360,0", NULL, 2000);
-        } else if (g_internal_only_blanked) {
-            // Always restore phone OLED automatically when external monitor is unplugged
-            set_internal_only_blank(false);
+        } else {
+            // Always release raw trackpad grab & restore phone OLED automatically when DP-1 is unplugged
+            if (atomic_load(&g_dex_grab_want)) {
+                atomic_store(&g_dex_grab_want, false);
+                write_small_file("/run/x400-hw/dex_grab", "0\n");
+            }
+            if (g_internal_only_blanked) set_internal_only_blank(false);
         }
         wakelock_sync();
     }
@@ -1905,7 +1902,16 @@ static void uinput_handle_cmd(const char *s) {
         uinput_emit(EV_SYN, SYN_REPORT, 0);
     } else if (strncmp(s, "JUMP", 4) == 0) {
         int dir = (s[4] == ' ' && (s[5] == 'L' || s[5] == 'l')) ? -1 : 1;
+        g_dex_jump_dir = dir;
         uinput_jump_external(dir);
+    } else if (strncmp(s, "GRAB", 4) == 0) {
+        int on = 0;
+        sscanf(s + 4, "%d", &on);
+        atomic_store(&g_dex_grab_want, on != 0);
+        write_small_file("/run/x400-hw/dex_grab", on ? "1\n" : "0\n");
+    } else if (strncmp(s, "SENS", 4) == 0) {
+        double v = 2.3;
+        if (sscanf(s + 4, "%lf", &v) == 1 && v >= 0.5 && v <= 6.0) g_dex_sens = v;
     } else if (s[0] == 'K') {
         int code = 0;
         if (sscanf(s + 1, "%d", &code) == 1 && code >= 1 && code <= 127)
@@ -2010,10 +2016,276 @@ static void handle_ws_client(int cfd) {
     }
 }
 
+static uint64_t now_ms_mono(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+static int open_sec_touchscreen(int *max_x, int *max_y) {
+    *max_x = 4095;
+    *max_y = 4095;
+    char path[64], name[128];
+    int fd = -1;
+    for (int i = 0; i < 24; i++) {
+        snprintf(path, sizeof(path), "/dev/input/event%d", i);
+        int t = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (t < 0) continue;
+        memset(name, 0, sizeof(name));
+        if (ioctl(t, EVIOCGNAME(sizeof(name) - 1), name) >= 0 && strstr(name, "sec_touchscreen")) {
+            fd = t;
+            break;
+        }
+        close(t);
+    }
+    if (fd < 0) fd = open("/dev/input/event7", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd >= 0) {
+        struct input_absinfo ax, ay;
+        if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax) == 0 && ax.maximum > 100) *max_x = ax.maximum;
+        if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay) == 0 && ay.maximum > 100) *max_y = ay.maximum;
+    }
+    return fd;
+}
+
+static void *dex_raw_trackpad_thread(void *arg) {
+    (void)arg;
+    while (!g_stop) {
+        if (!atomic_load(&g_dex_grab_want)) {
+            usleep(40000);
+            continue;
+        }
+        int max_x = 4095, max_y = 4095;
+        int tfd = open_sec_touchscreen(&max_x, &max_y);
+        if (tfd < 0) {
+            hwlog("dex-raw: failed to open sec_touchscreen: %s", strerror(errno));
+            atomic_store(&g_dex_grab_want, false);
+            write_small_file("/run/x400-hw/dex_grab", "0\n");
+            usleep(200000);
+            continue;
+        }
+        if (ioctl(tfd, EVIOCGRAB, 1) < 0) {
+            hwlog("dex-raw: EVIOCGRAB failed: %s", strerror(errno));
+            close(tfd);
+            atomic_store(&g_dex_grab_want, false);
+            write_small_file("/run/x400-hw/dex_grab", "0\n");
+            usleep(200000);
+            continue;
+        }
+        atomic_store(&g_dex_grab_active, true);
+        hwlog("dex-raw: grabbed sec_touchscreen (%dx%d) — KWin cursor stays 100%% visible!", max_x, max_y);
+
+        // Immediately jump pointer onto DP-1 so cursor is visible right away
+        pthread_mutex_lock(&g_uinput_mu);
+        if (uinput_ensure_open()) {
+            uinput_jump_external(g_dex_jump_dir);
+            // Tiny nudge guarantees KWin unhides pointer even if already on DP-1
+            uinput_emit(EV_REL, REL_X, 2);
+            uinput_emit(EV_SYN, SYN_REPORT, 0);
+        }
+        pthread_mutex_unlock(&g_uinput_mu);
+
+        // Multitouch Protocol B state (up to 10 slots)
+        struct { bool active; int x, y; } sl[10];
+        memset(sl, 0, sizeof(sl));
+        int cur_slot = 0;
+        int primary = -1;
+        int last_x = 0, last_y = 0, start_x = 0, start_y = 0;
+        double frac_x = 0.0, frac_y = 0.0, scr_y = 0.0, scr_x = 0.0;
+        uint64_t press_ms = 0, last_tap_ms = 0;
+        int max_pts = 0;
+        bool moved = false, tap_drag = false;
+        int held_zone_btn = 0; // 1=left, 2=right, 9=exit zone
+
+        // Scale raw coordinates (0..4095) into logical trackpad units (~360x780)
+        double sx_scale = 360.0 / (double)max_x;
+        double sy_scale = 780.0 / (double)max_y;
+        int bar_y = (max_y * 90) / 100; // bottom 10% = [Izq. | Salir Touchpad | Der.]
+
+        while (!g_stop && atomic_load(&g_dex_grab_want)) {
+            struct pollfd pf = { .fd = tfd, .events = POLLIN };
+            int pr = poll(&pf, 1, 50);
+            if (pr <= 0) continue;
+            struct input_event evs[64];
+            ssize_t r = read(tfd, evs, sizeof(evs));
+            if (r <= 0) continue;
+            int nev = (int)(r / (ssize_t)sizeof(struct input_event));
+            for (int i = 0; i < nev; i++) {
+                struct input_event *e = &evs[i];
+                if (e->type == EV_ABS) {
+                    if (e->code == ABS_MT_SLOT) {
+                        if (e->value >= 0 && e->value < 10) cur_slot = e->value;
+                    } else if (e->code == ABS_MT_TRACKING_ID) {
+                        sl[cur_slot].active = (e->value >= 0);
+                    } else if (e->code == ABS_MT_POSITION_X) {
+                        sl[cur_slot].x = e->value;
+                    } else if (e->code == ABS_MT_POSITION_Y) {
+                        sl[cur_slot].y = e->value;
+                    }
+                } else if (e->type == EV_SYN && e->code == SYN_REPORT) {
+                    int cnt = 0, first_s = -1;
+                    for (int k = 0; k < 10; k++) {
+                        if (sl[k].active) { cnt++; if (first_s < 0) first_s = k; }
+                    }
+                    uint64_t now = now_ms_mono();
+
+                    if (cnt == 0) {
+                        // All fingers lifted
+                        if (held_zone_btn == 1 || held_zone_btn == 2) {
+                            uint16_t code = (held_zone_btn == 2) ? BTN_RIGHT : BTN_LEFT;
+                            pthread_mutex_lock(&g_uinput_mu);
+                            uinput_emit(EV_KEY, code, 0);
+                            uinput_emit(EV_SYN, SYN_REPORT, 0);
+                            pthread_mutex_unlock(&g_uinput_mu);
+                        } else if (held_zone_btn == 9) {
+                            // Bottom-center zone tapped -> EXIT trackpad grab cleanly!
+                            atomic_store(&g_dex_grab_want, false);
+                            write_small_file("/run/x400-hw/dex_grab", "0\n");
+                        } else if (tap_drag) {
+                            tap_drag = false;
+                            pthread_mutex_lock(&g_uinput_mu);
+                            uinput_emit(EV_KEY, BTN_LEFT, 0);
+                            uinput_emit(EV_SYN, SYN_REPORT, 0);
+                            pthread_mutex_unlock(&g_uinput_mu);
+                        } else if (primary >= 0 && !moved && (now - press_ms) < 250) {
+                            uint16_t code = (max_pts >= 3) ? BTN_MIDDLE : (max_pts == 2 ? BTN_RIGHT : BTN_LEFT);
+                            pthread_mutex_lock(&g_uinput_mu);
+                            uinput_emit(EV_KEY, code, 1);
+                            uinput_emit(EV_SYN, SYN_REPORT, 0);
+                            usleep(10000);
+                            uinput_emit(EV_KEY, code, 0);
+                            uinput_emit(EV_SYN, SYN_REPORT, 0);
+                            pthread_mutex_unlock(&g_uinput_mu);
+                            if (max_pts == 1) last_tap_ms = now;
+                        }
+                        held_zone_btn = 0;
+                        primary = -1;
+                        max_pts = 0;
+                        moved = false;
+                        continue;
+                    }
+
+                    if (primary < 0) {
+                        primary = first_s;
+                        last_x = start_x = sl[primary].x;
+                        last_y = start_y = sl[primary].y;
+                        press_ms = now;
+                        max_pts = cnt;
+                        moved = false;
+                        frac_x = frac_y = scr_x = scr_y = 0.0;
+
+                        // Check bottom 10% tactile button bar [Izq. | Salir Touchpad | Der.]
+                        if (cnt == 1 && start_y > bar_y) {
+                            if (start_x < max_x / 3) {
+                                held_zone_btn = 1;
+                                pthread_mutex_lock(&g_uinput_mu);
+                                uinput_emit(EV_KEY, BTN_LEFT, 1);
+                                uinput_emit(EV_SYN, SYN_REPORT, 0);
+                                pthread_mutex_unlock(&g_uinput_mu);
+                            } else if (start_x > (max_x * 2) / 3) {
+                                held_zone_btn = 2;
+                                pthread_mutex_lock(&g_uinput_mu);
+                                uinput_emit(EV_KEY, BTN_RIGHT, 1);
+                                uinput_emit(EV_SYN, SYN_REPORT, 0);
+                                pthread_mutex_unlock(&g_uinput_mu);
+                            } else {
+                                held_zone_btn = 9; // Exit grab on release!
+                            }
+                            continue;
+                        }
+
+                        // Double-tap-and-hold -> Tap-and-drag!
+                        if (cnt == 1 && last_tap_ms > 0 && (now - last_tap_ms) < 260) {
+                            tap_drag = true;
+                            last_tap_ms = 0;
+                            pthread_mutex_lock(&g_uinput_mu);
+                            uinput_emit(EV_KEY, BTN_LEFT, 1);
+                            uinput_emit(EV_SYN, SYN_REPORT, 0);
+                            pthread_mutex_unlock(&g_uinput_mu);
+                        }
+                        continue;
+                    }
+
+                    if (held_zone_btn) continue;
+
+                    if (!sl[primary].active) {
+                        primary = first_s;
+                        last_x = sl[primary].x;
+                        last_y = sl[primary].y;
+                        continue;
+                    }
+                    if (cnt > max_pts) max_pts = cnt;
+
+                    int rdx = sl[primary].x - last_x;
+                    int rdy = sl[primary].y - last_y;
+                    last_x = sl[primary].x;
+                    last_y = sl[primary].y;
+                    if (rdx == 0 && rdy == 0) continue;
+
+                    double dx = (double)rdx * sx_scale;
+                    double dy = (double)rdy * sy_scale;
+                    if (fabs((sl[primary].x - start_x) * sx_scale) > 5.0 ||
+                        fabs((sl[primary].y - start_y) * sy_scale) > 5.0)
+                        moved = true;
+
+                    if (cnt >= 2) {
+                        scr_y += dy;
+                        scr_x += dx;
+                        int wy = 0, wx = 0;
+                        if (fabs(scr_y) >= 16.0) { wy = (int)(scr_y / 16.0); scr_y -= wy * 16.0; }
+                        if (fabs(scr_x) >= 22.0) { wx = (int)(scr_x / 22.0); scr_x -= wx * 22.0; }
+                        if (wy || wx) {
+                            pthread_mutex_lock(&g_uinput_mu);
+                            if (wy) uinput_emit(EV_REL, REL_WHEEL, wy);
+                            if (wx) uinput_emit(EV_REL, REL_HWHEEL, -wx);
+                            uinput_emit(EV_SYN, SYN_REPORT, 0);
+                            pthread_mutex_unlock(&g_uinput_mu);
+                        }
+                    } else {
+                        double spd = hypot(dx, dy);
+                        double gain = g_dex_sens * (1.0 + fmin(spd / 18.0, 1.8));
+                        frac_x += dx * gain;
+                        frac_y += dy * gain;
+                        int ix = (int)frac_x;
+                        int iy = (int)frac_y;
+                        frac_x -= ix;
+                        frac_y -= iy;
+                        if (ix || iy) {
+                            pthread_mutex_lock(&g_uinput_mu);
+                            if (ix) uinput_emit(EV_REL, REL_X, ix);
+                            if (iy) uinput_emit(EV_REL, REL_Y, iy);
+                            uinput_emit(EV_SYN, SYN_REPORT, 0);
+                            pthread_mutex_unlock(&g_uinput_mu);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Clean release of any held buttons + EVIOCGRAB
+        if (tap_drag || held_zone_btn == 1 || held_zone_btn == 2) {
+            pthread_mutex_lock(&g_uinput_mu);
+            uinput_emit(EV_KEY, BTN_LEFT, 0);
+            uinput_emit(EV_KEY, BTN_RIGHT, 0);
+            uinput_emit(EV_SYN, SYN_REPORT, 0);
+            pthread_mutex_unlock(&g_uinput_mu);
+        }
+        ioctl(tfd, EVIOCGRAB, 0);
+        close(tfd);
+        atomic_store(&g_dex_grab_active, false);
+        write_small_file("/run/x400-hw/dex_grab", "0\n");
+        hwlog("dex-raw: released sec_touchscreen grab");
+    }
+    return NULL;
+}
+
 static void *ws_client_thread(void *arg) {
     int cfd = (int)(intptr_t)arg;
     handle_ws_client(cfd);
     close(cfd);
+    if (atomic_load(&g_dex_grab_want)) {
+        atomic_store(&g_dex_grab_want, false);
+        write_small_file("/run/x400-hw/dex_grab", "0\n");
+    }
     return NULL;
 }
 
@@ -2106,6 +2378,7 @@ static int run_system_daemon(void) {
     ab_load_config();
     write_small_file("/run/x400-hw/screen_off", "0\n");
     write_small_file("/run/x400-hw/internal_off", "0\n");
+    write_small_file("/run/x400-hw/dex_grab", "0\n");
     wakelock_sync();
     {
         char rep[256];
@@ -2123,9 +2396,9 @@ static int run_system_daemon(void) {
         write_small_file("/run/x400-hw/fp_enrolled", fb);
     }
     hwlog("auto-brightness=%s max_bl=%d", g_ab_enabled ? "ON" : "OFF", g_ab_max_bl);
-    pthread_t dex_thr;
-    bool dex_thr_ok = (pthread_create(&dex_thr, NULL, dex_pad_thread, NULL) == 0);
-    if (dex_thr_ok) pthread_detach(dex_thr);
+    pthread_t dex_thr, dex_raw_thr;
+    if (pthread_create(&dex_thr, NULL, dex_pad_thread, NULL) == 0) pthread_detach(dex_thr);
+    if (pthread_create(&dex_raw_thr, NULL, dex_raw_trackpad_thread, NULL) == 0) pthread_detach(dex_raw_thr);
 
     while (!g_stop) {
         while ((r = sd_bus_process(g_bus, NULL)) > 0) {}
@@ -2151,12 +2424,24 @@ static int run_system_daemon(void) {
         ab_tick();
         check_dp_hotplug();
         fp_poll_result();
-        // If PowerDevil turned DRM DPMS off on AC/USB idle, sync state & lock silently AFTER screen is already off
-        if (!g_effective_blanked && !g_internal_only_blanked && !g_dp_connected && !g_earpiece_active &&
-            time(NULL) >= g_wakelock_until && dsi_panel_is_dpms_off()) {
-            g_power_blanked = true;
-            g_pending_lock_after_blank = true;
-            apply_screen_blank_state();
+        // If PowerDevil turned DRM DPMS off on AC/USB idle (sustained On -> Off for >= 2s, ignoring mode-switch blips),
+        // sync state & lock silently AFTER screen is already off.
+        bool dpms_off = dsi_panel_is_dpms_off();
+        if (!dpms_off) {
+            g_dpms_was_on = true;
+            g_dpms_off_streak = 0;
+        } else if (g_dpms_was_on && !g_effective_blanked && !g_internal_only_blanked &&
+                   !g_dp_connected && !g_earpiece_active && time(NULL) >= g_wakelock_until) {
+            g_dpms_off_streak++;
+            if (g_dpms_off_streak >= 8) {
+                g_dpms_was_on = false;
+                g_dpms_off_streak = 0;
+                g_power_blanked = true;
+                g_pending_lock_after_blank = true;
+                apply_screen_blank_state();
+            }
+        } else {
+            g_dpms_off_streak = 0;
         }
         if (g_lock_blank_at > 0 && !g_effective_blanked && g_sess_locked &&
             !g_dp_connected && !g_earpiece_active && time(NULL) >= g_lock_blank_at) {

@@ -55,9 +55,11 @@ case "$cmd" in
     st=$(cat /sys/class/drm/card0-DP-1/status 2>/dev/null || echo disconnected)
     mode=$(head -n 1 /sys/class/drm/card0-DP-1/modes 2>/dev/null || true)
     ioff=$(cat /run/x400-hw/internal_off 2>/dev/null || echo 0)
-    printf '{"connected":%s,"mode":"%s","internal_off":%s}\n' \
+    dgrab=$(cat /run/x400-hw/dex_grab 2>/dev/null || echo 0)
+    printf '{"connected":%s,"mode":"%s","internal_off":%s,"dex_grab":%s}\n' \
       "$([ "$st" = connected ] && echo true || echo false)" "$mode" \
-      "$([ "$ioff" = 1 ] && echo true || echo false)"
+      "$([ "$ioff" = 1 ] && echo true || echo false)" \
+      "$([ "$dgrab" = 1 ] && echo true || echo false)"
     ;;
   dex-only|phone-off)
     ensure_kwin_multiscreen
