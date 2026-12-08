@@ -749,7 +749,7 @@ grp radio
 
 if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
   # Direct DRM/KMS mode for KWin 6 (NoopSession opens /dev/dri/card0 and touchscreen directly)
-  mkdir -p /run/udev/data
+  mkdir -p /run/udev/data /run/udev/rules.d /run/oneos-empty-udev
   printf 'I:1\nE:ID_SEAT=seat0\n' > /run/udev/data/c226:0
   printf 'I:1\nE:ID_SEAT=seat0\n' > /run/udev/data/c226:128
   if [ -c "$TOUCH_DEV" ]; then
@@ -760,6 +760,22 @@ if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
       TMIN=$((0x${TMN##*:}))
       printf 'I:1\nE:ID_INPUT=1\nE:ID_INPUT_TOUCHSCREEN=1\nE:ID_SEAT=seat0\n' > "/run/udev/data/c${TMAJ}:${TMIN}"
     fi
+  fi
+  # Start rules-less systemd-udevd (guest mount ns only) so KWin 6 receives live DRM HOTPLUG=1
+  # events (USB-C DisplayPort DP-1) and USB-C keyboard/mouse hotplug without ever touching Android /dev perms.
+  if [ -x /usr/lib/systemd/systemd-udevd ] && ! pidof systemd-udevd >/dev/null 2>&1; then
+    [ -d /usr/lib/udev/rules.d ] && mount --bind /run/oneos-empty-udev /usr/lib/udev/rules.d 2>/dev/null || true
+    [ -d /etc/udev/rules.d ] && mount --bind /run/oneos-empty-udev /etc/udev/rules.d 2>/dev/null || true
+    cat > /run/udev/rules.d/10-oneos-seat.rules <<'UDEVR'
+SUBSYSTEM=="drm", ENV{ID_SEAT}="seat0"
+SUBSYSTEM=="input", ENV{ID_SEAT}="seat0", ENV{ID_INPUT}="1"
+SUBSYSTEM=="input", ATTRS{name}=="sec_touchscreen", ENV{ID_INPUT_TOUCHSCREEN}="1"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="", ATTRS{capabilities/rel}!="", ENV{ID_INPUT_MOUSE}="1"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="", ATTRS{capabilities/ev}=="*120013*", ENV{ID_INPUT_KEYBOARD}="1"
+UDEVR
+    /usr/lib/systemd/systemd-udevd --daemon > /tmp/udevd.log 2>&1 || true
+    udevadm trigger --action=add --subsystem-match=drm --subsystem-match=input 2>/dev/null || true
+    udevadm settle --timeout=3 2>/dev/null || true
   fi
   export KWIN_DRM_DEVICES=${DISPLAY_DRM_DEV:-/dev/dri/card0}
   [ -e /tmp/x400-debug ] && export QT_LOGGING_RULES="kwin_wayland_drm.debug=true;kwin_core.warning=true"

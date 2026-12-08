@@ -1200,6 +1200,27 @@ while true; do
             echo "$(date) added adb to usb.config (was: $cfg)" >> "$LOG"
             ;;
     esac
+    # Recover USB gadget UDC binding if Type-C switched to host/DP-AltMode and returned to device mode
+    if [ -r /config/usb_gadget/g1/UDC ] && [ -r /sys/class/typec/port0/data_role ]; then
+        dr=$(cat /sys/class/typec/port0/data_role 2>/dev/null || true)
+        udc=$(cat /config/usb_gadget/g1/UDC 2>/dev/null || true)
+        case "$dr" in
+            *\[device\]*)
+                if [ -z "$udc" ]; then
+                    avail=$(ls /sys/class/udc 2>/dev/null | head -n 1)
+                    if [ -n "$avail" ]; then
+                        echo "$(date) USB gadget UDC unbound in device role, re-binding $avail" >> "$LOG"
+                        setprop sys.usb.config none 2>/dev/null
+                        sleep 1
+                        setprop sys.usb.config adb 2>/dev/null
+                        sleep 1
+                        [ -z "$(cat /config/usb_gadget/g1/UDC 2>/dev/null)" ] && echo "$avail" > /config/usb_gadget/g1/UDC 2>/dev/null || true
+                        setprop ctl.start adbd 2>/dev/null
+                    fi
+                fi
+                ;;
+        esac
+    fi
     case "$usb" in
         *adb*) ;;
         "")

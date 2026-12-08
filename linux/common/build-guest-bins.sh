@@ -102,8 +102,8 @@ if [ -f "$ROOT/linux/cellular/oneos-mm.c" ] && [ -f "$R/usr/include/systemd/sd-b
     $CC $COMMON_CF "$ROOT/linux/cellular/oneos-mm.c" -o "$OUT/oneos-mm" $COMMON_LD -lsystemd
 fi
 if [ -f "$ROOT/linux/hw/oneos-hwd.c" ] && [ -f "$R/usr/include/systemd/sd-bus.h" ]; then
-    echo "== [$DISTRO] building oneos-hwd (Flashlight + Haptics + GeoClue2 GNSS + Power + AutoBrightness bridge)"
-    $CC $COMMON_CF "$ROOT/linux/hw/oneos-hwd.c" -o "$OUT/oneos-hwd" $COMMON_LD -lsystemd -lm
+    echo "== [$DISTRO] building oneos-hwd (Hardware + GeoClue2 + login1 + fprintd bridge)"
+    $CC $COMMON_CF "$ROOT/linux/hw/oneos-hwd.c" -o "$OUT/oneos-hwd" $COMMON_LD -lsystemd -lm -lpthread
 fi
 
 echo "== [$DISTRO] building distro-agnostic x400_kwin_input.so, x400_wlr_rgba.so, drm_filter_virtual.so, and libv4l2_msm_vidc.so"

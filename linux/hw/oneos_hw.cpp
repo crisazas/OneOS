@@ -127,6 +127,9 @@ static bool g_nfc_active = false;
 static std::atomic<int> g_nfc_event{-1};
 static std::atomic<int> g_nfc_rsp_cnt{0};
 static std::mutex g_nfc_mtx;
+static std::mutex g_nfc_data_mtx;
+static std::vector<uint8_t> g_nfc_last_data;
+static std::atomic<int> g_nfc_data_seq{0};
 
 // Fingerprint transient callback state
 static std::mutex g_fp_mtx;
@@ -605,15 +608,167 @@ static std::string fmt_hex_uid(const uint8_t *p, size_t n) {
     return out;
 }
 
+static std::string json_escape(const std::string &s) {
+    std::string o;
+    o.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        if (c == '"' || c == '\\') { o.push_back('\\'); o.push_back(static_cast<char>(c)); }
+        else if (c == '\n') o.append("\\n");
+        else if (c == '\r') o.append("\\r");
+        else if (c == '\t') o.append("\\t");
+        else if (c >= 0x20 && c < 0x7f) o.push_back(static_cast<char>(c));
+    }
+    return o;
+}
+
+static bool parse_ndef_bytes(const std::vector<uint8_t> &mem, std::string &out_type, std::string &out_val) {
+    // Scan Type 2 Tag TLV blocks for NDEF Message TLV (0x03)
+    size_t i = 0;
+    while (i < mem.size()) {
+        uint8_t t = mem[i++];
+        if (t == 0x00) continue; // NULL TLV
+        if (t == 0xFE) break;    // Terminator TLV
+        if (i >= mem.size()) break;
+        size_t len = mem[i++];
+        if (len == 0xFF) {
+            if (i + 2 > mem.size()) break;
+            len = (static_cast<size_t>(mem[i]) << 8) | mem[i + 1];
+            i += 2;
+        }
+        if (t == 0x03 && len > 2 && i < mem.size()) {
+            size_t avail = std::min(len, mem.size() - i);
+            const uint8_t *r = mem.data() + i;
+            uint8_t hdr = r[0];
+            uint8_t tnf = hdr & 0x07;
+            bool sr = (hdr & 0x10) != 0;
+            bool il = (hdr & 0x08) != 0;
+            size_t pos = 1;
+            if (pos >= avail) break;
+            uint8_t type_len = r[pos++];
+            size_t pay_len = 0;
+            if (sr) {
+                if (pos >= avail) break;
+                pay_len = r[pos++];
+            } else {
+                if (pos + 4 > avail) break;
+                pay_len = (static_cast<size_t>(r[pos]) << 24) | (static_cast<size_t>(r[pos + 1]) << 16) |
+                          (static_cast<size_t>(r[pos + 2]) << 8) | r[pos + 3];
+                pos += 4;
+            }
+            uint8_t id_len = 0;
+            if (il) {
+                if (pos >= avail) break;
+                id_len = r[pos++];
+            }
+            if (pos + type_len + id_len > avail) break;
+            std::string rtype(reinterpret_cast<const char *>(r + pos), type_len);
+            pos += type_len + id_len;
+            size_t plen = std::min(pay_len, avail - pos);
+            const uint8_t *pay = r + pos;
+            if (tnf == 1 && rtype == "U" && plen >= 1) {
+                static const char *kUriPfx[] = {
+                    "", "http://www.", "https://www.", "http://", "https://", "tel:", "mailto:",
+                    "ftp://anonymous:anonymous@", "ftp://ftp.", "ftps://", "sftp://", "smb://",
+                    "nfs://", "ftp://", "dav://", "news:", "telnet://", "imap:", "rtsp://",
+                    "urn:", "pop:", "sip:", "sips:", "tftp:", "btspp://", "btl2cap://", "btgoep://",
+                    "tcpobex://", "irdaobex://", "file://", "urn:epc:id:", "urn:epc:tag:",
+                    "urn:epc:pat:", "urn:epc:raw:", "urn:epc:", "urn:nfc:"
+                };
+                uint8_t code = pay[0];
+                const char *pfx = (code < sizeof(kUriPfx) / sizeof(kUriPfx[0])) ? kUriPfx[code] : "";
+                out_type = "uri";
+                out_val = std::string(pfx) + std::string(reinterpret_cast<const char *>(pay + 1), plen - 1);
+                return true;
+            }
+            if (tnf == 1 && rtype == "T" && plen >= 1) {
+                size_t lang_len = pay[0] & 0x3F;
+                if (1 + lang_len <= plen) {
+                    out_type = "text";
+                    out_val.assign(reinterpret_cast<const char *>(pay + 1 + lang_len), plen - 1 - lang_len);
+                    return true;
+                }
+            }
+            if (tnf == 2 && rtype == "application/vnd.wfa.wsc" && plen >= 4) {
+                std::string ssid, key;
+                size_t k = 0;
+                while (k + 4 <= plen) {
+                    uint16_t attr = (static_cast<uint16_t>(pay[k]) << 8) | pay[k + 1];
+                    uint16_t alen = (static_cast<uint16_t>(pay[k + 2]) << 8) | pay[k + 3];
+                    k += 4;
+                    if (k + alen > plen) break;
+                    if (attr == 0x100E) {
+                        // Credential container: parse inner TLVs
+                        size_t j = k, kend = k + alen;
+                        while (j + 4 <= kend) {
+                            uint16_t ia = (static_cast<uint16_t>(pay[j]) << 8) | pay[j + 1];
+                            uint16_t il2 = (static_cast<uint16_t>(pay[j + 2]) << 8) | pay[j + 3];
+                            j += 4;
+                            if (j + il2 > kend) break;
+                            if (ia == 0x1045) ssid.assign(reinterpret_cast<const char *>(pay + j), il2);
+                            else if (ia == 0x1027) key.assign(reinterpret_cast<const char *>(pay + j), il2);
+                            j += il2;
+                        }
+                    } else if (attr == 0x1045) {
+                        ssid.assign(reinterpret_cast<const char *>(pay + k), alen);
+                    } else if (attr == 0x1027) {
+                        key.assign(reinterpret_cast<const char *>(pay + k), alen);
+                    }
+                    k += alen;
+                }
+                if (!ssid.empty()) {
+                    out_type = "wifi";
+                    out_val = ssid + "\t" + key;
+                    return true;
+                }
+            }
+            break;
+        }
+        i += len;
+    }
+    return false;
+}
+
+static bool nfc_t2t_read_ndef(std::string &out_type, std::string &out_val) {
+    std::vector<uint8_t> mem;
+    mem.reserve(64);
+    for (uint8_t page = 4; page <= 16; page += 4) {
+        int before = g_nfc_data_seq.load();
+        const uint8_t cmd[] = { 0x00, 0x00, 0x02, 0x30, page }; // NCI Data (Conn 0): T2T READ(page)
+        {
+            std::lock_guard<std::mutex> lk(g_nfc_mtx);
+            if (!g_nfc_active || !g_nfc || !nfc_write_nci(cmd, sizeof(cmd))) return false;
+        }
+        for (int w = 0; w < 12 && g_nfc_data_seq.load() == before; w++) usleep(15000);
+        if (g_nfc_data_seq.load() == before) break;
+        std::vector<uint8_t> rx;
+        {
+            std::lock_guard<std::mutex> dlk(g_nfc_data_mtx);
+            rx = g_nfc_last_data;
+        }
+        // NCI Data packet: [0..2]=header, [3..18]=16 bytes of 4 pages, trailing status byte may be present
+        if (rx.size() < 19) break;
+        mem.insert(mem.end(), rx.begin() + 3, rx.begin() + 19);
+        if (mem.size() >= 16 && mem[0] != 0x03 && mem[0] != 0x00 && mem[0] != 0x01) break;
+    }
+    return !mem.empty() && parse_ndef_bytes(mem, out_type, out_val);
+}
+
 static binder_status_t nfc_cb_tx(AIBinder *, transaction_code_t code, const AParcel *in, AParcel *out) {
     if (code == FIRST_CALL_TRANSACTION + 0) { // sendData(byte[] data)
         std::vector<uint8_t> pkt;
         if (AParcel_readByteArray(in, &pkt, nfc_alloc_bytes) == STATUS_OK && pkt.size() >= 3) {
             uint8_t mt_gid = pkt[0], oid = pkt[1];
-            if ((mt_gid & 0xE0) == 0x40) {
+            if ((mt_gid & 0xE0) == 0x00) { // NCI Data packet (tag response)
+                {
+                    std::lock_guard<std::mutex> dlk(g_nfc_data_mtx);
+                    g_nfc_last_data = pkt;
+                }
+                g_nfc_data_seq.fetch_add(1);
+            } else if ((mt_gid & 0xE0) == 0x40) {
                 g_nfc_rsp_cnt.fetch_add(1);
             } else if (mt_gid == 0x61 && oid == 0x05 && pkt.size() >= 10) {
                 // NCI RF_INTF_ACTIVATED_NTF: [3]=rf_disc_id [4]=iface [5]=proto [6]=tech_mode [7]=max_payload [8]=credits [9]=tech_params_len
+                uint8_t proto = pkt[5];
                 uint8_t tech = pkt[6];
                 uint8_t tlen = pkt[9];
                 const char *tname = "NFC";
@@ -634,12 +789,20 @@ static binder_status_t nfc_cb_tx(AIBinder *, transaction_code_t code, const APar
                     uid = fmt_hex_uid(&pkt[12], 8);
                 }
                 if (uid.empty()) uid = fmt_hex_uid(pkt.data() + 3, std::min<size_t>(pkt.size() - 3, 8));
-                logi("NFC tag detected: %s UID=%s", tname, uid.c_str());
-                char jb[256];
-                snprintf(jb, sizeof(jb), "{\"event\":\"nfc\",\"tech\":\"%s\",\"uid\":\"%s\"}", tname, uid.c_str());
-                broadcast_event(jb);
-                // Re-arm RF discovery after a brief debounce so the next tag can be scanned
-                std::thread([]() {
+                std::string tname_s(tname);
+                // Read optional T2T NDEF payload off-callback, emit event, then re-arm RF discovery
+                std::thread([tname_s, uid, proto]() {
+                    std::string ndef_type = "none", ndef_val;
+                    if (proto == 0x02) {
+                        nfc_t2t_read_ndef(ndef_type, ndef_val);
+                    }
+                    logi("NFC tag detected: %s UID=%s ndef=%s:'%s'",
+                         tname_s.c_str(), uid.c_str(), ndef_type.c_str(), ndef_val.c_str());
+                    std::string jb = std::string("{\"event\":\"nfc\",\"tech\":\"") + tname_s +
+                                     "\",\"uid\":\"" + uid +
+                                     "\",\"ndef_type\":\"" + ndef_type +
+                                     "\",\"ndef\":\"" + json_escape(ndef_val) + "\"}";
+                    broadcast_event(jb);
                     usleep(600000);
                     std::lock_guard<std::mutex> lk(g_nfc_mtx);
                     if (g_nfc_active && g_nfc) {
@@ -959,6 +1122,13 @@ static std::string handle_cmd(const std::string &line) {
         if (!en) g_prox_near.store(false);
         logi("PROX_ENABLE %d", en != 0 ? 1 : 0);
         return std::string("{\"ok\":true,\"prox_enabled\":") + (en ? "true" : "false") + "}";
+    }
+    if (cmd == "TOUCH_GRAB") {
+        int grab = 0;
+        ss >> grab;
+        std::lock_guard<std::mutex> lk(g_hw_mtx);
+        touch_grab_set(grab != 0);
+        return std::string("{\"ok\":true,\"grabbed\":") + (g_touch_grab_fd >= 0 ? "true" : "false") + "}";
     }
     if (cmd == "SCREEN_BLANK") {
         int blank = 0;

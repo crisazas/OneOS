@@ -12,7 +12,9 @@
 #include <fcntl.h>
 #include <math.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -200,7 +202,13 @@ static int hw_set_torch(sd_bus_message *msg, void *ud, sd_bus_error *err) {
 
 static int hw_toggle_power_sleep(sd_bus_message *msg, void *ud, sd_bus_error *err) {
     (void)ud; (void)err;
-    g_power_blanked = !g_power_blanked;
+    if (g_effective_blanked) {
+        // Power button is ALWAYS an unconditional wake/escape hatch (even if prox_blanked was set)
+        g_power_blanked = false;
+        g_prox_blanked = false;
+    } else {
+        g_power_blanked = true;
+    }
     apply_screen_blank_state();
     return sd_bus_reply_method_return(msg, "b", g_effective_blanked ? 1 : 0);
 }
@@ -210,15 +218,21 @@ static int hw_set_power_sleep(sd_bus_message *msg, void *ud, sd_bus_error *err) 
     int off = 0;
     int r = sd_bus_message_read(msg, "b", &off);
     if (r < 0) return r;
-    g_power_blanked = (off != 0);
+    if (!off) {
+        g_power_blanked = false;
+        g_prox_blanked = false;
+    } else {
+        g_power_blanked = true;
+    }
     apply_screen_blank_state();
     return sd_bus_reply_method_return(msg, "b", g_effective_blanked ? 1 : 0);
 }
 
 static int hw_wake_screen(sd_bus_message *msg, void *ud, sd_bus_error *err) {
     (void)ud; (void)err;
-    if (g_power_blanked) {
+    if (g_power_blanked || (!g_earpiece_active && g_prox_blanked)) {
         g_power_blanked = false;
+        if (!g_earpiece_active) g_prox_blanked = false;
         apply_screen_blank_state();
     }
     return sd_bus_reply_method_return(msg, "b", g_effective_blanked ? 0 : 1);
@@ -552,11 +566,14 @@ static void ab_on_lux(double lux, bool force) {
     }
 }
 
+static time_t g_ab_start_ts = 0;
+
 static void ab_tick(void) {
     if (!g_ab_enabled || g_effective_blanked || g_ab_target < 0 || g_ab_manual_override) return;
+    if (g_ab_start_ts == 0) g_ab_start_ts = time(NULL);
     int cur = bl_read_int("brightness");
     if (cur < 0) return;
-    if (g_ab_last_written > 0) {
+    if (g_ab_last_written > 0 && (time(NULL) - g_ab_start_ts) >= 5) {
         int tol = g_ab_last_written / 10;
         if (tol < 60) tol = 60;
         if (abs(cur - g_ab_last_written) > tol) {
@@ -584,7 +601,7 @@ static void ab_tick(void) {
     if (bl_write_int(next)) g_ab_last_written = next;
 }
 
-static void set_wayland_dpms(bool on) {
+static void run_kscreen_timeout(const char *a1, const char *a2, const char *a3, int timeout_ms) {
     pid_t p = fork();
     if (p == 0) {
         int dn = open("/dev/null", O_RDWR);
@@ -593,12 +610,50 @@ static void set_wayland_dpms(bool on) {
                "env", "HOME=/home/x400", "USER=x400", "XDG_RUNTIME_DIR=/run/user/12000",
                "QT_QPA_PLATFORM=wayland", "WAYLAND_DISPLAY=wayland-x400",
                "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/12000/bus",
-               "kscreen-doctor", "--dpms", on ? "on" : "off", (char *)NULL);
+               "kscreen-doctor", a1, a2, a3, (char *)NULL);
         _exit(127);
     }
     if (p > 0) {
+        int elapsed = 0;
+        while (elapsed < timeout_ms) {
+            int st = 0;
+            pid_t w = waitpid(p, &st, WNOHANG);
+            if (w == p || w < 0) return;
+            usleep(25000);
+            elapsed += 25;
+        }
+        hwlog("warn: kscreen-doctor timed out after %dms, killing pid %d", timeout_ms, (int)p);
+        kill(p, SIGKILL);
         int st = 0;
         waitpid(p, &st, 0);
+    }
+}
+
+static void set_wayland_dpms(bool on) {
+    run_kscreen_timeout("--dpms", on ? "on" : "off", NULL, 1500);
+}
+
+static bool g_dp_connected = false;
+static time_t g_last_dp_poll = 0;
+
+static void check_dp_hotplug(void) {
+    time_t now = time(NULL);
+    if (now == g_last_dp_poll) return;
+    g_last_dp_poll = now;
+    int fd = open("/sys/class/drm/card0-DP-1/status", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    char b[32] = "";
+    ssize_t n = read(fd, b, sizeof(b) - 1);
+    close(fd);
+    if (n <= 0) return;
+    b[n] = '\0';
+    bool conn = (strncmp(b, "connected", 9) == 0);
+    if (conn != g_dp_connected) {
+        g_dp_connected = conn;
+        hwlog("USB-C DisplayPort DP-1 -> %s", conn ? "CONNECTED" : "DISCONNECTED");
+        if (conn) {
+            run_kscreen_timeout("output.DP-1.enable", "output.DP-1.position.1080,0", NULL, 2000);
+        }
     }
 }
 
@@ -608,14 +663,17 @@ static void apply_screen_blank_state(void) {
     char rep[128];
     if (want_blank) {
         write_small_file("/run/x400-hw/screen_off", "1\n");
-        // Grab touchscreen FIRST so touches cannot wake DPMS, then turn OLED panel off
-        hw_cmd("SCREEN_BLANK 1", rep, sizeof(rep), 1000);
+        // Safe order: grab touch FIRST, commit KWin DPMS off while panel is awake, THEN cut bl_power=4
+        hw_cmd("TOUCH_GRAB 1", rep, sizeof(rep), 1000);
         set_wayland_dpms(false);
+        hw_cmd("SCREEN_BLANK 1", rep, sizeof(rep), 1000);
         g_effective_blanked = true;
         hwlog("screen OFF (power=%d prox=%d)", g_power_blanked ? 1 : 0, g_prox_blanked ? 1 : 0);
     } else {
-        set_wayland_dpms(true);
+        // Safe reverse order: restore bl_power=0 + brightness FIRST, then DPMS on, then release touch
         hw_cmd("SCREEN_BLANK 0", rep, sizeof(rep), 1000);
+        set_wayland_dpms(true);
+        hw_cmd("TOUCH_GRAB 0", rep, sizeof(rep), 1000);
         write_small_file("/run/x400-hw/screen_off", "0\n");
         g_effective_blanked = false;
         g_ab_manual_override = false;
@@ -678,27 +736,101 @@ static void handle_hw_event(const char *line) {
         write_small_file("/run/x400-hw/last_nfc", line);
         char rep[128];
         hw_cmd("VIBRATE 35 0.70", rep, sizeof(rep), 500);
-        // Extract tech & uid for desktop notification
-        char tech[32] = "NFC", uid[64] = "";
+        char tech[32] = "NFC", uid[64] = "", ntype[24] = "none", nval[512] = "";
         const char *tp = strstr(line, "\"tech\":\"");
         if (tp) { tp += 8; size_t i = 0; while (tp[i] && tp[i] != '"' && i < sizeof(tech) - 1) { tech[i] = tp[i]; i++; } tech[i] = '\0'; }
         const char *up = strstr(line, "\"uid\":\"");
         if (up) { up += 7; size_t i = 0; while (up[i] && up[i] != '"' && i < sizeof(uid) - 1) { uid[i] = up[i]; i++; } uid[i] = '\0'; }
-        hwlog("NFC tag: %s UID=%s", tech, uid);
+        const char *nt = strstr(line, "\"ndef_type\":\"");
+        if (nt) { nt += 13; size_t i = 0; while (nt[i] && nt[i] != '"' && i < sizeof(ntype) - 1) { ntype[i] = nt[i]; i++; } ntype[i] = '\0'; }
+        const char *nv = strstr(line, "\"ndef\":\"");
+        if (nv) {
+            nv += 8;
+            size_t i = 0;
+            while (nv[i] && nv[i] != '"' && i < sizeof(nval) - 1) {
+                if (nv[i] == '\\' && nv[i + 1]) {
+                    if (nv[i + 1] == 't') { nval[i++] = '\t'; nv++; continue; }
+                    if (nv[i + 1] == 'n') { nval[i++] = '\n'; nv++; continue; }
+                    nv++;
+                }
+                nval[i] = nv[i];
+                i++;
+            }
+            nval[i] = '\0';
+        }
+        hwlog("NFC tag: %s UID=%s ndef=%s:'%s'", tech, uid, ntype, nval);
+        // Double-fork to avoid zombies while keeping waitpid/popen intact
         pid_t p = fork();
         if (p == 0) {
             pid_t p2 = fork();
             if (p2 == 0) {
                 int dn = open("/dev/null", O_RDWR);
                 if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); close(dn); }
-                char body[160];
-                snprintf(body, sizeof(body), "%s  UID: %s", tech, uid);
+                const char *clip = nval[0] ? nval : uid;
+                char title[96] = "Etiqueta NFC detectada";
+                char body[640];
+                if (strcmp(ntype, "uri") == 0 && nval[0]) {
+                    snprintf(title, sizeof(title), "Enlace NFC abierto");
+                    snprintf(body, sizeof(body), "%.500s", nval);
+                } else if (strcmp(ntype, "wifi") == 0 && nval[0]) {
+                    char ssid[128] = "", pass[128] = "";
+                    const char *tab = strchr(nval, '\t');
+                    if (tab) {
+                        size_t sl = (size_t)(tab - nval);
+                        if (sl >= sizeof(ssid)) sl = sizeof(ssid) - 1;
+                        memcpy(ssid, nval, sl); ssid[sl] = '\0';
+                        snprintf(pass, sizeof(pass), "%.127s", tab + 1);
+                    } else {
+                        snprintf(ssid, sizeof(ssid), "%.127s", nval);
+                    }
+                    snprintf(title, sizeof(title), "Wi-Fi NFC: %s", ssid);
+                    snprintf(body, sizeof(body), "Conectando a la red %s...", ssid);
+                    if (ssid[0]) {
+                        pid_t nw = fork();
+                        if (nw == 0) {
+                            setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/run/dbus/system_bus_socket", 1);
+                            if (pass[0]) execlp("nmcli", "nmcli", "dev", "wifi", "connect", ssid, "password", pass, (char *)NULL);
+                            else execlp("nmcli", "nmcli", "dev", "wifi", "connect", ssid, (char *)NULL);
+                            _exit(127);
+                        }
+                    }
+                } else if (strcmp(ntype, "text") == 0 && nval[0]) {
+                    snprintf(title, sizeof(title), "Texto NFC copiado");
+                    snprintf(body, sizeof(body), "%.500s", nval);
+                } else {
+                    snprintf(body, sizeof(body), "%s  UID: %s (copiado al portapapeles)", tech, uid);
+                }
+                // Copy payload/UID to Plasma clipboard (Klipper)
+                if (clip[0]) {
+                    pid_t cp = fork();
+                    if (cp == 0) {
+                        execlp("setpriv", "setpriv", "--reuid=12000", "--regid=12000", "--init-groups",
+                               "env", "HOME=/home/x400", "XDG_RUNTIME_DIR=/run/user/12000",
+                               "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/12000/bus",
+                               "qdbus6", "org.kde.klipper", "/klipper", "setClipboardContents", clip, (char *)NULL);
+                        _exit(127);
+                    }
+                }
+                // Auto-open safe URI schemes (http/https/tel/mailto)
+                if (strcmp(ntype, "uri") == 0 &&
+                    (strncmp(nval, "https://", 8) == 0 || strncmp(nval, "http://", 7) == 0 ||
+                     strncmp(nval, "tel:", 4) == 0 || strncmp(nval, "mailto:", 7) == 0)) {
+                    pid_t op = fork();
+                    if (op == 0) {
+                        execlp("setpriv", "setpriv", "--reuid=12000", "--regid=12000", "--init-groups",
+                               "env", "HOME=/home/x400", "USER=x400", "XDG_RUNTIME_DIR=/run/user/12000",
+                               "WAYLAND_DISPLAY=wayland-x400", "QT_QPA_PLATFORM=wayland",
+                               "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/12000/bus",
+                               "xdg-open", nval, (char *)NULL);
+                        _exit(127);
+                    }
+                }
                 execlp("setpriv", "setpriv", "--reuid=12000", "--regid=12000", "--init-groups",
                        "env", "HOME=/home/x400", "XDG_RUNTIME_DIR=/run/user/12000",
                        "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/12000/bus",
                        "qdbus6", "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
                        "org.freedesktop.Notifications.Notify",
-                       "NFC", "0", "network-wireless-hotspot", "Etiqueta NFC detectada", body, "", "", "5000", (char *)NULL);
+                       "NFC", "0", "network-wireless-signal-excellent", title, body, "", "", "5000", (char *)NULL);
                 _exit(127);
             }
             _exit(0);
@@ -877,6 +1009,405 @@ static int on_name_owner_changed(sd_bus_message *msg, void *ud, sd_bus_error *er
     return 0;
 }
 
+// =========================================================================
+// Native org.freedesktop.login1 (logind) on System D-Bus (conflict-free with Arch systemd --user)
+// =========================================================================
+
+static bool g_sess_locked = false;
+
+static int l1_get_session(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    const char *id = NULL;
+    sd_bus_message_read(msg, "s", &id);
+    return sd_bus_reply_method_return(msg, "o", "/org/freedesktop/login1/session/c1");
+}
+
+static int l1_get_session_by_pid(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    uint32_t pid = 0;
+    sd_bus_message_read(msg, "u", &pid);
+    return sd_bus_reply_method_return(msg, "o", "/org/freedesktop/login1/session/c1");
+}
+
+static int l1_list_sessions(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    sd_bus_message *rep = NULL;
+    int r = sd_bus_message_new_method_return(msg, &rep);
+    if (r < 0) return r;
+    sd_bus_message_open_container(rep, 'a', "(susso)");
+    sd_bus_message_append(rep, "(susso)", "c1", (uint32_t)12000, "x400", "seat0", "/org/freedesktop/login1/session/c1");
+    sd_bus_message_close_container(rep);
+    r = sd_bus_send(g_bus, rep, NULL);
+    sd_bus_message_unref(rep);
+    return r;
+}
+
+static int l1_get_seat(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    const char *id = NULL;
+    sd_bus_message_read(msg, "s", &id);
+    return sd_bus_reply_method_return(msg, "o", "/org/freedesktop/login1/seat/seat0");
+}
+
+static int l1_list_seats(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    sd_bus_message *rep = NULL;
+    int r = sd_bus_message_new_method_return(msg, &rep);
+    if (r < 0) return r;
+    sd_bus_message_open_container(rep, 'a', "(so)");
+    sd_bus_message_append(rep, "(so)", "seat0", "/org/freedesktop/login1/seat/seat0");
+    sd_bus_message_close_container(rep);
+    r = sd_bus_send(g_bus, rep, NULL);
+    sd_bus_message_unref(rep);
+    return r;
+}
+
+static int l1_get_user(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    uint32_t uid = 0;
+    sd_bus_message_read(msg, "u", &uid);
+    return sd_bus_reply_method_return(msg, "o", "/org/freedesktop/login1/user/_12000");
+}
+
+static int l1_list_users(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    sd_bus_message *rep = NULL;
+    int r = sd_bus_message_new_method_return(msg, &rep);
+    if (r < 0) return r;
+    sd_bus_message_open_container(rep, 'a', "(uso)");
+    sd_bus_message_append(rep, "(uso)", (uint32_t)12000, "x400", "/org/freedesktop/login1/user/_12000");
+    sd_bus_message_close_container(rep);
+    r = sd_bus_send(g_bus, rep, NULL);
+    sd_bus_message_unref(rep);
+    return r;
+}
+
+static int l1_lock_sess(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    sd_bus_emit_signal(g_bus, "/org/freedesktop/login1/session/c1", "org.freedesktop.login1.Session", "Lock", "");
+    return sd_bus_reply_method_return(msg, "");
+}
+
+static int l1_unlock_sess(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    sd_bus_emit_signal(g_bus, "/org/freedesktop/login1/session/c1", "org.freedesktop.login1.Session", "Unlock", "");
+    return sd_bus_reply_method_return(msg, "");
+}
+
+static int l1_inhibit(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC) < 0) return -errno;
+    close(fds[1]);
+    int r = sd_bus_reply_method_return(msg, "h", fds[0]);
+    close(fds[0]);
+    return r;
+}
+
+static int l1_can_yes(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    return sd_bus_reply_method_return(msg, "s", "yes");
+}
+
+static int l1_can_no(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    return sd_bus_reply_method_return(msg, "s", "no");
+}
+
+static int l1_suspend(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    sd_bus_emit_signal(g_bus, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PrepareForSleep", "b", 1);
+    g_power_blanked = true;
+    apply_screen_blank_state();
+    return sd_bus_reply_method_return(msg, "");
+}
+
+static int l1_noop(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    return sd_bus_reply_method_return(msg, "");
+}
+
+static int l1_mgr_prop(sd_bus *bus, const char *path, const char *iface, const char *prop,
+                       sd_bus_message *reply, void *ud, sd_bus_error *err) {
+    (void)bus; (void)path; (void)iface; (void)ud; (void)err;
+    if (strcmp(prop, "Docked") == 0)               return sd_bus_message_append(reply, "b", g_dp_connected ? 1 : 0);
+    if (strcmp(prop, "LidClosed") == 0)            return sd_bus_message_append(reply, "b", 0);
+    if (strcmp(prop, "OnExternalPower") == 0)      return sd_bus_message_append(reply, "b", 0);
+    if (strcmp(prop, "PreparingForShutdown") == 0) return sd_bus_message_append(reply, "b", 0);
+    if (strcmp(prop, "PreparingForSleep") == 0)    return sd_bus_message_append(reply, "b", g_power_blanked ? 1 : 0);
+    if (strcmp(prop, "IdleHint") == 0)             return sd_bus_message_append(reply, "b", 0);
+    if (strcmp(prop, "NCurrentInhibitors") == 0)   return sd_bus_message_append(reply, "t", (uint64_t)0);
+    return -ENOENT;
+}
+
+static const sd_bus_vtable g_l1_mgr_vtable[] = {
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_METHOD("GetSession",      "s",    "o",       l1_get_session,        SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("GetSessionByPID", "u",    "o",       l1_get_session_by_pid, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("ListSessions",    "",     "a(susso)",l1_list_sessions,      SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("GetSeat",         "s",    "o",       l1_get_seat,           SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("ListSeats",       "",     "a(so)",   l1_list_seats,         SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("GetUser",         "u",    "o",       l1_get_user,           SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("ListUsers",       "",     "a(uso)",  l1_list_users,         SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("LockSession",     "s",    "",        l1_lock_sess,          SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("UnlockSession",   "s",    "",        l1_unlock_sess,        SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("LockSessions",    "",     "",        l1_lock_sess,          SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("UnlockSessions",  "",     "",        l1_unlock_sess,        SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("Inhibit",         "ssss", "h",       l1_inhibit,            SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("CanPowerOff",     "",     "s",       l1_can_yes,            SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("CanReboot",       "",     "s",       l1_can_yes,            SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("CanSuspend",      "",     "s",       l1_can_yes,            SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("CanHibernate",    "",     "s",       l1_can_no,             SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("CanHybridSleep",  "",     "s",       l1_can_no,             SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("Suspend",         "b",    "",        l1_suspend,            SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("PowerOff",        "b",    "",        l1_noop,               SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("Reboot",          "b",    "",        l1_noop,               SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_SIGNAL("PrepareForSleep",    "b",  0),
+    SD_BUS_SIGNAL("PrepareForShutdown", "b",  0),
+    SD_BUS_SIGNAL("SessionNew",         "so", 0),
+    SD_BUS_SIGNAL("SessionRemoved",     "so", 0),
+    SD_BUS_PROPERTY("Docked",               "b", l1_mgr_prop, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("LidClosed",            "b", l1_mgr_prop, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("OnExternalPower",      "b", l1_mgr_prop, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("PreparingForShutdown", "b", l1_mgr_prop, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("PreparingForSleep",    "b", l1_mgr_prop, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("IdleHint",             "b", l1_mgr_prop, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("NCurrentInhibitors",   "t", l1_mgr_prop, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_VTABLE_END
+};
+
+static int l1_seat_prop(sd_bus *bus, const char *path, const char *iface, const char *prop,
+                        sd_bus_message *reply, void *ud, sd_bus_error *err) {
+    (void)bus; (void)path; (void)iface; (void)ud; (void)err;
+    if (strcmp(prop, "Id") == 0)              return sd_bus_message_append(reply, "s", "seat0");
+    if (strcmp(prop, "ActiveSession") == 0)   return sd_bus_message_append(reply, "(so)", "c1", "/org/freedesktop/login1/session/c1");
+    if (strcmp(prop, "CanTTY") == 0)          return sd_bus_message_append(reply, "b", 0);
+    if (strcmp(prop, "CanGraphical") == 0)    return sd_bus_message_append(reply, "b", 1);
+    if (strcmp(prop, "CanMultiSession") == 0) return sd_bus_message_append(reply, "b", 0);
+    if (strcmp(prop, "IdleHint") == 0)        return sd_bus_message_append(reply, "b", 0);
+    return -ENOENT;
+}
+
+static const sd_bus_vtable g_l1_seat_vtable[] = {
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_PROPERTY("Id",              "s",    l1_seat_prop, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("ActiveSession",   "(so)", l1_seat_prop, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("CanTTY",          "b",    l1_seat_prop, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("CanGraphical",    "b",    l1_seat_prop, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("CanMultiSession", "b",    l1_seat_prop, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("IdleHint",        "b",    l1_seat_prop, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_VTABLE_END
+};
+
+static int l1_sess_set_locked(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    int v = 0;
+    sd_bus_message_read(msg, "b", &v);
+    g_sess_locked = (v != 0);
+    sd_bus_emit_properties_changed(g_bus, "/org/freedesktop/login1/session/c1", "org.freedesktop.login1.Session", "LockedHint", NULL);
+    return sd_bus_reply_method_return(msg, "");
+}
+
+static int l1_sess_prop(sd_bus *bus, const char *path, const char *iface, const char *prop,
+                        sd_bus_message *reply, void *ud, sd_bus_error *err) {
+    (void)bus; (void)path; (void)iface; (void)ud; (void)err;
+    if (strcmp(prop, "Id") == 0)         return sd_bus_message_append(reply, "s", "c1");
+    if (strcmp(prop, "User") == 0)       return sd_bus_message_append(reply, "(uo)", (uint32_t)12000, "/org/freedesktop/login1/user/_12000");
+    if (strcmp(prop, "Name") == 0)       return sd_bus_message_append(reply, "s", "x400");
+    if (strcmp(prop, "Seat") == 0)       return sd_bus_message_append(reply, "(so)", "seat0", "/org/freedesktop/login1/seat/seat0");
+    if (strcmp(prop, "Type") == 0)       return sd_bus_message_append(reply, "s", "wayland");
+    if (strcmp(prop, "Class") == 0)      return sd_bus_message_append(reply, "s", "user");
+    if (strcmp(prop, "State") == 0)      return sd_bus_message_append(reply, "s", "active");
+    if (strcmp(prop, "Active") == 0)     return sd_bus_message_append(reply, "b", 1);
+    if (strcmp(prop, "LockedHint") == 0) return sd_bus_message_append(reply, "b", g_sess_locked ? 1 : 0);
+    if (strcmp(prop, "IdleHint") == 0)   return sd_bus_message_append(reply, "b", 0);
+    if (strcmp(prop, "Desktop") == 0)    return sd_bus_message_append(reply, "s", "KDE");
+    if (strcmp(prop, "Display") == 0)    return sd_bus_message_append(reply, "s", "wayland-x400");
+    return -ENOENT;
+}
+
+static const sd_bus_vtable g_l1_sess_vtable[] = {
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_METHOD("Lock",          "",  "", l1_lock_sess,       SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("Unlock",        "",  "", l1_unlock_sess,     SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("SetLockedHint", "b", "", l1_sess_set_locked, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("Activate",      "",  "", l1_noop,            SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("SetIdleHint",   "b", "", l1_noop,            SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_SIGNAL("Lock",   "", 0),
+    SD_BUS_SIGNAL("Unlock", "", 0),
+    SD_BUS_PROPERTY("Id",         "s",    l1_sess_prop, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("User",       "(uo)", l1_sess_prop, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("Name",       "s",    l1_sess_prop, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("Seat",       "(so)", l1_sess_prop, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("Type",       "s",    l1_sess_prop, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("Class",      "s",    l1_sess_prop, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("State",      "s",    l1_sess_prop, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("Active",     "b",    l1_sess_prop, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("LockedHint", "b",    l1_sess_prop, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("IdleHint",   "b",    l1_sess_prop, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("Desktop",    "s",    l1_sess_prop, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("Display",    "s",    l1_sess_prop, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_VTABLE_END
+};
+
+static int l1_user_prop(sd_bus *bus, const char *path, const char *iface, const char *prop,
+                        sd_bus_message *reply, void *ud, sd_bus_error *err) {
+    (void)bus; (void)path; (void)iface; (void)ud; (void)err;
+    if (strcmp(prop, "UID") == 0)         return sd_bus_message_append(reply, "u", (uint32_t)12000);
+    if (strcmp(prop, "GID") == 0)         return sd_bus_message_append(reply, "u", (uint32_t)12000);
+    if (strcmp(prop, "Name") == 0)        return sd_bus_message_append(reply, "s", "x400");
+    if (strcmp(prop, "RuntimePath") == 0) return sd_bus_message_append(reply, "s", "/run/user/12000");
+    if (strcmp(prop, "State") == 0)       return sd_bus_message_append(reply, "s", "active");
+    if (strcmp(prop, "Display") == 0)     return sd_bus_message_append(reply, "(so)", "c1", "/org/freedesktop/login1/session/c1");
+    return -ENOENT;
+}
+
+static const sd_bus_vtable g_l1_user_vtable[] = {
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_PROPERTY("UID",         "u",    l1_user_prop, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("GID",         "u",    l1_user_prop, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("Name",        "s",    l1_user_prop, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("RuntimePath", "s",    l1_user_prop, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("State",       "s",    l1_user_prop, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("Display",     "(so)", l1_user_prop, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_VTABLE_END
+};
+
+// =========================================================================
+// Native net.reactivated.Fprint (fprintd) over oneos_hw IFingerprint/default
+// =========================================================================
+
+static atomic_int g_fp_verify_state = 0; // 0=idle, 1=running, 2=match, 3=no-match
+
+static void *fp_verify_worker(void *arg) {
+    (void)arg;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) { atomic_store(&g_fp_verify_state, 3); return NULL; }
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof(sa.sun_path), "%.107s", g_sock_path);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        close(fd);
+        atomic_store(&g_fp_verify_state, 3);
+        return NULL;
+    }
+    const char *cmd = "FP_AUTH 12\n";
+    (void)send(fd, cmd, strlen(cmd), MSG_NOSIGNAL);
+    char buf[512];
+    size_t len = 0;
+    struct pollfd pf = { .fd = fd, .events = POLLIN };
+    int matched = 0;
+    for (int tries = 0; tries < 16; tries++) {
+        if (poll(&pf, 1, 15000) <= 0) break;
+        ssize_t r = recv(fd, buf + len, sizeof(buf) - 1 - len, 0);
+        if (r <= 0) break;
+        len += (size_t)r;
+        buf[len] = '\0';
+        char *nl = strchr(buf, '\n');
+        if (nl) {
+            *nl = '\0';
+            if (strstr(buf, "\"matched\":true")) { matched = 1; break; }
+            if (strstr(buf, "\"matched\":false")) { matched = 0; break; }
+            // Skip async event lines
+            size_t rem = len - (size_t)(nl - buf + 1);
+            memmove(buf, nl + 1, rem);
+            len = rem;
+        }
+    }
+    close(fd);
+    atomic_store(&g_fp_verify_state, matched ? 2 : 3);
+    return NULL;
+}
+
+static void fp_poll_result(void) {
+    int st = atomic_load(&g_fp_verify_state);
+    if (st == 2 || st == 3) {
+        atomic_store(&g_fp_verify_state, 0);
+        if (g_bus) {
+            sd_bus_emit_signal(g_bus, "/net/reactivated/Fprint/Device/0",
+                               "net.reactivated.Fprint.Device", "VerifyStatus", "sb",
+                               st == 2 ? "verify-match" : "verify-no-match", 1);
+        }
+        hwlog("fprintd: VerifyStatus -> %s", st == 2 ? "verify-match" : "verify-no-match");
+    }
+}
+
+static int fp_mgr_get_devices(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    sd_bus_message *rep = NULL;
+    int r = sd_bus_message_new_method_return(msg, &rep);
+    if (r < 0) return r;
+    sd_bus_message_open_container(rep, 'a', "o");
+    sd_bus_message_append(rep, "o", "/net/reactivated/Fprint/Device/0");
+    sd_bus_message_close_container(rep);
+    r = sd_bus_send(g_bus, rep, NULL);
+    sd_bus_message_unref(rep);
+    return r;
+}
+
+static int fp_mgr_get_default(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    return sd_bus_reply_method_return(msg, "o", "/net/reactivated/Fprint/Device/0");
+}
+
+static const sd_bus_vtable g_fp_mgr_vtable[] = {
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_METHOD("GetDevices",       "", "ao", fp_mgr_get_devices, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("GetDefaultDevice", "", "o",  fp_mgr_get_default, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_VTABLE_END
+};
+
+static int fp_dev_list_fingers(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    const char *user = NULL;
+    sd_bus_message_read(msg, "s", &user);
+    char rep_hw[256] = "";
+    int64_t enrolled = 0;
+    if (hw_cmd("FP_STATUS", rep_hw, sizeof(rep_hw), 2500)) json_i64(rep_hw, "enrolled", &enrolled);
+    sd_bus_message *rep = NULL;
+    int r = sd_bus_message_new_method_return(msg, &rep);
+    if (r < 0) return r;
+    sd_bus_message_open_container(rep, 'a', "s");
+    if (enrolled > 0) sd_bus_message_append(rep, "s", "right-index-finger");
+    sd_bus_message_close_container(rep);
+    r = sd_bus_send(g_bus, rep, NULL);
+    sd_bus_message_unref(rep);
+    return r;
+}
+
+static int fp_dev_verify_start(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    const char *finger = NULL;
+    sd_bus_message_read(msg, "s", &finger);
+    int expected = 0;
+    if (atomic_compare_exchange_strong(&g_fp_verify_state, &expected, 1)) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, fp_verify_worker, NULL) == 0) pthread_detach(th);
+        else atomic_store(&g_fp_verify_state, 0);
+    }
+    return sd_bus_reply_method_return(msg, "");
+}
+
+static int fp_dev_prop(sd_bus *bus, const char *path, const char *iface, const char *prop,
+                       sd_bus_message *reply, void *ud, sd_bus_error *err) {
+    (void)bus; (void)path; (void)iface; (void)ud; (void)err;
+    if (strcmp(prop, "name") == 0) return sd_bus_message_append(reply, "s", "Qualcomm 3D Sonic Ultrasonic");
+    return -ENOENT;
+}
+
+static const sd_bus_vtable g_fp_dev_vtable[] = {
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_METHOD("ListEnrolledFingers", "s", "as", fp_dev_list_fingers, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("Claim",               "s", "",   l1_noop,             SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("Release",             "",  "",   l1_noop,             SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("VerifyStart",         "s", "",   fp_dev_verify_start, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("VerifyStop",          "",  "",   l1_noop,             SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_SIGNAL("VerifyStatus", "sb", 0),
+    SD_BUS_PROPERTY("name", "s", fp_dev_prop, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_VTABLE_END
+};
+
 static int run_system_daemon(void) {
     for (int i = 0; i < 40 && !g_stop; i++) {
         if (hw_connect()) break;
@@ -894,9 +1425,23 @@ static int run_system_daemon(void) {
     }
 
     sd_bus_slot *hw_slot = NULL, *gm_slot = NULL, *noc_slot = NULL;
+    sd_bus_slot *l1m_slot = NULL, *l1seat_slot = NULL, *l1sess_slot = NULL, *l1usr_slot = NULL;
+    sd_bus_slot *fpm_slot = NULL, *fpd_slot = NULL;
     sd_bus_add_object_vtable(g_bus, &hw_slot, "/org/oneos/Hardware", "org.oneos.Hardware", g_hw_vtable, NULL);
     sd_bus_add_object_vtable(g_bus, &gm_slot, "/org/freedesktop/GeoClue2/Manager",
                              "org.freedesktop.GeoClue2.Manager", g_gm_vtable, NULL);
+    sd_bus_add_object_vtable(g_bus, &l1m_slot, "/org/freedesktop/login1",
+                             "org.freedesktop.login1.Manager", g_l1_mgr_vtable, NULL);
+    sd_bus_add_object_vtable(g_bus, &l1seat_slot, "/org/freedesktop/login1/seat/seat0",
+                             "org.freedesktop.login1.Seat", g_l1_seat_vtable, NULL);
+    sd_bus_add_object_vtable(g_bus, &l1sess_slot, "/org/freedesktop/login1/session/c1",
+                             "org.freedesktop.login1.Session", g_l1_sess_vtable, NULL);
+    sd_bus_add_object_vtable(g_bus, &l1usr_slot, "/org/freedesktop/login1/user/_12000",
+                             "org.freedesktop.login1.User", g_l1_user_vtable, NULL);
+    sd_bus_add_object_vtable(g_bus, &fpm_slot, "/net/reactivated/Fprint/Manager",
+                             "net.reactivated.Fprint.Manager", g_fp_mgr_vtable, NULL);
+    sd_bus_add_object_vtable(g_bus, &fpd_slot, "/net/reactivated/Fprint/Device/0",
+                             "net.reactivated.Fprint.Device", g_fp_dev_vtable, NULL);
     sd_bus_match_signal(g_bus, &noc_slot, "org.freedesktop.DBus", "/org/freedesktop/DBus",
                         "org.freedesktop.DBus", "NameOwnerChanged", on_name_owner_changed, NULL);
 
@@ -904,7 +1449,11 @@ static int run_system_daemon(void) {
     if (r < 0) hwlog("warn: request_name org.oneos.Hardware: %s", strerror(-r));
     r = sd_bus_request_name(g_bus, "org.freedesktop.GeoClue2", SD_BUS_NAME_REPLACE_EXISTING | SD_BUS_NAME_ALLOW_REPLACEMENT);
     if (r < 0) hwlog("warn: request_name org.freedesktop.GeoClue2: %s", strerror(-r));
-    hwlog("serving org.oneos.Hardware + org.freedesktop.GeoClue2 on system D-Bus");
+    r = sd_bus_request_name(g_bus, "org.freedesktop.login1", SD_BUS_NAME_REPLACE_EXISTING | SD_BUS_NAME_ALLOW_REPLACEMENT);
+    if (r < 0) hwlog("warn: request_name org.freedesktop.login1: %s", strerror(-r));
+    r = sd_bus_request_name(g_bus, "net.reactivated.Fprint", SD_BUS_NAME_REPLACE_EXISTING | SD_BUS_NAME_ALLOW_REPLACEMENT);
+    if (r < 0) hwlog("warn: request_name net.reactivated.Fprint: %s", strerror(-r));
+    hwlog("serving org.oneos.Hardware + GeoClue2 + login1 + Fprint on system D-Bus");
     ab_load_config();
     write_small_file("/run/x400-hw/screen_off", "0\n");
     {
@@ -941,6 +1490,8 @@ static int run_system_daemon(void) {
         }
         sync_call_proximity();
         ab_tick();
+        check_dp_hotplug();
+        fp_poll_result();
         if (g_gnss_running) {
             time_t now = time(NULL);
             bool fresh_gnss = g_loc.valid && g_loc.is_gnss && (now - g_last_gnss_fix_ts) < 12;
@@ -959,6 +1510,12 @@ static int run_system_daemon(void) {
     if (g_gnss_running) { char rep[128]; hw_cmd("GNSS_STOP", rep, sizeof(rep), 1000); }
     hw_close();
     if (noc_slot) sd_bus_slot_unref(noc_slot);
+    if (fpd_slot) sd_bus_slot_unref(fpd_slot);
+    if (fpm_slot) sd_bus_slot_unref(fpm_slot);
+    if (l1usr_slot) sd_bus_slot_unref(l1usr_slot);
+    if (l1sess_slot) sd_bus_slot_unref(l1sess_slot);
+    if (l1seat_slot) sd_bus_slot_unref(l1seat_slot);
+    if (l1m_slot) sd_bus_slot_unref(l1m_slot);
     if (gm_slot) sd_bus_slot_unref(gm_slot);
     if (hw_slot) sd_bus_slot_unref(hw_slot);
     sd_bus_flush_close_unref(g_bus);
