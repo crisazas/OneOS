@@ -25,6 +25,8 @@ done
 HELPERS="OneOSBootStatus.dex oneos_boot_icon.png zygote_exec OneOSEdmStub.dex oneos_btaudio OneOSOverlayDimen.dex"
 OI=/data/local/tmp/oneos_incoming
 [ "$(su_ id -u | tr -d '\r')" = 0 ] || { echo "no root on the tablet" >&2; exit 1; }
+DEV_BB=$(su_ 'for c in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox /system/bin/busybox /vendor/bin/busybox; do [ -x "$c" ] && { echo "$c"; exit 0; }; done; command -v busybox 2>/dev/null || true' | tr -d '\r')
+if [ -n "$DEV_BB" ]; then DEV_TAR="$DEV_BB tar"; else DEV_TAR="tar"; fi
 su_ "grep -q \" $STAGE/rootfs \" /proc/mounts && echo mounted" | grep -q mounted && { echo "a session is mounted ($STAGE/rootfs); return to One UI first" >&2; exit 1; }
 adb_ shell "rm -rf $OI && mkdir -p $OI"
 adb_ push "$ROOT"/switcher/assets/*.sh $(for h in $HELPERS; do printf "%s " "$ROOT/switcher/assets/$h"; done) \
@@ -100,7 +102,7 @@ for gd in "$DEB"/*/stage; do
     gt=$(mktemp -d); [ -d "$ROOT/x400/$gn/stage" ] && cp -a "$ROOT/x400/$gn/stage/." "$gt/"; cp -a "$gd/." "$gt/"
     tar -C "$gt" -cf /tmp/x400-group-$gn.tar . && adb_ push /tmp/x400-group-$gn.tar /data/local/tmp/x400-group-$gn.tar >/dev/null
     rm -rf "$gt"
-    su_ "rm -rf $STAGE/x400/groups/$gn && mkdir -p $STAGE/x400/groups/$gn && /data/adb/ksu/bin/busybox tar -C $STAGE/x400/groups/$gn -xf /data/local/tmp/x400-group-$gn.tar && chown -R 0:0 $STAGE/x400/groups/$gn && chmod -R a+rX $STAGE/x400/groups/$gn && rm -f /data/local/tmp/x400-group-$gn.tar"
+    su_ "rm -rf $STAGE/x400/groups/$gn && mkdir -p $STAGE/x400/groups/$gn && $DEV_TAR -C $STAGE/x400/groups/$gn -xf /data/local/tmp/x400-group-$gn.tar && chown -R 0:0 $STAGE/x400/groups/$gn && chmod -R a+rX $STAGE/x400/groups/$gn && rm -f /data/local/tmp/x400-group-$gn.tar"
     rm -f /tmp/x400-group-$gn.tar; echo "group $gn staged"
 done
 # Debian has Mesa 25.0.7 itself (no $STAGE/x400/mesa25): only Vulkan layer x400_drmid and the syncfd shim go in $STAGE/x400/lib, bound at /usr/local/lib/x400 by guest_start.sh

@@ -9,7 +9,12 @@ SERIAL="${ANDROID_SERIAL:-$(adb get-serialno 2>/dev/null)}"
 adb -s "$SERIAL" shell 'su -c id' 2>/dev/null | grep -q 'uid=0' || { echo "no root on the tablet" >&2; exit 1; }
 T=$(mktemp); trap 'rm -f "$T"' EXIT
 cat > "$T" <<'EOS'
-B=/data/adb/ksu/bin/busybox
+B=""
+for c in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox /system/bin/busybox /vendor/bin/busybox; do
+    [ -x "$c" ] && { B="$c"; break; }
+done
+[ -n "$B" ] || B=$(command -v busybox 2>/dev/null || true)
+[ -n "$B" ] || { echo "FAIL session: busybox not found (KSU/APatch/Magisk)"; exit 1; }
 K=$(pidof kwin_wayland | cut -d' ' -f1); [ -n "$K" ] || { echo "FAIL session: no kwin_wayland (is the session up?)"; exit 1; }
 R=/proc/$K/root
 [ -f $R/tmp/kwin.env ] || tr '\0' '\n' < /proc/$K/environ | sed "s/'/'\\\\''/g; s/^\([A-Za-z_][A-Za-z_0-9]*\)=\(.*\)\$/export \1='\2'/" | grep '^export ' > $R/tmp/kwin.env

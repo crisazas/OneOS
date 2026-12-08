@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # OneOS Linux (multi-device, multi-distro): deploys OneOS + linux/common scripts + device profile + distro image/binaries.
 # Usage:
-#   sh linux/common/deploy.sh [--device <id>] [--distro] <ubuntu|debian|arch|omarchy|plasma-mobile> [--scripts-only] [--allow-unstamped]
+#   sh linux/common/deploy.sh [--device <id>] [--distro] <ubuntu|debian|arch|omarchy|plasma-mobile> [--scripts-only] [--allow-unstamped] [--build-host]
 # Examples:
 #   sh linux/common/deploy.sh --device s25 --distro plasma-mobile
 #   sh linux/common/deploy.sh --device x400 --distro omarchy --scripts-only
@@ -11,21 +11,23 @@ DEVICE="${ONEOS_DEVICE:-x400}"
 DISTRO=""
 SCRIPTS_ONLY=0
 ALLOW_UNSTAMPED="${ONEOS_ALLOW_UNSTAMPED:-0}"
+BUILD_HOST=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --device) DEVICE=${2:-}; shift 2 ;;
         --distro) DISTRO=${2:-}; shift 2 ;;
         --scripts-only) SCRIPTS_ONLY=1; shift ;;
         --allow-unstamped) ALLOW_UNSTAMPED=1; shift ;;
+        --build-host) BUILD_HOST=1; shift ;;
         -h|--help)
-            echo "usage: $0 [--device <id>] [--distro] <ubuntu|debian|arch|omarchy|plasma-mobile> [--scripts-only] [--allow-unstamped]" >&2
+            echo "usage: $0 [--device <id>] [--distro] <ubuntu|debian|arch|omarchy|plasma-mobile> [--scripts-only] [--allow-unstamped] [--build-host]" >&2
             exit 0 ;;
         *)
             if [ -z "$DISTRO" ]; then DISTRO="$1"; else echo "unknown arg: $1" >&2; exit 2; fi
             shift ;;
     esac
 done
-[ -n "$DISTRO" ] || { echo "usage: $0 [--device <id>] <ubuntu|debian|arch|omarchy|plasma-mobile> [--scripts-only]" >&2; exit 2; }
+[ -n "$DISTRO" ] || { echo "usage: $0 [--device <id>] <ubuntu|debian|arch|omarchy|plasma-mobile> [--scripts-only] [--build-host]" >&2; exit 2; }
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 COM="$ROOT/linux/common"
@@ -140,7 +142,51 @@ else
     echo "WARNING: $STAMP_FILE missing — run 'sh linux/common/build-guest-bins.sh $DISTRO' to stamp artifacts (or pass --allow-unstamped)" >&2
 fi
 
-[ "$(su_ id -u | tr -d '\r')" = 0 ] || { echo "no root on the tablet" >&2; exit 1; }
+# Optional explicit host-daemon build step (disabled by default so deploy stays pure/reproducible)
+if [ "$BUILD_HOST" = 1 ]; then
+    echo "building Android host daemons (--build-host) ..."
+    sh "$COM/build-host-bins.sh"
+fi
+
+HOST_OUT="$ROOT/out/host-bins"
+if [ -f "$HOST_OUT/BUILD.stamp" ]; then
+    echo "verifying host binary build stamp ($HOST_OUT/BUILD.stamp) ..."
+    sh "$COM/stamp-bins.sh" verify "$HOST_OUT" || {
+        echo "ERROR: $HOST_OUT/BUILD.stamp checksum mismatch — rebuild with: sh linux/common/build-host-bins.sh" >&2
+        exit 1
+    }
+fi
+
+# Helper: locate a prebuilt host binary (prefers stamped out/host-bins/, falls back to legacy service output)
+find_host_bin() {
+    name=$1; legacy=$2; src=$3
+    bin=""
+    if [ -f "$HOST_OUT/$name" ]; then
+        bin="$HOST_OUT/$name"
+    elif [ -f "$legacy" ]; then
+        bin="$legacy"
+    fi
+    if [ -z "$bin" ]; then
+        echo "ERROR: missing prebuilt host binary '$name' — build it first with: sh linux/common/build-host-bins.sh (or pass --build-host)" >&2
+        return 1
+    fi
+    if [ -n "$src" ] && [ -f "$src" ]; then
+        src_mt=$(stat -c %Y "$src" 2>/dev/null || echo 0)
+        bin_mt=$(stat -c %Y "$bin" 2>/dev/null || echo 0)
+        if [ "$src_mt" -gt "$bin_mt" ]; then
+            echo "WARNING: $name is older than $src — rebuild with: sh linux/common/build-host-bins.sh" >&2
+        fi
+    fi
+    printf '%s\n' "$bin"
+}
+
+[ "$(su_ id -u | tr -d '\r')" = 0 ] || { echo "no root on the device" >&2; exit 1; }
+DEV_BB=$(su_ 'for c in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox /system/bin/busybox /vendor/bin/busybox; do [ -x "$c" ] && { echo "$c"; exit 0; }; done; command -v busybox 2>/dev/null || true' | tr -d '\r')
+if [ -n "$DEV_BB" ]; then
+    DEV_TAR="$DEV_BB tar"
+else
+    DEV_TAR="tar"
+fi
 su_ "grep -q ' $STAGE/rootfs ' /proc/mounts && echo mounted" | grep -q mounted && { echo "a session is mounted ($STAGE/rootfs); return to One UI first" >&2; exit 1; }
 
 HELPERS="OneOSBootStatus.dex oneos_boot_icon.png zygote_exec OneOSEdmStub.dex oneos_btaudio OneOSOverlayDimen.dex"
@@ -219,7 +265,7 @@ if [ -d "$ROOT/linux/session" ]; then
     tar -C "$ROOT/linux/session" --exclude='__pycache__' -cf /tmp/linux-session.tar .
     adb_ push /tmp/linux-session.tar /data/local/tmp/linux-session.tar >/dev/null
     rm -f /tmp/linux-session.tar
-    su_ "rm -rf $LSTAGE/session && mkdir -p $LSTAGE/session && /data/adb/ksu/bin/busybox tar -C $LSTAGE/session -xf /data/local/tmp/linux-session.tar && rm -f /data/local/tmp/linux-session.tar && chown -R 0:0 $LSTAGE/session && chmod -R a+rX $LSTAGE/session"
+    su_ "rm -rf $LSTAGE/session && mkdir -p $LSTAGE/session && $DEV_TAR -C $LSTAGE/session -xf /data/local/tmp/linux-session.tar && rm -f /data/local/tmp/linux-session.tar && chown -R 0:0 $LSTAGE/session && chmod -R a+rX $LSTAGE/session"
     echo "session modules staged ($LSTAGE/session)"
 fi
 
@@ -239,7 +285,7 @@ if [ "$USE_MESA25" = 1 ] && [ -d "$ROOT/out/mesa25/root" ]; then
     tar -C "$ROOT/out/mesa25/root" -cf /tmp/x400-mesa25.tar .
     adb_ push /tmp/x400-mesa25.tar /data/local/tmp/x400-mesa25.tar >/dev/null
     rm -f /tmp/x400-mesa25.tar
-    su_ "rm -rf $LSTAGE/mesa25 && mkdir -p $LSTAGE/mesa25 && /data/adb/ksu/bin/busybox tar -C $LSTAGE/mesa25 -xf /data/local/tmp/x400-mesa25.tar && rm -f /data/local/tmp/x400-mesa25.tar && chown -R 0:0 $LSTAGE/mesa25"
+    su_ "rm -rf $LSTAGE/mesa25 && mkdir -p $LSTAGE/mesa25 && $DEV_TAR -C $LSTAGE/mesa25 -xf /data/local/tmp/x400-mesa25.tar && rm -f /data/local/tmp/x400-mesa25.tar && chown -R 0:0 $LSTAGE/mesa25"
 else
     su_ "rm -rf $LSTAGE/mesa25"
 fi
@@ -249,7 +295,7 @@ if [ "${GPU_BACKEND:-}" = turnip ] && [ -f "$ROOT/out/turnip/install/opt/turnip/
     tar -C "$ROOT/out/turnip/install/opt/turnip" -cf /tmp/linux-turnip.tar .
     adb_ push /tmp/linux-turnip.tar /data/local/tmp/linux-turnip.tar >/dev/null
     rm -f /tmp/linux-turnip.tar
-    su_ "rm -rf $LSTAGE/turnip && mkdir -p $LSTAGE/turnip && /data/adb/ksu/bin/busybox tar -C $LSTAGE/turnip -xf /data/local/tmp/linux-turnip.tar && rm -f /data/local/tmp/linux-turnip.tar && chown -R 0:0 $LSTAGE/turnip && chmod -R a+rX $LSTAGE/turnip"
+    su_ "rm -rf $LSTAGE/turnip && mkdir -p $LSTAGE/turnip && $DEV_TAR -C $LSTAGE/turnip -xf /data/local/tmp/linux-turnip.tar && rm -f /data/local/tmp/linux-turnip.tar && chown -R 0:0 $LSTAGE/turnip && chmod -R a+rX $LSTAGE/turnip"
     echo "Mesa Turnip KGSL Vulkan stack staged ($DEVICE)"
 else
     su_ "rm -rf $LSTAGE/turnip"
@@ -261,7 +307,7 @@ if [ -d "$VPU_FFMPEG/lib" ] && ls "$VPU_FFMPEG/lib"/libavcodec.so.* >/dev/null 2
     tar -C "$VPU_FFMPEG" -cf /tmp/linux-vpu-ffmpeg.tar lib bin
     adb_ push /tmp/linux-vpu-ffmpeg.tar /data/local/tmp/linux-vpu-ffmpeg.tar >/dev/null
     rm -f /tmp/linux-vpu-ffmpeg.tar
-    su_ "rm -rf $LSTAGE/vpu-ffmpeg && mkdir -p $LSTAGE/vpu-ffmpeg && /data/adb/ksu/bin/busybox tar -C $LSTAGE/vpu-ffmpeg -xf /data/local/tmp/linux-vpu-ffmpeg.tar && rm -f /data/local/tmp/linux-vpu-ffmpeg.tar && chown -R 0:0 $LSTAGE/vpu-ffmpeg && chmod -R a+rX $LSTAGE/vpu-ffmpeg"
+    su_ "rm -rf $LSTAGE/vpu-ffmpeg && mkdir -p $LSTAGE/vpu-ffmpeg && $DEV_TAR -C $LSTAGE/vpu-ffmpeg -xf /data/local/tmp/linux-vpu-ffmpeg.tar && rm -f /data/local/tmp/linux-vpu-ffmpeg.tar && chown -R 0:0 $LSTAGE/vpu-ffmpeg && chmod -R a+rX $LSTAGE/vpu-ffmpeg"
     echo "Patched VPU FFmpeg (V4L2-M2M DRM_PRIME + AV1) staged ($DISTRO)"
 else
     su_ "rm -rf $LSTAGE/vpu-ffmpeg"
@@ -273,7 +319,7 @@ if [ -d "$ONEOS_LIBCAM/lib" ] && ls "$ONEOS_LIBCAM/lib"/libcamera.so.* >/dev/nul
     tar -C "$ONEOS_LIBCAM" -cf /tmp/linux-libcamera.tar lib
     adb_ push /tmp/linux-libcamera.tar /data/local/tmp/linux-libcamera.tar >/dev/null
     rm -f /tmp/linux-libcamera.tar
-    su_ "rm -rf $LSTAGE/libcamera && mkdir -p $LSTAGE/libcamera && /data/adb/ksu/bin/busybox tar -C $LSTAGE/libcamera -xf /data/local/tmp/linux-libcamera.tar && rm -f /data/local/tmp/linux-libcamera.tar && chown -R 0:0 $LSTAGE/libcamera && chmod -R a+rX $LSTAGE/libcamera"
+    su_ "rm -rf $LSTAGE/libcamera && mkdir -p $LSTAGE/libcamera && $DEV_TAR -C $LSTAGE/libcamera -xf /data/local/tmp/linux-libcamera.tar && rm -f /data/local/tmp/linux-libcamera.tar && chown -R 0:0 $LSTAGE/libcamera && chmod -R a+rX $LSTAGE/libcamera"
     echo "OneOS native libcamera (oneos pipeline handler) staged ($DISTRO)"
 else
     su_ "rm -rf $LSTAGE/libcamera"
@@ -284,13 +330,13 @@ if [ "${GPU_BACKEND:-}" != turnip ] && { [ "$DISTRO" = arch ] || [ "$DISTRO" = o
     tar -C "$ROOT/out/hybris/install/opt/hybris" --exclude='*.c' --exclude='*.sh' --exclude='gdb.cmd' --exclude='*.py' -cf /tmp/x400-hybris.tar .
     adb_ push /tmp/x400-hybris.tar /data/local/tmp/x400-hybris.tar >/dev/null
     rm -f /tmp/x400-hybris.tar
-    su_ "rm -rf $LSTAGE/hybris && mkdir -p $LSTAGE/hybris && /data/adb/ksu/bin/busybox tar -C $LSTAGE/hybris -xf /data/local/tmp/x400-hybris.tar && rm -f /data/local/tmp/x400-hybris.tar && chown -R 0:0 $LSTAGE/hybris && chmod -R a+rX $LSTAGE/hybris"
+    su_ "rm -rf $LSTAGE/hybris && mkdir -p $LSTAGE/hybris && $DEV_TAR -C $LSTAGE/hybris -xf /data/local/tmp/x400-hybris.tar && rm -f /data/local/tmp/x400-hybris.tar && chown -R 0:0 $LSTAGE/hybris && chmod -R a+rX $LSTAGE/hybris"
     echo "libhybris native stack staged ($GPU_BACKEND)"
 else
     su_ "rm -rf $LSTAGE/hybris"
 fi
 
-# Hardware groups: merge shared linux/services/<group>/stage + device overrides devices/<id>/<group>/stage + guest binaries
+# Hardware groups: merge shared linux/services/<group>/stage + device overrides devices/<id>/<group>/stage + prebuilt binaries
 for gn in audio camera input radio sensors shortcuts user; do
     gt=$(mktemp -d)
     [ -d "$ROOT/linux/services/$gn/stage" ] && cp -a "$ROOT/linux/services/$gn/stage/." "$gt/"
@@ -298,21 +344,20 @@ for gn in audio camera input radio sensors shortcuts user; do
     case "$gn" in
         audio)
             [ -f "$BINS/x400-pwbridge" ] && cp -f "$BINS/x400-pwbridge" "$gt/"
-            if [ ! -f "$ROOT/linux/services/audio/out-android/x400-audiod" ] || \
-               [ "$ROOT/linux/services/audio/x400-audiod.c" -nt "$ROOT/linux/services/audio/out-android/x400-audiod" ]; then
-                sh "$ROOT/linux/services/audio/build-android.sh" >/dev/null
-            fi
-            [ -f "$ROOT/linux/services/audio/out-android/x400-audiod" ] && cp -f "$ROOT/linux/services/audio/out-android/x400-audiod" "$gt/"
+            hb=$(find_host_bin x400-audiod "$ROOT/linux/services/audio/out-android/x400-audiod" "$ROOT/linux/services/audio/x400-audiod.c")
+            cp -f "$hb" "$gt/"
             ;;
         camera)
-            if [ ! -f "$ROOT/out/camera/x400-camd" ] || [ ! -f "$ROOT/out/camera/fakesvc" ] || [ ! -f "$ROOT/out/camera/sensormgr" ] || \
-               [ "$ROOT/linux/services/camera/camd.c" -nt "$ROOT/out/camera/x400-camd" ] || \
-               [ "$ROOT/linux/services/camera/probe/fakesvc.c" -nt "$ROOT/out/camera/fakesvc" ] || \
-               [ "$ROOT/linux/services/camera/probe/sensormgr.cpp" -nt "$ROOT/out/camera/sensormgr" ]; then
-                sh "$ROOT/linux/services/camera/build.sh" android >/dev/null
-            fi
-            for cb in x400-camd fakesvc sensormgr; do
-                [ -f "$ROOT/out/camera/$cb" ] && cp -f "$ROOT/out/camera/$cb" "$gt/"
+            for cb_spec in \
+                "x400-camd:$ROOT/out/camera/x400-camd:$ROOT/linux/services/camera/camd.c" \
+                "fakesvc:$ROOT/out/camera/fakesvc:$ROOT/linux/services/camera/probe/fakesvc.c" \
+                "sensormgr:$ROOT/out/camera/sensormgr:$ROOT/linux/services/camera/probe/sensormgr.cpp"; do
+                cb_name=${cb_spec%%:*}
+                cb_rest=${cb_spec#*:}
+                cb_leg=${cb_rest%%:*}
+                cb_src=${cb_rest#*:}
+                hb=$(find_host_bin "$cb_name" "$cb_leg" "$cb_src")
+                cp -f "$hb" "$gt/"
             done
             [ -f "$BINS/x400-camsrc" ] && cp -f "$BINS/x400-camsrc" "$gt/"
             ;;
@@ -322,17 +367,11 @@ for gn in audio camera input radio sensors shortcuts user; do
             elif [ -f "$ROOT/out/bluetooth/bthci-pty" ]; then
                 cp -f "$ROOT/out/bluetooth/bthci-pty" "$gt/"
             fi
-            if [ ! -f "$ROOT/out/bluetooth/oneos_bthci" ] || \
-               [ "$ROOT/linux/bluetooth/oneos_bthci.cpp" -nt "$ROOT/out/bluetooth/oneos_bthci" ]; then
-                sh "$ROOT/linux/bluetooth/build.sh" >/dev/null
-            fi
-            [ -f "$ROOT/out/bluetooth/oneos_bthci" ] && cp -f "$ROOT/out/bluetooth/oneos_bthci" "$gt/"
+            hb=$(find_host_bin oneos_bthci "$ROOT/out/bluetooth/oneos_bthci" "$ROOT/linux/bluetooth/oneos_bthci.cpp")
+            cp -f "$hb" "$gt/"
             if [ -f "$ROOT/linux/cellular/build.sh" ]; then
-                if [ ! -f "$ROOT/out/cellular/oneos_ril" ] || \
-                   [ "$ROOT/linux/cellular/oneos_ril.cpp" -nt "$ROOT/out/cellular/oneos_ril" ]; then
-                    sh "$ROOT/linux/cellular/build.sh" >/dev/null
-                fi
-                [ -f "$ROOT/out/cellular/oneos_ril" ] && cp -f "$ROOT/out/cellular/oneos_ril" "$gt/"
+                hb=$(find_host_bin oneos_ril "$ROOT/out/cellular/oneos_ril" "$ROOT/linux/cellular/oneos_ril.cpp")
+                cp -f "$hb" "$gt/"
             fi
             [ -f "$BINS/oneos-mm" ] && cp -f "$BINS/oneos-mm" "$gt/"
             ;;
@@ -341,11 +380,8 @@ for gn in audio camera input radio sensors shortcuts user; do
             [ -f "$BINS/oneos-hwd" ] && cp -f "$BINS/oneos-hwd" "$gt/"
             [ -f "$BINS/pam_oneos.so" ] && cp -f "$BINS/pam_oneos.so" "$gt/"
             if [ -f "$gt/host.sh" ] && [ -f "$ROOT/linux/hw/build.sh" ]; then
-                if [ ! -f "$ROOT/out/hw/oneos_hw" ] || \
-                   [ "$ROOT/linux/hw/oneos_hw.cpp" -nt "$ROOT/out/hw/oneos_hw" ]; then
-                    sh "$ROOT/linux/hw/build.sh" >/dev/null
-                fi
-                [ -f "$ROOT/out/hw/oneos_hw" ] && cp -f "$ROOT/out/hw/oneos_hw" "$gt/"
+                hb=$(find_host_bin oneos_hw "$ROOT/out/hw/oneos_hw" "$ROOT/linux/hw/oneos_hw.cpp")
+                cp -f "$hb" "$gt/"
             fi
             ;;
         user)    cp -f "$COM/user-setup.sh" "$gt/setup.sh"; chmod 755 "$gt/setup.sh" ;;
@@ -355,7 +391,7 @@ for gn in audio camera input radio sensors shortcuts user; do
         rm -rf "$gt"
         adb_ push "/tmp/linux-group-$gn.tar" "/data/local/tmp/linux-group-$gn.tar" >/dev/null
         rm -f "/tmp/linux-group-$gn.tar"
-        su_ "rm -rf $LSTAGE/groups/$gn && mkdir -p $LSTAGE/groups/$gn && /data/adb/ksu/bin/busybox tar -C $LSTAGE/groups/$gn -xf /data/local/tmp/linux-group-$gn.tar && chown -R 0:0 $LSTAGE/groups/$gn && chmod -R a+rX $LSTAGE/groups/$gn && rm -f /data/local/tmp/linux-group-$gn.tar"
+        su_ "rm -rf $LSTAGE/groups/$gn && mkdir -p $LSTAGE/groups/$gn && $DEV_TAR -C $LSTAGE/groups/$gn -xf /data/local/tmp/linux-group-$gn.tar && chown -R 0:0 $LSTAGE/groups/$gn && chmod -R a+rX $LSTAGE/groups/$gn && rm -f /data/local/tmp/linux-group-$gn.tar"
         echo "group $gn staged"
     else
         rm -rf "$gt"
