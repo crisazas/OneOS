@@ -395,6 +395,13 @@ Kirigami.ApplicationWindow {
                             text: "Abrir Touchpad DeX"; icon.name: "input-touchpad"; Layout.fillWidth: true
                             onClicked: exec.connectSource("/usr/local/bin/oneos-dex-pad &")
                         }
+                        Controls.Button {
+                            visible: win.dpConnected
+                            text: "Apagar pantalla del teléfono (solo monitor)"
+                            icon.name: "video-display-brightness"
+                            Layout.fillWidth: true
+                            onClicked: exec.connectSource("/usr/local/bin/oneos-display-ctl phone-off")
+                        }
                         Controls.Label {
                             visible: win.hwMsg.length > 0; text: win.hwMsg
                             color: Kirigami.Theme.positiveTextColor; font.pointSize: 9

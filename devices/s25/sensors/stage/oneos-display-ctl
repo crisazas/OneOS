@@ -8,7 +8,22 @@ case "$cmd" in
   status)
     st=$(cat /sys/class/drm/card0-DP-1/status 2>/dev/null || echo disconnected)
     mode=$(head -n 1 /sys/class/drm/card0-DP-1/modes 2>/dev/null || true)
-    printf '{"connected":%s,"mode":"%s"}\n' "$([ "$st" = connected ] && echo true || echo false)" "$mode"
+    ioff=$(cat /run/x400-hw/internal_off 2>/dev/null || echo 0)
+    printf '{"connected":%s,"mode":"%s","internal_off":%s}\n' \
+      "$([ "$st" = connected ] && echo true || echo false)" "$mode" \
+      "$([ "$ioff" = 1 ] && echo true || echo false)"
+    ;;
+  phone-off)
+    DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket /tmp/x400/sensors/oneos-hwd --internal-screen off >/dev/null 2>&1
+    echo "ok"
+    ;;
+  phone-on)
+    DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket /tmp/x400/sensors/oneos-hwd --internal-screen on >/dev/null 2>&1
+    echo "ok"
+    ;;
+  phone-toggle)
+    DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket /tmp/x400/sensors/oneos-hwd --internal-screen toggle >/dev/null 2>&1
+    echo "ok"
     ;;
   extend-right)
     kscreen-doctor output.DSI-1.enable output.DSI-1.position.0,0 output.DSI-1.scale.3 output.DSI-1.primary \

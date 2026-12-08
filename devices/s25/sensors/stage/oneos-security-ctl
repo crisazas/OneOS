@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 CFG = os.path.expanduser("~/.config/kscreenlockerrc")
+PDCFG = os.path.expanduser("~/.config/powerdevilrc")
 SYS_ENV = dict(os.environ, DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/dbus/system_bus_socket")
 
 
@@ -27,9 +28,24 @@ def read_lock_cfg():
 
 def write_lock_cfg(autolock, timeout):
     os.makedirs(os.path.dirname(CFG), exist_ok=True)
+    # Sync kscreenlockerrc + powerdevilrc so screen turns off / suspends 2s BEFORE kscreenlocker's standalone Timeout,
+    # guaranteeing the OLED always goes black FIRST and locks silently in the dark via LockOnResume=true!
+    secs = max(60, int(timeout) * 60)
+    off_secs = max(30, secs - 2)
+    dim_secs = max(20, off_secs - 15)
     with open(CFG, "w") as f:
-        f.write(f"[Daemon]\nAutolock={'true' if autolock else 'false'}\nLockOnResume=true\nTimeout={int(timeout)}\n")
+        f.write(f"[Daemon]\nAutolock={'true' if autolock else 'false'}\nLockOnResume={'true' if autolock else 'false'}\nTimeout={int(timeout)}\n")
+    with open(PDCFG, "w") as f:
+        f.write(
+            f"[AC][Display]\nTurnOffDisplayIdleTimeoutSec={max(300, off_secs)}\nTurnOffDisplayWhenIdle=true\n\n"
+            f"[AC][SuspendAndShutdown]\nAutoSuspendAction=0\n\n"
+            f"[Battery][Display]\nDimDisplayIdleTimeoutSec={dim_secs}\nDimDisplayWhenIdle=true\n"
+            f"TurnOffDisplayIdleTimeoutSec={off_secs}\nTurnOffDisplayWhenIdle=true\n\n"
+            f"[Battery][SuspendAndShutdown]\nAutoSuspendAction=1\nAutoSuspendIdleTimeoutSec={off_secs}\n"
+        )
     subprocess.run(["qdbus6", "org.freedesktop.ScreenSaver", "/ScreenSaver", "configure"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["qdbus6", "org.kde.Solid.PowerManagement", "/org/kde/Solid/PowerManagement", "refreshStatus"],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -80,7 +96,8 @@ def cmd_set_lock():
 
 
 def cmd_lock_now():
-    subprocess.run(["loginctl", "lock-session", "c1"], env=SYS_ENV,
+    # Turn screen OFF first, then lock silently in the dark (matching Power button)
+    subprocess.run(["/tmp/x400/sensors/oneos-hwd", "--power-toggle"], env=SYS_ENV,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     print(json.dumps({"ok": True}))
 

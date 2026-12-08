@@ -797,6 +797,10 @@ UDEVR
       printf '[Daemon]\nAutolock=true\nLockOnResume=true\nTimeout=5\n' > "$UH/.config/kscreenlockerrc"
       [ "$U" != root ] && chown "$UIDN:$UIDN" "$UH/.config/kscreenlockerrc" 2>/dev/null || true
     fi
+    if [ ! -f "$UH/.config/powerdevilrc" ]; then
+      printf '[AC][Display]\nTurnOffDisplayIdleTimeoutSec=300\nTurnOffDisplayWhenIdle=true\n\n[AC][SuspendAndShutdown]\nAutoSuspendAction=0\n\n[Battery][Display]\nDimDisplayIdleTimeoutSec=43\nDimDisplayWhenIdle=true\nTurnOffDisplayIdleTimeoutSec=58\nTurnOffDisplayWhenIdle=true\n\n[Battery][SuspendAndShutdown]\nAutoSuspendAction=1\nAutoSuspendIdleTimeoutSec=58\n' > "$UH/.config/powerdevilrc"
+      [ "$U" != root ] && chown "$UIDN:$UIDN" "$UH/.config/powerdevilrc" 2>/dev/null || true
+    fi
   fi
   as_user sh -c "${MOBILE_UNSET}exec $KWIN --drm $KWIN_LOCK_FLAG --xwayland --socket wayland-x400 > /tmp/kwin.log 2>&1" &
 else

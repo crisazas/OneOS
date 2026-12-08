@@ -170,6 +170,12 @@ static bool g_prox_near = false;
 static bool g_prox_blanked = false;
 static bool g_power_blanked = false;
 static bool g_effective_blanked = false;
+static bool g_internal_only_blanked = false;
+static bool g_pending_lock_after_blank = false;
+static bool g_sess_locked = false;
+static time_t g_lock_blank_at = 0;
+static time_t g_wakelock_until = 0;
+static bool g_wakelock_held = false;
 
 static bool g_ab_enabled = true;
 static int g_ab_max_bl = 12750;
@@ -181,6 +187,8 @@ static bool g_ab_manual_override = false;
 static double g_ab_override_lux = -1.0;
 
 static void apply_screen_blank_state(void);
+static void set_internal_only_blank(bool off);
+static void wakelock_sync(void);
 static void ab_save_config(bool en);
 static void ab_on_lux(double lux, bool force);
 
@@ -209,18 +217,39 @@ static int hw_set_torch(sd_bus_message *msg, void *ud, sd_bus_error *err) {
 
 static int hw_toggle_power_sleep(sd_bus_message *msg, void *ud, sd_bus_error *err) {
     (void)ud; (void)err;
+    // If only internal phone OLED was turned off while using DP-1 external monitor,
+    // Power button simply wakes the phone's internal screen without locking or touching DP-1!
+    if (g_internal_only_blanked) {
+        set_internal_only_blank(false);
+        return sd_bus_reply_method_return(msg, "b", 0);
+    }
     if (g_effective_blanked) {
         // Power button is ALWAYS an unconditional wake/escape hatch (even if prox_blanked was set)
         g_power_blanked = false;
         g_prox_blanked = false;
+        g_pending_lock_after_blank = false;
     } else {
-        // Lock Plasma Mobile session before blanking OLED (when kscreenlocker is active)
-        if (g_bus)
-            sd_bus_emit_signal(g_bus, "/org/freedesktop/login1/session/c1", "org.freedesktop.login1.Session", "Lock", "");
+        // Turn screen OFF FIRST, then lock silently in the dark (syncing with Plasma Screen Locking)
+        g_pending_lock_after_blank = true;
         g_power_blanked = true;
     }
     apply_screen_blank_state();
     return sd_bus_reply_method_return(msg, "b", g_effective_blanked ? 1 : 0);
+}
+
+static int hw_set_internal_screen_off(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    int off = 0;
+    int r = sd_bus_message_read(msg, "b", &off);
+    if (r < 0) return r;
+    set_internal_only_blank(off != 0);
+    return sd_bus_reply_method_return(msg, "b", g_internal_only_blanked ? 1 : 0);
+}
+
+static int hw_toggle_internal_screen_off(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    set_internal_only_blank(!g_internal_only_blanked);
+    return sd_bus_reply_method_return(msg, "b", g_internal_only_blanked ? 1 : 0);
 }
 
 static int hw_set_power_sleep(sd_bus_message *msg, void *ud, sd_bus_error *err) {
@@ -390,6 +419,7 @@ static int hw_prop_get(sd_bus *bus, const char *path, const char *iface, const c
     if (strcmp(prop, "TorchEnabled") == 0)          return sd_bus_message_append(reply, "b", g_torch_on ? 1 : 0);
     if (strcmp(prop, "NfcEnabled") == 0)            return sd_bus_message_append(reply, "b", g_nfc_on ? 1 : 0);
     if (strcmp(prop, "ScreenOff") == 0)             return sd_bus_message_append(reply, "b", g_effective_blanked ? 1 : 0);
+    if (strcmp(prop, "InternalScreenOff") == 0)     return sd_bus_message_append(reply, "b", g_internal_only_blanked ? 1 : 0);
     if (strcmp(prop, "AutoBrightnessEnabled") == 0) return sd_bus_message_append(reply, "b", g_ab_enabled ? 1 : 0);
     return -ENOENT;
 }
@@ -403,6 +433,8 @@ static const sd_bus_vtable g_hw_vtable[] = {
     SD_BUS_METHOD("TogglePowerSleep",     "",  "b", hw_toggle_power_sleep,    SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_METHOD("SetPowerSleep",        "b", "b", hw_set_power_sleep,       SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_METHOD("WakeScreen",           "",  "b", hw_wake_screen,           SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("SetInternalScreenOff",    "b", "b", hw_set_internal_screen_off,    SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("ToggleInternalScreenOff", "",  "b", hw_toggle_internal_screen_off, SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_METHOD("ToggleAutoBrightness", "",  "b", hw_toggle_autobrightness, SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_METHOD("SetAutoBrightness",    "b", "b", hw_set_autobrightness,    SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_METHOD("VerifyPassword",       "ss",  "b", hw_verify_password,       SD_BUS_VTABLE_UNPRIVILEGED),
@@ -410,6 +442,7 @@ static const sd_bus_vtable g_hw_vtable[] = {
     SD_BUS_PROPERTY("TorchEnabled",          "b", hw_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
     SD_BUS_PROPERTY("NfcEnabled",            "b", hw_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
     SD_BUS_PROPERTY("ScreenOff",             "b", hw_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("InternalScreenOff",     "b", hw_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
     SD_BUS_PROPERTY("AutoBrightnessEnabled", "b", hw_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
     SD_BUS_VTABLE_END
 };
@@ -594,8 +627,8 @@ static int bl_read_int(const char *name) {
     return atoi(b);
 }
 
-static bool bl_write_int(int val) {
-    if (val < 1) val = 1;
+static bool bl_write_raw(int val) {
+    if (val < 0) val = 0;
     if (val > g_ab_max_bl) val = g_ab_max_bl;
     char p[160], b[32];
     snprintf(p, sizeof(p), "%s/brightness", kBlDir);
@@ -605,6 +638,11 @@ static bool bl_write_int(int val) {
     bool ok = (write(fd, b, (size_t)n) == n);
     close(fd);
     return ok;
+}
+
+static bool bl_write_int(int val) {
+    if (val < 1) val = 1;
+    return bl_write_raw(val);
 }
 
 static void ab_load_config(void) {
@@ -735,6 +773,72 @@ static void set_wayland_dpms(bool on) {
 static bool g_dp_connected = false;
 static time_t g_last_dp_poll = 0;
 
+static void wakelock_set(bool hold) {
+    if (hold == g_wakelock_held) return;
+    int fd = open(hold ? "/sys/power/wake_lock" : "/sys/power/wake_unlock", O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        (void)write(fd, "oneos_display\n", 14);
+        close(fd);
+        g_wakelock_held = hold;
+        hwlog("kernel wakelock oneos_display -> %s", hold ? "HELD (awake)" : "RELEASED (deep sleep allowed)");
+    }
+}
+
+static void wakelock_sync(void) {
+    time_t now = time(NULL);
+    bool need_awake = (!g_effective_blanked) || g_dp_connected || g_earpiece_active ||
+                      g_gnss_running || (now < g_wakelock_until);
+    wakelock_set(need_awake);
+}
+
+static bool kscreenlocker_wants_lock_on_sleep(void) {
+    FILE *f = fopen("/home/x400/.config/kscreenlockerrc", "r");
+    if (!f) return true;
+    bool lock_on_resume = true;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "LockOnResume=", 13) == 0) {
+            lock_on_resume = (strncmp(line + 13, "false", 5) != 0 && line[13] != '0');
+        }
+    }
+    fclose(f);
+    return lock_on_resume;
+}
+
+static void set_internal_only_blank(bool off) {
+    if (off && !g_dp_connected) {
+        hwlog("internal-screen-off ignored: no external DP-1 monitor connected");
+        return;
+    }
+    if (off == g_internal_only_blanked) return;
+    char rep[128];
+    if (off) {
+        int pre_bl = bl_read_int("brightness");
+        if (pre_bl > 0) g_saved_user_bl = pre_bl;
+        bl_write_raw(0);
+        hw_cmd("TOUCH_GRAB 1", rep, sizeof(rep), 1000);
+        hw_cmd("SCREEN_BLANK 1", rep, sizeof(rep), 1000);
+        g_internal_only_blanked = true;
+        write_small_file("/run/x400-hw/internal_off", "1\n");
+        hwlog("internal phone OLED OFF (DP-1 stays active & unlocked, saved_bl=%d)", g_saved_user_bl);
+    } else {
+        hw_cmd("SCREEN_BLANK 0", rep, sizeof(rep), 1000);
+        int target = g_saved_user_bl > 0 ? g_saved_user_bl : bl_read_int("brightness");
+        if (target < 1) target = 250;
+        bl_write_int(target);
+        usleep(40000);
+        bl_write_int(target > 1 ? target - 1 : target + 1);
+        usleep(15000);
+        bl_write_int(target);
+        hw_cmd("TOUCH_GRAB 0", rep, sizeof(rep), 1000);
+        g_internal_only_blanked = false;
+        write_small_file("/run/x400-hw/internal_off", "0\n");
+        hwlog("internal phone OLED ON (bl=%d)", target);
+    }
+    if (g_bus)
+        sd_bus_emit_properties_changed(g_bus, "/org/oneos/Hardware", "org.oneos.Hardware", "InternalScreenOff", NULL);
+}
+
 static void check_dp_hotplug(void) {
     time_t now = time(NULL);
     if (now == g_last_dp_poll) return;
@@ -753,7 +857,11 @@ static void check_dp_hotplug(void) {
         if (conn) {
             // DSI-1 is 1080x2340 at scale 3x -> 360x780 logical; place DP-1 flush at x=360 (no gap!)
             run_kscreen_timeout("output.DP-1.enable", "output.DP-1.position.360,0", NULL, 2000);
+        } else if (g_internal_only_blanked) {
+            // Always restore phone OLED automatically when external monitor is unplugged
+            set_internal_only_blank(false);
         }
+        wakelock_sync();
     }
 }
 
@@ -762,19 +870,37 @@ static void apply_screen_blank_state(void) {
     if (want_blank == g_effective_blanked) return;
     char rep[128];
     if (want_blank) {
+        g_lock_blank_at = 0;
         int pre_bl = bl_read_int("brightness");
         if (pre_bl > 0) g_saved_user_bl = pre_bl;
+        // Step 1: Instantly drop OLED brightness to 0 (<1ms) so screen goes pitch black BEFORE DPMS/lock
+        bl_write_raw(0);
         write_small_file("/run/x400-hw/screen_off", "1\n");
-        // Safe order: grab touch FIRST, commit KWin DPMS off while panel is awake, THEN cut bl_power=4
+        // Step 2: Grab touch, commit KWin DPMS off, cut panel bl_power=4
         hw_cmd("TOUCH_GRAB 1", rep, sizeof(rep), 1000);
         set_wayland_dpms(false);
         hw_cmd("SCREEN_BLANK 1", rep, sizeof(rep), 1000);
         g_effective_blanked = true;
-        hwlog("screen OFF (power=%d prox=%d saved_bl=%d)", g_power_blanked ? 1 : 0, g_prox_blanked ? 1 : 0, g_saved_user_bl);
+        // Step 3: Lock silently AFTER screen is already dark (syncing with Plasma Screen Locking)
+        bool do_lock = g_pending_lock_after_blank && kscreenlocker_wants_lock_on_sleep();
+        g_pending_lock_after_blank = false;
+        if (do_lock && g_bus) {
+            sd_bus_emit_signal(g_bus, "/org/freedesktop/login1/session/c1", "org.freedesktop.login1.Session", "Lock", "");
+            sd_bus_emit_signal(g_bus, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PrepareForSleep", "b", 1);
+            // Hold wakelock briefly (2s) so kscreenlocker finishes locking in the dark before kernel s2idle/mem sleep
+            g_wakelock_until = time(NULL) + 2;
+        } else {
+            g_wakelock_until = time(NULL) + 1;
+        }
+        wakelock_sync();
+        hwlog("screen OFF (power=%d prox=%d saved_bl=%d lock=%d)", g_power_blanked ? 1 : 0, g_prox_blanked ? 1 : 0, g_saved_user_bl, do_lock ? 1 : 0);
     } else {
-        // Safe reverse order: restore exact user brightness BEFORE DPMS on (avoiding any flash),
-        // then DPMS on, wait 1 frame, and pulse target-1 -> target so Samsung's ss_dsi_panel driver
-        // always sets display_on=1 while leaving the exact user brightness untouched.
+        // Acquire wakelock FIRST so kernel never suspends mid-resume
+        g_wakelock_until = time(NULL) + 3;
+        g_effective_blanked = false;
+        wakelock_sync();
+        // Restore exact user brightness BEFORE DPMS on (avoiding any flash), then DPMS on,
+        // wait 1 frame, and pulse target-1 -> target so Samsung ss_dsi_panel sets display_on=1.
         hw_cmd("SCREEN_BLANK 0", rep, sizeof(rep), 1000);
         int target = g_saved_user_bl > 0 ? g_saved_user_bl : bl_read_int("brightness");
         if (target < 1) target = 250;
@@ -786,9 +912,15 @@ static void apply_screen_blank_state(void) {
         bl_write_int(target);
         hw_cmd("TOUCH_GRAB 0", rep, sizeof(rep), 1000);
         write_small_file("/run/x400-hw/screen_off", "0\n");
-        g_effective_blanked = false;
         g_ab_last_written = target;
-        hwlog("screen ON (power=%d prox=%d bl=%d)", g_power_blanked ? 1 : 0, g_prox_blanked ? 1 : 0, target);
+        if (g_bus)
+            sd_bus_emit_signal(g_bus, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PrepareForSleep", "b", 0);
+        // If waking onto the lockscreen (e.g. checking clock/notifications), auto-blank again after 30s if not unlocked
+        if (g_sess_locked && !g_dp_connected && !g_earpiece_active)
+            g_lock_blank_at = time(NULL) + 30;
+        else
+            g_lock_blank_at = 0;
+        hwlog("screen ON (power=%d prox=%d bl=%d locked=%d)", g_power_blanked ? 1 : 0, g_prox_blanked ? 1 : 0, target, g_sess_locked ? 1 : 0);
     }
     if (g_bus)
         sd_bus_emit_properties_changed(g_bus, "/org/oneos/Hardware", "org.oneos.Hardware", "ScreenOff", NULL);
@@ -1120,9 +1252,6 @@ static int on_name_owner_changed(sd_bus_message *msg, void *ud, sd_bus_error *er
 
 // =========================================================================
 // Native org.freedesktop.login1 (logind) on System D-Bus (conflict-free with Arch systemd --user)
-// =========================================================================
-
-static bool g_sess_locked = false;
 
 static int l1_get_session(sd_bus_message *msg, void *ud, sd_bus_error *err) {
     (void)ud; (void)err;
@@ -1225,9 +1354,12 @@ static int l1_can_no(sd_bus_message *msg, void *ud, sd_bus_error *err) {
 
 static int l1_suspend(sd_bus_message *msg, void *ud, sd_bus_error *err) {
     (void)ud; (void)err;
-    sd_bus_emit_signal(g_bus, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PrepareForSleep", "b", 1);
-    g_power_blanked = true;
-    apply_screen_blank_state();
+    // Never suspend while external DP-1 monitor or active voice call is in use
+    if (!g_dp_connected && !g_earpiece_active) {
+        g_pending_lock_after_blank = true;
+        g_power_blanked = true;
+        apply_screen_blank_state();
+    }
     return sd_bus_reply_method_return(msg, "");
 }
 
@@ -1312,7 +1444,14 @@ static int l1_sess_set_locked(sd_bus_message *msg, void *ud, sd_bus_error *err) 
     (void)ud; (void)err;
     int v = 0;
     sd_bus_message_read(msg, "b", &v);
+    bool was_locked = g_sess_locked;
     g_sess_locked = (v != 0);
+    if (g_sess_locked && !was_locked && !g_effective_blanked && !g_dp_connected && !g_earpiece_active) {
+        // Plasma's native screen locker just locked while screen is awake -> blank OLED & sleep cleanly in 2s
+        g_lock_blank_at = time(NULL) + 2;
+    } else if (!g_sess_locked) {
+        g_lock_blank_at = 0;
+    }
     sd_bus_emit_properties_changed(g_bus, "/org/freedesktop/login1/session/c1", "org.freedesktop.login1.Session", "LockedHint", NULL);
     return sd_bus_reply_method_return(msg, "");
 }
@@ -1577,6 +1716,7 @@ static void b64_encode(const uint8_t *in, size_t len, char *out) {
 }
 
 static int g_uinput_fd = -1;
+static pthread_mutex_t g_uinput_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static bool uinput_ensure_open(void) {
     if (g_uinput_fd >= 0) return true;
@@ -1659,10 +1799,11 @@ static void uinput_type_char(unsigned char ch) {
         if (map[i].ch == ch) { uinput_tap_key(map[i].code, map[i].sh); return; }
 }
 
-static void uinput_jump_external(void) {
-    // Sweep pointer rightward onto DP-1 (at x=360) and center vertically
+static void uinput_jump_external(int dir) {
+    // Sweep pointer onto DP-1 (dir >= 0 -> right at x=360, dir < 0 -> left)
+    int step = (dir < 0) ? -160 : 160;
     for (int i = 0; i < 6; i++) {
-        uinput_emit(EV_REL, REL_X, 160);
+        uinput_emit(EV_REL, REL_X, step);
         uinput_emit(EV_SYN, SYN_REPORT, 0);
         usleep(4000);
     }
@@ -1700,7 +1841,8 @@ static void uinput_handle_cmd(const char *s) {
         uinput_emit(EV_KEY, code, 0);
         uinput_emit(EV_SYN, SYN_REPORT, 0);
     } else if (strncmp(s, "JUMP", 4) == 0) {
-        uinput_jump_external();
+        int dir = (s[4] == ' ' && (s[5] == 'L' || s[5] == 'l')) ? -1 : 1;
+        uinput_jump_external(dir);
     } else if (s[0] == 'K') {
         int code = 0;
         if (sscanf(s + 1, "%d", &code) == 1 && code >= 1 && code <= 127)
@@ -1760,10 +1902,13 @@ static void handle_ws_client(int cfd) {
                       "Connection: Upgrade\r\n"
                       "Sec-WebSocket-Accept: %s\r\n\r\n", accept_b64);
     (void)send(cfd, resp, (size_t)rn, MSG_NOSIGNAL);
-    if (uinput_ensure_open() && g_dp_connected) {
+    pthread_mutex_lock(&g_uinput_mu);
+    bool ui_ok = uinput_ensure_open();
+    if (ui_ok && g_dp_connected) {
         usleep(80000);
-        uinput_jump_external();
+        uinput_jump_external(1);
     }
+    pthread_mutex_unlock(&g_uinput_mu);
 
     while (!g_stop) {
         uint8_t b[2];
@@ -1794,8 +1939,19 @@ static void handle_ws_client(int cfd) {
             (void)send(cfd, pong, 2, MSG_NOSIGNAL);
             continue;
         }
-        if (op == 0x1 || op == 0x2) uinput_handle_cmd((const char *)pay);
+        if (op == 0x1 || op == 0x2) {
+            pthread_mutex_lock(&g_uinput_mu);
+            uinput_handle_cmd((const char *)pay);
+            pthread_mutex_unlock(&g_uinput_mu);
+        }
     }
+}
+
+static void *ws_client_thread(void *arg) {
+    int cfd = (int)(intptr_t)arg;
+    handle_ws_client(cfd);
+    close(cfd);
+    return NULL;
 }
 
 static void *dex_pad_thread(void *arg) {
@@ -1809,7 +1965,7 @@ static void *dex_pad_thread(void *arg) {
     sa.sin_family = AF_INET;
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     sa.sin_port = htons(47471);
-    if (bind(ls, (struct sockaddr *)&sa, sizeof(sa)) < 0 || listen(ls, 4) < 0) {
+    if (bind(ls, (struct sockaddr *)&sa, sizeof(sa)) < 0 || listen(ls, 8) < 0) {
         hwlog("dex-pad: bind 127.0.0.1:47471 failed: %s", strerror(errno));
         close(ls);
         return NULL;
@@ -1820,16 +1976,21 @@ static void *dex_pad_thread(void *arg) {
         if (poll(&pf, 1, 500) <= 0) continue;
         int cfd = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
         if (cfd >= 0) {
-            handle_ws_client(cfd);
-            close(cfd);
+            pthread_t th;
+            if (pthread_create(&th, NULL, ws_client_thread, (void *)(intptr_t)cfd) == 0)
+                pthread_detach(th);
+            else
+                close(cfd);
         }
     }
     close(ls);
+    pthread_mutex_lock(&g_uinput_mu);
     if (g_uinput_fd >= 0) {
         ioctl(g_uinput_fd, UI_DEV_DESTROY);
         close(g_uinput_fd);
         g_uinput_fd = -1;
     }
+    pthread_mutex_unlock(&g_uinput_mu);
     return NULL;
 }
 
@@ -1881,6 +2042,8 @@ static int run_system_daemon(void) {
     hwlog("serving org.oneos.Hardware + GeoClue2 + login1 + Fprint on system D-Bus");
     ab_load_config();
     write_small_file("/run/x400-hw/screen_off", "0\n");
+    write_small_file("/run/x400-hw/internal_off", "0\n");
+    wakelock_sync();
     {
         char rep[256];
         double init_lux = -1.0;
@@ -1925,6 +2088,14 @@ static int run_system_daemon(void) {
         ab_tick();
         check_dp_hotplug();
         fp_poll_result();
+        if (g_lock_blank_at > 0 && !g_effective_blanked && g_sess_locked &&
+            !g_dp_connected && !g_earpiece_active && time(NULL) >= g_lock_blank_at) {
+            g_lock_blank_at = 0;
+            g_power_blanked = true;
+            g_pending_lock_after_blank = false;
+            apply_screen_blank_state();
+        }
+        wakelock_sync();
         if (g_gnss_running) {
             time_t now = time(NULL);
             bool fresh_gnss = g_loc.valid && g_loc.is_gnss && (now - g_last_gnss_fix_ts) < 12;
@@ -1935,11 +2106,15 @@ static int run_system_daemon(void) {
         }
     }
 
+    if (g_internal_only_blanked) {
+        set_internal_only_blank(false);
+    }
     if (g_effective_blanked) {
         g_power_blanked = false;
         g_prox_blanked = false;
         apply_screen_blank_state();
     }
+    wakelock_set(false);
     if (g_gnss_running) { char rep[128]; hw_cmd("GNSS_STOP", rep, sizeof(rep), 1000); }
     hw_close();
     if (noc_slot) sd_bus_slot_unref(noc_slot);
@@ -2249,6 +2424,13 @@ static int run_nfc_cli(const char *action) {
     return run_sysbus_bool_call("SetNfc", true, on);
 }
 
+static int run_internal_screen_cli(const char *action) {
+    if (strcmp(action, "status") == 0) return run_sysbus_bool_prop("InternalScreenOff");
+    if (strcmp(action, "toggle") == 0) return run_sysbus_bool_call("ToggleInternalScreenOff", false, 0);
+    int off = (strcmp(action, "off") == 0 || strcmp(action, "1") == 0) ? 1 : 0;
+    return run_sysbus_bool_call("SetInternalScreenOff", true, off);
+}
+
 static int run_raw_hw_cli(const char *cmd, int timeout_ms) {
     char rep[512];
     if (!hw_cmd(cmd, rep, sizeof(rep), timeout_ms)) return 1;
@@ -2268,6 +2450,7 @@ int main(int argc, char **argv) {
     const char *torch_act = NULL;
     const char *ab_act = NULL;
     const char *nfc_act = NULL;
+    const char *int_scr_act = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc)
             snprintf(g_sock_path, sizeof(g_sock_path), "%.107s", argv[++i]);
@@ -2276,6 +2459,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--torch") == 0 && i + 1 < argc) torch_act = argv[++i];
         else if (strcmp(argv[i], "--autobrightness") == 0 && i + 1 < argc) ab_act = argv[++i];
         else if (strcmp(argv[i], "--nfc") == 0 && i + 1 < argc) nfc_act = argv[++i];
+        else if (strcmp(argv[i], "--internal-screen") == 0 && i + 1 < argc) int_scr_act = argv[++i];
         else if (strcmp(argv[i], "--fp-status") == 0) mode_fp_status = true;
         else if (strcmp(argv[i], "--fp-auth") == 0) {
             fp_auth_sec = 10;
@@ -2289,6 +2473,7 @@ int main(int argc, char **argv) {
     if (torch_act)       return run_torch_cli(torch_act);
     if (ab_act)          return run_ab_cli(ab_act);
     if (nfc_act)         return run_nfc_cli(nfc_act);
+    if (int_scr_act)     return run_internal_screen_cli(int_scr_act);
     if (mode_fp_status)  return run_raw_hw_cli("FP_STATUS", 3000);
     if (fp_auth_sec > 0) {
         char cmd[32];

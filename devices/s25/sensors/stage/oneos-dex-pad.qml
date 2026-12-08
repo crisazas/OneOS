@@ -15,6 +15,9 @@ Kirigami.ApplicationWindow {
 
     property bool dpConnected: false
     property string dpMode: ""
+    property bool internalOff: false
+    property string jumpDir: "R"
+    property bool jumpedOnce: false
     property bool showDisplayPanel: false
     property bool showKeyboard: false
     property bool dragLock: false
@@ -26,7 +29,12 @@ Kirigami.ApplicationWindow {
         url: "ws://127.0.0.1:47471"
         active: true
         onStatusChanged: {
-            if (ws.status === WebSocket.Error || ws.status === WebSocket.Closed) {
+            if (ws.status === WebSocket.Open) {
+                if (win.dpConnected && !win.jumpedOnce) {
+                    win.jumpedOnce = true;
+                    win.sendPad("JUMP " + win.jumpDir);
+                }
+            } else if (ws.status === WebSocket.Error || ws.status === WebSocket.Closed) {
                 reconnectTimer.restart();
             }
         }
@@ -52,8 +60,15 @@ Kirigami.ApplicationWindow {
             if (sourceName.indexOf("status") !== -1) {
                 try {
                     var j = JSON.parse(out);
+                    var wasConn = win.dpConnected;
                     win.dpConnected = !!j.connected;
                     win.dpMode = j.mode || "";
+                    win.internalOff = !!j.internal_off;
+                    if (win.dpConnected && (!wasConn || !win.jumpedOnce) && ws.status === WebSocket.Open) {
+                        win.jumpedOnce = true;
+                        win.sendPad("JUMP " + win.jumpDir);
+                    }
+                    if (!win.dpConnected) win.jumpedOnce = false;
                 } catch (e) {}
             } else if (out === "ok") {
                 win.statusMsg = "Configuración aplicada";
@@ -114,8 +129,18 @@ Kirigami.ApplicationWindow {
                             icon.name: "go-next"
                             text: "Cursor →"
                             onClicked: {
-                                win.sendPad("JUMP");
+                                win.sendPad("JUMP " + win.jumpDir);
                                 win.statusMsg = "Cursor movido a pantalla externa";
+                                clearMsgTimer.restart();
+                            }
+                        }
+                        Controls.ToolButton {
+                            visible: win.dpConnected
+                            icon.name: "system-suspend"
+                            text: "Apagar tel."
+                            onClicked: {
+                                win.runDisp("phone-off");
+                                win.statusMsg = "Pantalla interna apagada (Power para encender)";
                                 clearMsgTimer.restart();
                             }
                         }
@@ -135,14 +160,24 @@ Kirigami.ApplicationWindow {
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 4
-                            Controls.Button { text: "Extender →"; Layout.fillWidth: true; onClicked: win.runDisp("extend-right") }
-                            Controls.Button { text: "← Extender"; Layout.fillWidth: true; onClicked: win.runDisp("extend-left") }
+                            Controls.Button { text: "Extender →"; Layout.fillWidth: true; onClicked: { win.jumpDir = "R"; win.runDisp("extend-right"); } }
+                            Controls.Button { text: "← Extender"; Layout.fillWidth: true; onClicked: { win.jumpDir = "L"; win.runDisp("extend-left"); } }
                         }
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 4
-                            Controls.Button { text: "Externa principal"; Layout.fillWidth: true; onClicked: win.runDisp("external-primary") }
+                            Controls.Button { text: "Externa principal"; Layout.fillWidth: true; onClicked: { win.jumpDir = "R"; win.runDisp("external-primary"); } }
                             Controls.Button { text: "Duplicar"; Layout.fillWidth: true; onClicked: win.runDisp("mirror") }
+                        }
+                        Controls.Button {
+                            visible: win.dpConnected
+                            text: "Apagar pantalla del teléfono (seguir usando monitor)"
+                            icon.name: "video-display-brightness"
+                            Layout.fillWidth: true
+                            onClicked: {
+                                win.showDisplayPanel = false;
+                                win.runDisp("phone-off");
+                            }
                         }
                         RowLayout {
                             Layout.fillWidth: true
@@ -235,6 +270,9 @@ Kirigami.ApplicationWindow {
                     mouseEnabled: false
                     maximumTouchPoints: 3
 
+                    // Track active touches ourselves (Qt's touchPoints property is empty unless TouchPoint children are declared!)
+                    property var activeMap: ({})
+                    property int activeCount: 0
                     property int primaryId: -1
                     property real lastX: 0
                     property real lastY: 0
@@ -253,33 +291,49 @@ Kirigami.ApplicationWindow {
                     property bool pendingTap: false
                     property bool tapDragging: false
 
-                    function findPrimary(pts) {
-                        for (var i = 0; i < pts.length; i++) {
-                            if (pts[i].pointId === primaryId) return pts[i];
-                        }
-                        return pts.length > 0 ? pts[0] : null;
+                    function countKeys(obj) {
+                        var n = 0;
+                        for (var k in obj) { if (obj.hasOwnProperty(k)) n++; }
+                        return n;
+                    }
+
+                    function firstId(obj) {
+                        for (var k in obj) { if (obj.hasOwnProperty(k)) return Number(k); }
+                        return -1;
                     }
 
                     onPressed: (pts) => {
-                        if (pts.length === 0) return;
+                        if (!pts || pts.length === 0) return;
                         var now = Date.now();
+                        for (var i = 0; i < pts.length; i++) {
+                            var pt = pts[i];
+                            activeMap[pt.pointId] = { x: pt.x, y: pt.y };
+                        }
+                        activeCount = countKeys(activeMap);
                         activeTouch = true;
-                        var totalActive = touchPoints.length;
+
                         if (primaryId === -1) {
-                            primaryId = pts[0].pointId;
-                            lastX = pts[0].x;
-                            lastY = pts[0].y;
-                            startX = pts[0].x;
-                            startY = pts[0].y;
-                            visX = pts[0].x;
-                            visY = pts[0].y;
+                            var p0 = pts[0];
+                            primaryId = p0.pointId;
+                            lastX = p0.x;
+                            lastY = p0.y;
+                            startX = p0.x;
+                            startY = p0.y;
+                            visX = p0.x;
+                            visY = p0.y;
                             pressTime = now;
                             moved = false;
-                            maxPts = Math.max(pts.length, totalActive);
+                            maxPts = activeCount;
                             scrollAccY = 0;
                             scrollAccX = 0;
                             fracX = 0;
                             fracY = 0;
+
+                            // Ensure cursor starts on external monitor when DP-1 is attached
+                            if (win.dpConnected && !win.jumpedOnce) {
+                                win.jumpedOnce = true;
+                                win.sendPad("JUMP " + win.jumpDir);
+                            }
 
                             // Tap-and-drag: second tap within 210ms holds left mouse button!
                             if (pendingTap && maxPts === 1) {
@@ -289,18 +343,32 @@ Kirigami.ApplicationWindow {
                                 win.sendPad("B 1 1");
                             }
                         } else {
-                            if (totalActive > maxPts) maxPts = totalActive;
-                            if (pts.length > maxPts) maxPts = pts.length;
-                            // Reset baseline when transitioning to 2-finger scroll
-                            var p = findPrimary(touchPoints);
-                            if (p) { lastX = p.x; lastY = p.y; }
+                            if (activeCount > maxPts) maxPts = activeCount;
+                            // Reset baseline when adding 2nd/3rd finger so scroll doesn't jump
+                            var cur = activeMap[primaryId];
+                            if (cur) { lastX = cur.x; lastY = cur.y; }
                         }
                     }
 
                     onUpdated: (pts) => {
-                        if (touchPoints.length === 0) return;
-                        var p = findPrimary(touchPoints);
+                        if (!pts || pts.length === 0) return;
+                        for (var i = 0; i < pts.length; i++) {
+                            var pt = pts[i];
+                            activeMap[pt.pointId] = { x: pt.x, y: pt.y };
+                        }
+                        activeCount = countKeys(activeMap);
+                        if (activeCount === 0) return;
+
+                        if (primaryId === -1 || !activeMap.hasOwnProperty(primaryId)) {
+                            primaryId = firstId(activeMap);
+                            var np = activeMap[primaryId];
+                            if (!np) return;
+                            lastX = np.x;
+                            lastY = np.y;
+                        }
+                        var p = activeMap[primaryId];
                         if (!p) return;
+
                         visX = p.x;
                         visY = p.y;
 
@@ -308,31 +376,32 @@ Kirigami.ApplicationWindow {
                         var dy = p.y - lastY;
                         lastX = p.x;
                         lastY = p.y;
+                        if (dx === 0 && dy === 0) return;
 
-                        if (touchPoints.length >= 2) {
-                            if (touchPoints.length > maxPts) maxPts = touchPoints.length;
+                        if (activeCount >= 2) {
+                            if (activeCount > maxPts) maxPts = activeCount;
                             if (Math.abs(dx) > 1.5 || Math.abs(dy) > 1.5) moved = true;
                             scrollAccY += dy;
                             scrollAccX += dx;
                             var sy = 0, sx = 0;
-                            if (Math.abs(scrollAccY) >= 18) {
-                                sy = Math.trunc(scrollAccY / 18);
-                                scrollAccY -= sy * 18;
+                            if (Math.abs(scrollAccY) >= 16) {
+                                sy = Math.trunc(scrollAccY / 16);
+                                scrollAccY -= sy * 16;
                             }
-                            if (Math.abs(scrollAccX) >= 24) {
-                                sx = Math.trunc(scrollAccX / 24);
-                                scrollAccX -= sx * 24;
+                            if (Math.abs(scrollAccX) >= 22) {
+                                sx = Math.trunc(scrollAccX / 22);
+                                scrollAccX -= sx * 22;
                             }
                             if (sy !== 0 || sx !== 0) win.sendPad("W " + sy + " " + (-sx));
                             return;
                         }
 
-                        if (Math.abs(p.x - startX) > 6 || Math.abs(p.y - startY) > 6)
+                        if (Math.abs(p.x - startX) > 5 || Math.abs(p.y - startY) > 5)
                             moved = true;
 
                         // Smooth acceleration curve with zero dead-zone
                         var spd = Math.sqrt(dx * dx + dy * dy);
-                        var gain = win.sensitivity * (1.0 + Math.min(spd / 22.0, 1.8));
+                        var gain = win.sensitivity * (1.0 + Math.min(spd / 20.0, 1.8));
                         fracX += dx * gain;
                         fracY += dy * gain;
                         var ix = Math.trunc(fracX);
@@ -343,17 +412,24 @@ Kirigami.ApplicationWindow {
                     }
 
                     onReleased: (pts) => {
+                        if (pts) {
+                            for (var i = 0; i < pts.length; i++) {
+                                delete activeMap[pts[i].pointId];
+                            }
+                        }
+                        activeCount = countKeys(activeMap);
+
                         // If primary finger lifted while another remains, hand off cleanly
-                        if (touchPoints.length > 0) {
-                            var still = findPrimary(touchPoints);
-                            if (!still || still.pointId !== primaryId) {
-                                primaryId = touchPoints[0].pointId;
-                                lastX = touchPoints[0].x;
-                                lastY = touchPoints[0].y;
+                        if (activeCount > 0) {
+                            if (!activeMap.hasOwnProperty(primaryId)) {
+                                primaryId = firstId(activeMap);
+                                var np = activeMap[primaryId];
+                                if (np) { lastX = np.x; lastY = np.y; }
                             }
                             return;
                         }
                         // All fingers lifted
+                        activeMap = ({});
                         activeTouch = false;
                         primaryId = -1;
                         var dt = Date.now() - pressTime;
@@ -379,6 +455,8 @@ Kirigami.ApplicationWindow {
                     }
 
                     onCanceled: (pts) => {
+                        activeMap = ({});
+                        activeCount = 0;
                         activeTouch = false;
                         primaryId = -1;
                         if (tapDragging) {
