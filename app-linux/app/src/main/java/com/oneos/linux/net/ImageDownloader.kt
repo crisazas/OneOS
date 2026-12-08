@@ -10,11 +10,32 @@ import java.net.URL
 import java.security.MessageDigest
 import java.util.zip.GZIPInputStream
 
+import java.io.FilterInputStream
+import java.io.InputStream
+
 data class DownloadOutcome(
     val file: File,
     val bytesWritten: Long,
     val sha256: String,
+    val compressedSha256: String? = null,
 )
+
+private class DigestInputStream(
+    input: InputStream,
+    private val digest: MessageDigest,
+) : FilterInputStream(input) {
+    override fun read(): Int {
+        val b = super.read()
+        if (b >= 0) digest.update(b.toByte())
+        return b
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        val n = super.read(b, off, len)
+        if (n > 0) digest.update(b, off, n)
+        return n
+    }
+}
 
 object ImageDownloader {
 
@@ -59,24 +80,27 @@ object ImageDownloader {
             }
             val total = conn.contentLengthLong
             destFile.parentFile?.mkdirs()
-            val md = MessageDigest.getInstance("SHA-256")
+            val outMd = MessageDigest.getInstance("SHA-256")
+            val gzMd = if (gunzip) MessageDigest.getInstance("SHA-256") else null
             var written = 0L
             conn.inputStream.use { rawIn ->
-                val input = if (gunzip) GZIPInputStream(rawIn, 1 shl 16) else rawIn
+                val countedRaw = if (gzMd != null) DigestInputStream(rawIn, gzMd) else rawIn
+                val input = if (gunzip) GZIPInputStream(countedRaw, 1 shl 16) else countedRaw
                 FileOutputStream(destFile).use { out ->
                     val buf = ByteArray(1 shl 17)
                     while (true) {
                         val n = input.read(buf)
                         if (n <= 0) break
                         out.write(buf, 0, n)
-                        md.update(buf, 0, n)
+                        outMd.update(buf, 0, n)
                         written += n
                         onProgress(written, if (gunzip) -1L else total)
                     }
                 }
             }
-            val sha = md.digest().joinToString("") { "%02x".format(it) }
-            return DownloadOutcome(destFile, written, sha)
+            val sha = outMd.digest().joinToString("") { "%02x".format(it) }
+            val gzSha = gzMd?.digest()?.joinToString("") { "%02x".format(it) }
+            return DownloadOutcome(destFile, written, sha, gzSha)
         } finally {
             conn.disconnect()
         }

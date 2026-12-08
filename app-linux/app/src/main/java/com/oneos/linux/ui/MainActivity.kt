@@ -11,8 +11,6 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
 import com.oneos.linux.R
 import com.oneos.linux.model.ImageCatalog
 import com.oneos.linux.model.LinuxOptions
@@ -61,21 +59,19 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
         toolbarLayout.setNavigationButtonVisible(false)
         toolbarLayout.setExpandedSubtitle(getString(R.string.subtitle_checking))
 
-        ViewCompat.setOnApplyWindowInsetsListener(toolbarLayout) { view, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            view.setPadding(view.paddingLeft, bars.top, view.paddingRight, bars.bottom)
-            insets
-        }
-
         if (savedInstanceState == null) {
             supportFragmentManager.beginTransaction()
                 .replace(R.id.fragment_container, MainPreferencesFragment())
-                .commit()
+                .commitNow()
         }
 
         launchButton.setOnClickListener { confirmAndLaunch() }
         refreshStatus()
     }
+
+    private var statusLoaded: Boolean = false
+
+    override fun currentStatusSnapshot(): StageStatus? = if (statusLoaded) currentStatus else null
 
     override fun onResume() {
         super.onResume()
@@ -96,6 +92,7 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
         ioExecutor.execute {
             val st = stageManager.readStatus()
             runOnUiThread {
+                statusLoaded = true
                 currentStatus = st
                 currentOptions = st.options
                 updateHeaderAndButton()
@@ -234,9 +231,19 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
                         } else {
                             operationStatus.text = "Cambio iniciado — espera la pantalla de Linux…"
                             launchButton.postDelayed({
-                                setBusy(false)
-                                refreshStatus()
-                            }, 5000L)
+                                ioExecutor.execute {
+                                    val logRes = stageManager.readLog("takeover")
+                                    val logTail = logRes.stdout.lines().takeLast(12).joinToString("\n")
+                                    val refused = logTail.contains("PREFLIGHT REFUSED") || logTail.contains("ERROR:")
+                                    runOnUiThread {
+                                        setBusy(false)
+                                        if (refused) {
+                                            showSimpleDialog("Inicio rechazado por preflight", logTail)
+                                        }
+                                        refreshStatus()
+                                    }
+                                }
+                            }, 3500L)
                         }
                     }
                 }
@@ -368,8 +375,17 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
                     progressBar.isIndeterminate = true
                     operationStatus.text = "Verificando e instalando en system.raw…"
                 }
-                val shaCheck = if (!entry.isGzipped) entry.expectedSha256 ?: out.sha256 else out.sha256
-                val res = stageManager.installImageFile(out.file, entry.distro, shaCheck)
+                val expected = entry.expectedSha256?.lowercase()
+                if (!expected.isNullOrBlank()) {
+                    val matchesRaw = out.sha256.equals(expected, ignoreCase = true)
+                    val matchesGz = out.compressedSha256?.equals(expected, ignoreCase = true) == true
+                    if (!matchesRaw && !matchesGz) {
+                        throw java.io.IOException(
+                            "SHA-256 no coincide.\nEsperado: $expected\nDescargado (.gz): ${out.compressedSha256 ?: "n/a"}\nImagen final: ${out.sha256}",
+                        )
+                    }
+                }
+                val res = stageManager.installImageFile(out.file, entry.distro, out.sha256)
                 runOnUiThread {
                     setBusy(false)
                     if (res.ok) {

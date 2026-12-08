@@ -530,5 +530,5 @@ rm -f "$STAGE/data/oneos_rec_stop" 2>/dev/null
   fi ) &
 
 while kill -0 $DESK 2>/dev/null; do sleep 5; done
-for f in kwin.log wlhost.log cosmic-session.log labwc.log; do [ -f "$R/tmp/$f" ] && cp "$R/tmp/$f" "$D/logs/$f" 2>/dev/null; done
+for f in kwin.log wlhost.log cosmic-session.log labwc.log oneos-dex-session.log oneos-privd.log; do [ -f "$R/tmp/$f" ] && cp "$R/tmp/$f" "$D/logs/$f" 2>/dev/null; done
 say "desktop session ended"

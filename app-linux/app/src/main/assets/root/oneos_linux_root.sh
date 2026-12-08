@@ -94,7 +94,8 @@ case "$cmd" in
         mounted=0
         is_mounted && mounted=1
         scripts_ok=0
-        if [ -x "$STAGE/oneos_switch.sh" ] && [ -x "$STAGE/guest_prepare.sh" ] && [ -x "$STAGE/guest_start.sh" ] && [ -f "$LSTAGE/session-inner.sh" ]; then
+        if [ -x "$STAGE/oneos_switch.sh" ] && [ -x "$STAGE/guest_prepare.sh" ] && [ -x "$STAGE/guest_start.sh" ] && \
+           [ -f "$LSTAGE/session-inner.sh" ] && [ -f "$LSTAGE/device.env" ] && [ -f "$LSTAGE/session/common.sh" ]; then
             scripts_ok=1
         fi
         stamp_rev=""
@@ -103,7 +104,7 @@ case "$cmd" in
             stamp_rev=$(sed -n 's/^git_rev=//p' "$LSTAGE/BUILD.stamp" | head -n 1)
             stamp_utc=$(sed -n 's/^built_utc=//p' "$LSTAGE/BUILD.stamp" | head -n 1)
         fi
-        free_kb=$(df -k /data/local/tmp 2>/dev/null | tail -n 1 | awk '{print $4}' || echo 0)
+        free_kb=$(df -kP /data/local/tmp 2>/dev/null | tail -n 1 | awk '{print $4}' || echo 0)
         persist_exists=0
         persist_bytes=0
         if [ -f "$STAGE/persist.img" ]; then
@@ -182,7 +183,13 @@ case "$cmd" in
         fi
 
         mkdir -p "$STAGE" "$LSTAGE"
-        cp -f "$src" "$STAGE/system.raw.new"
+        # Use atomic O(1) rename when staging from our own app cache on /data (avoids a 10 GB double-copy!)
+        case "$src" in
+            */com.oneos.linux/cache/images/*)
+                mv -f "$src" "$STAGE/system.raw.new" 2>/dev/null || cp -f "$src" "$STAGE/system.raw.new" ;;
+            *)
+                cp -f "$src" "$STAGE/system.raw.new" ;;
+        esac
         chown 0:0 "$STAGE/system.raw.new" 2>/dev/null || true
         chmod 644 "$STAGE/system.raw.new"
         chcon u:object_r:apex_data_file:s0 "$STAGE/system.raw.new" 2>/dev/null || true
@@ -236,7 +243,18 @@ case "$cmd" in
             kwin)          target="$LOGDIR/kwin.log" ;;
             gpu-choice)    target="$LOGDIR/gpu-choice.txt" ;;
             fsck)          target="$STAGE/system.fsck.log" ;;
-            dex)           target="$ROOTFS/tmp/oneos-dex-session.log" ;;
+            dex)
+                if [ -r "$LOGDIR/oneos-dex-session.log" ]; then
+                    target="$LOGDIR/oneos-dex-session.log"
+                else
+                    target="$ROOTFS/tmp/oneos-dex-session.log"
+                fi ;;
+            privd)
+                if [ -r "$LOGDIR/oneos-privd.log" ]; then
+                    target="$LOGDIR/oneos-privd.log"
+                else
+                    target="$ROOTFS/tmp/oneos-privd.log"
+                fi ;;
             *) die "unknown log key: $which_log" ;;
         esac
         if [ -r "$target" ]; then

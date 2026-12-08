@@ -19,6 +19,7 @@ class MainPreferencesFragment : PreferenceFragmentCompat() {
 
     interface HostCallbacks {
         fun refreshStatus()
+        fun currentStatusSnapshot(): StageStatus?
         fun onOptionsChanged(newOptions: LinuxOptions)
         fun onRequestImportImage()
         fun onRequestDownloadImage()
@@ -55,15 +56,22 @@ class MainPreferencesFragment : PreferenceFragmentCompat() {
         val screen = preferenceManager.createPreferenceScreen(ctx)
 
         // 1. System status category
-        val catStatus = PreferenceCategory(ctx).apply { title = getString(R.string.cat_status) }
+        val catStatus = PreferenceCategory(ctx).apply {
+            key = "cat_status"
+            title = getString(R.string.cat_status)
+        }
         screen.addPreference(catStatus)
 
         prefDevice = Preference(ctx).apply {
+            key = "pref_device"
+            isPersistent = false
             title = getString(R.string.pref_device_title)
             summary = "Consultando…"
             setOnPreferenceClickListener { host?.refreshStatus(); true }
         }
         prefStage = Preference(ctx).apply {
+            key = "pref_stage"
+            isPersistent = false
             title = getString(R.string.pref_stage_title)
             summary = "Consultando…"
             setOnPreferenceClickListener { host?.refreshStatus(); true }
@@ -72,19 +80,28 @@ class MainPreferencesFragment : PreferenceFragmentCompat() {
         catStatus.addPreference(prefStage)
 
         // 2. Linux image category
-        val catImage = PreferenceCategory(ctx).apply { title = getString(R.string.cat_image) }
+        val catImage = PreferenceCategory(ctx).apply {
+            key = "cat_image"
+            title = getString(R.string.cat_image)
+        }
         screen.addPreference(catImage)
 
         prefImage = Preference(ctx).apply {
+            key = "pref_image"
+            isPersistent = false
             title = getString(R.string.pref_image_title)
             summary = "Consultando…"
         }
         val prefImport = Preference(ctx).apply {
+            key = "pref_import_image"
+            isPersistent = false
             title = getString(R.string.pref_import_image_title)
             summary = getString(R.string.pref_import_image_summary)
             setOnPreferenceClickListener { host?.onRequestImportImage(); true }
         }
         val prefDownload = Preference(ctx).apply {
+            key = "pref_download_image"
+            isPersistent = false
             title = getString(R.string.pref_download_image_title)
             summary = getString(R.string.pref_download_image_summary)
             setOnPreferenceClickListener { host?.onRequestDownloadImage(); true }
@@ -94,10 +111,15 @@ class MainPreferencesFragment : PreferenceFragmentCompat() {
         catImage.addPreference(prefDownload)
 
         // 3. Session options (user.env) category
-        val catSession = PreferenceCategory(ctx).apply { title = getString(R.string.cat_session) }
+        val catSession = PreferenceCategory(ctx).apply {
+            key = "cat_session"
+            title = getString(R.string.cat_session)
+        }
         screen.addPreference(catSession)
 
         prefShare = ListPreference(ctx).apply {
+            key = "pref_share"
+            isPersistent = false
             title = getString(R.string.pref_share_title)
             dialogTitle = getString(R.string.pref_share_title)
             entries = ShareMode.entries.map { it.label }.toTypedArray()
@@ -116,6 +138,8 @@ class MainPreferencesFragment : PreferenceFragmentCompat() {
             }
         }
         prefDe = ListPreference(ctx).apply {
+            key = "pref_de"
+            isPersistent = false
             title = getString(R.string.pref_de_title)
             dialogTitle = getString(R.string.pref_de_title)
             entries = DesktopMode.entries.map { it.label }.toTypedArray()
@@ -129,6 +153,8 @@ class MainPreferencesFragment : PreferenceFragmentCompat() {
             }
         }
         prefHz = ListPreference(ctx).apply {
+            key = "pref_hz"
+            isPersistent = false
             title = getString(R.string.pref_hz_title)
             dialogTitle = getString(R.string.pref_hz_title)
             entries = arrayOf("120 Hz", "90 Hz", "60 Hz")
@@ -142,6 +168,8 @@ class MainPreferencesFragment : PreferenceFragmentCompat() {
             }
         }
         prefGpu = ListPreference(ctx).apply {
+            key = "pref_gpu"
+            isPersistent = false
             title = getString(R.string.pref_gpu_title)
             dialogTitle = getString(R.string.pref_gpu_title)
             entries = GpuMode.entries.map { it.label }.toTypedArray()
@@ -155,6 +183,8 @@ class MainPreferencesFragment : PreferenceFragmentCompat() {
             }
         }
         prefThermal = ListPreference(ctx).apply {
+            key = "pref_thermal"
+            isPersistent = false
             title = getString(R.string.pref_thermal_title)
             dialogTitle = getString(R.string.pref_thermal_title)
             entries = arrayOf("70 °C (frío)", "75 °C (conservador)", "78 °C (equilibrado)", "82 °C (S25 default)", "85 °C (rendimiento)", "Desactivado (0)")
@@ -168,6 +198,8 @@ class MainPreferencesFragment : PreferenceFragmentCompat() {
             }
         }
         prefLockscreen = SwitchPreferenceCompat(ctx).apply {
+            key = "pref_lockscreen"
+            isPersistent = false
             title = getString(R.string.pref_lockscreen_title)
             summary = getString(R.string.pref_lockscreen_summary)
             isChecked = true
@@ -184,11 +216,16 @@ class MainPreferencesFragment : PreferenceFragmentCompat() {
         catSession.addPreference(prefLockscreen)
 
         // 4. Diagnostics & maintenance category
-        val catTools = PreferenceCategory(ctx).apply { title = getString(R.string.cat_tools) }
+        val catTools = PreferenceCategory(ctx).apply {
+            key = "cat_tools"
+            title = getString(R.string.cat_tools)
+        }
         screen.addPreference(catTools)
 
         catTools.addPreference(
             Preference(ctx).apply {
+                key = "pref_logs"
+                isPersistent = false
                 title = getString(R.string.pref_logs_title)
                 summary = getString(R.string.pref_logs_summary)
                 setOnPreferenceClickListener { host?.onRequestOpenLogs(); true }
@@ -196,6 +233,8 @@ class MainPreferencesFragment : PreferenceFragmentCompat() {
         )
         catTools.addPreference(
             Preference(ctx).apply {
+                key = "pref_persist_reset"
+                isPersistent = false
                 title = getString(R.string.pref_persist_reset_title)
                 summary = getString(R.string.pref_persist_reset_summary)
                 setOnPreferenceClickListener { host?.onRequestPersistReset(); true }
@@ -203,6 +242,8 @@ class MainPreferencesFragment : PreferenceFragmentCompat() {
         )
         catTools.addPreference(
             Preference(ctx).apply {
+                key = "pref_security"
+                isPersistent = false
                 title = getString(R.string.pref_security_title)
                 summary = getString(R.string.pref_security_summary)
                 setOnPreferenceClickListener { host?.onRequestSecurityInfo(); true }
@@ -210,6 +251,7 @@ class MainPreferencesFragment : PreferenceFragmentCompat() {
         )
 
         preferenceScreen = screen
+        host?.currentStatusSnapshot()?.let { renderStatus(it) }
     }
 
     fun renderStatus(status: StageStatus) {

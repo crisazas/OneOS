@@ -53,10 +53,13 @@ data class StageStatus(
                     map[key] = value
                 }
             }
+            val devId = map["device_id"].orEmpty()
+            val defHz = if (devId == "x400") 90 else 120
+            val defThermal = if (devId == "x400") 78 else 82
             return StageStatus(
                 rootGranted = map["root_ok"] == "1",
                 model = map["model"].orEmpty(),
-                deviceId = map["device_id"].orEmpty(),
+                deviceId = devId,
                 deviceName = map["device_name"].orEmpty(),
                 displayBackend = map["display_backend"].orEmpty(),
                 gpuBackend = map["gpu_backend"].orEmpty(),
@@ -73,7 +76,7 @@ data class StageStatus(
                 persistExists = map["persist_exists"] == "1",
                 persistBytes = map["persist_bytes"]?.toLongOrNull() ?: 0L,
                 directRw = map["direct_rw"] == "1",
-                options = LinuxOptions.fromEnvMap(uenv),
+                options = LinuxOptions.fromEnvMap(uenv, defaultHz = defHz, defaultThermal = defThermal),
             )
         }
 

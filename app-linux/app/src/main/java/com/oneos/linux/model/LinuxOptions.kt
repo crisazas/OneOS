@@ -75,12 +75,18 @@ data class LinuxOptions(
         val ALLOWED_HZ = setOf(60, 90, 120)
         val ALLOWED_THERMAL = setOf(0, 70, 75, 78, 82, 85)
 
-        fun fromEnvMap(values: Map<String, String>): LinuxOptions {
+        fun fromEnvMap(
+            values: Map<String, String>,
+            defaultHz: Int = 120,
+            defaultThermal: Int = 82,
+        ): LinuxOptions {
             fun get(canonical: String, legacy: String): String? =
                 values[canonical] ?: values[legacy]
 
-            val hz = get("ONEOS_HZ", "X400_HZ")?.toIntOrNull()?.takeIf { it in ALLOWED_HZ } ?: 120
-            val thermal = get("ONEOS_THERMAL_CAP", "X400_THERMAL_CAP")?.toIntOrNull()?.takeIf { it in ALLOWED_THERMAL } ?: 82
+            val safeDefaultHz = if (defaultHz in ALLOWED_HZ) defaultHz else 120
+            val safeDefaultThermal = if (defaultThermal in ALLOWED_THERMAL) defaultThermal else 82
+            val hz = get("ONEOS_HZ", "X400_HZ")?.toIntOrNull()?.takeIf { it in ALLOWED_HZ } ?: safeDefaultHz
+            val thermal = get("ONEOS_THERMAL_CAP", "X400_THERMAL_CAP")?.toIntOrNull()?.takeIf { it in ALLOWED_THERMAL } ?: safeDefaultThermal
             val lock = values["ONEOS_LOCKSCREEN"] != "0"
             return LinuxOptions(
                 shareMode = ShareMode.fromEnv(get("ONEOS_SHARE", "X400_SHARE")),

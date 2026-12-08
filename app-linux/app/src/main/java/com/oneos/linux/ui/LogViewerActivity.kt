@@ -9,8 +9,6 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
 import com.oneos.linux.R
 import com.oneos.linux.root.LinuxStageManager
 import dev.oneuiproject.oneui.layout.ToolbarLayout
@@ -28,6 +26,7 @@ class LogViewerActivity : AppCompatActivity() {
         "session-inner" to "session-inner",
         "kwin" to "kwin.log",
         "dex" to "DeX",
+        "privd" to "privd",
         "gpu-choice" to "GPU",
         "fsck" to "fsck",
     )
@@ -45,12 +44,6 @@ class LogViewerActivity : AppCompatActivity() {
         toolbar.setTitle(getString(R.string.logs_title))
         toolbar.setNavigationButtonAsBack()
         toolbar.setNavigationButtonOnClickListener { onBackPressedDispatcher.onBackPressed() }
-
-        ViewCompat.setOnApplyWindowInsetsListener(toolbar) { view, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            view.setPadding(view.paddingLeft, bars.top, view.paddingRight, bars.bottom)
-            insets
-        }
 
         val gap = (8 * resources.displayMetrics.density).toInt()
         for ((key, label) in logEntries) {

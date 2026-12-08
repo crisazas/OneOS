@@ -14,13 +14,21 @@ data class ShellResult(
 
 class RootShell(private val context: Context) {
 
+    @Synchronized
     private fun ensureHelperScript(): File {
         val dir = File(context.filesDir, "root")
         if (!dir.exists()) dir.mkdirs()
         val dst = File(dir, "oneos_linux_root.sh")
         val assetBytes = context.assets.open("root/oneos_linux_root.sh").use { it.readBytes() }
         if (!dst.isFile || !dst.readBytes().contentEquals(assetBytes)) {
-            dst.writeBytes(assetBytes)
+            val tmp = File(dir, "oneos_linux_root.sh.tmp")
+            tmp.writeBytes(assetBytes)
+            tmp.setReadable(true, false)
+            tmp.setExecutable(true, false)
+            if (!tmp.renameTo(dst)) {
+                dst.writeBytes(assetBytes)
+                tmp.delete()
+            }
             dst.setReadable(true, false)
             dst.setExecutable(true, false)
         }
