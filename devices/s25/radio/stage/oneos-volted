@@ -44,13 +44,14 @@ AMR_NB_BITS = {
     8: 39,   # SID
 }
 
-# G.711 mu-law / A-law lookup tables (pure Python, zero deps)
-_ULAW_DEC = [0] * 256
-_ALAW_DEC = [0] * 256
+# Precomputed G.711 mu-law / A-law codec tables (fast s16le bytes lookup, zero deps)
+_ULAW_DEC_B = [b""] * 256
+_ALAW_DEC_B = [b""] * 256
 for _i in range(256):
     _u = (~_i) & 0xFF
     _t = (((_u & 0x0F) << 3) + 0x84) << ((_u & 0x70) >> 4)
-    _ULAW_DEC[_i] = (0x84 - _t) if (_u & 0x80) else (_t - 0x84)
+    _sv = (0x84 - _t) if (_u & 0x80) else (_t - 0x84)
+    _ULAW_DEC_B[_i] = struct.pack("<h", max(-32768, min(32767, _sv)))
     _a = _i ^ 0x55
     _t = (_a & 0x0F) << 4
     _seg = (_a & 0x70) >> 4
@@ -60,7 +61,11 @@ for _i in range(256):
         _t += 0x108
     else:
         _t = (_t + 0x108) << (_seg - 1)
-    _ALAW_DEC[_i] = _t if (_a & 0x80) else -_t
+    _av = _t if (_a & 0x80) else -_t
+    _ALAW_DEC_B[_i] = struct.pack("<h", max(-32768, min(32767, _av)))
+
+_PCM160 = struct.Struct("<160h")
+_SILENCE_320 = b"\x00" * 320
 
 
 def _lin2ulaw(s: int) -> int:
@@ -96,6 +101,35 @@ def _lin2alaw(s: int) -> int:
     else:
         val = s >> 4
     return (sign | val) ^ 0x55
+
+
+# Precompute 65536-entry linear->G.711 lookup tables (indexed by s & 0xFFFF)
+_LIN_TO_ULAW = bytes(_lin2ulaw(s if s < 32768 else s - 65536) for s in range(65536))
+_LIN_TO_ALAW = bytes(_lin2alaw(s if s < 32768 else s - 65536) for s in range(65536))
+
+
+def _decode_ulaw(payload: bytes) -> bytes:
+    tbl = _ULAW_DEC_B
+    return b"".join(tbl[b] for b in payload)
+
+
+def _decode_alaw(payload: bytes) -> bytes:
+    tbl = _ALAW_DEC_B
+    return b"".join(tbl[b] for b in payload)
+
+
+def _encode_ulaw(pcm: bytes) -> bytes:
+    tbl = _LIN_TO_ULAW
+    return bytes(tbl[s & 0xFFFF] for s in _PCM160.unpack(pcm))
+
+
+def _encode_alaw(pcm: bytes) -> bytes:
+    tbl = _LIN_TO_ALAW
+    return bytes(tbl[s & 0xFFFF] for s in _PCM160.unpack(pcm))
+
+
+def _attenuate_half(pcm: bytes) -> bytes:
+    return _PCM160.pack(*(s >> 1 for s in _PCM160.unpack(pcm)))
 
 
 def vlog(msg: str):
@@ -288,9 +322,40 @@ class RtpSession:
         self.pw_play = None
         self.pw_rec = None
         self.rx_thread = None
+        self.play_thread = None
         self.tx_thread = None
         self.tx_lock = threading.Lock()
         self.tx_started = False
+
+        # Adaptive sequence-ordered jitter buffer (target 80ms = 4 frames, max 200ms = 10 frames)
+        self.jbuf_lock = threading.Lock()
+        self.jbuf = {}            # seq (uint16) -> 320-byte s16le PCM frame
+        self.rx_ssrc = None
+        self.next_play_seq = None
+        self.jbuf_primed = False
+        self.rx_pkts = 0
+        self.tx_pkts = 0
+        self.plc_frames = 0
+        self.drop_frames = 0
+
+    def update(self, remote_ip: str, remote_port: int, codec: str, pt: int, octet_align: bool, dtmf_pt: int):
+        changed = (remote_ip, remote_port) != self.remote or codec != self.codec or pt != self.pt or octet_align != self.octet_align
+        if not changed:
+            return
+        with self.tx_lock:
+            self.remote = (remote_ip, remote_port)
+            self.codec = codec
+            self.pt = pt
+            self.octet_align = octet_align
+            self.dtmf_pt = dtmf_pt
+            if codec == "AMR" and not self.amr:
+                self.amr = AmrNbCodec()
+        with self.jbuf_lock:
+            self.jbuf.clear()
+            self.rx_ssrc = None
+            self.next_play_seq = None
+            self.jbuf_primed = False
+        vlog(f"RTP updated -> [{remote_ip}]:{remote_port} codec={codec} pt={pt} oa={int(octet_align)}")
 
     def _pw_env(self):
         env = os.environ.copy()
@@ -301,17 +366,20 @@ class RtpSession:
     def start(self, send_tx: bool = True):
         if self.rx_thread is None:
             try:
+                # 120ms latency cleanly exceeds x400-audiod's 46.67ms hardware burst (2240 @ 48kHz)
                 self.pw_play = subprocess.Popen(
                     ["setpriv", "--reuid=12000", "--regid=12000", "--init-groups",
                      "pw-cat", "--playback", "--raw", "--rate=8000", "--channels=1",
-                     "--format=s16", "--media-role=Communication", "--latency=40ms", "-"],
+                     "--format=s16", "--media-role=Communication", "--latency=120ms", "-"],
                     stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    env=self._pw_env(),
+                    bufsize=0, env=self._pw_env(),
                 )
             except Exception as e:
                 vlog(f"pw-cat playback start failed: {e}")
             self.rx_thread = threading.Thread(target=self._rx_loop, daemon=True)
             self.rx_thread.start()
+            self.play_thread = threading.Thread(target=self._playout_loop, daemon=True)
+            self.play_thread.start()
 
         if send_tx and not self.tx_started:
             self.tx_started = True
@@ -319,9 +387,9 @@ class RtpSession:
                 self.pw_rec = subprocess.Popen(
                     ["setpriv", "--reuid=12000", "--regid=12000", "--init-groups",
                      "pw-cat", "--record", "--raw", "--rate=8000", "--channels=1",
-                     "--format=s16", "--media-role=Communication", "--latency=40ms", "-"],
+                     "--format=s16", "--media-role=Communication", "--latency=120ms", "-"],
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    env=self._pw_env(),
+                    bufsize=0, env=self._pw_env(),
                 )
             except Exception as e:
                 vlog(f"pw-cat record start failed: {e}")
@@ -348,9 +416,13 @@ class RtpSession:
                     pass
                 time.sleep(0.02)
 
+    @staticmethod
+    def _seq_diff(a: int, b: int) -> int:
+        d = (a - b) & 0xFFFF
+        return d - 0x10000 if d >= 0x8000 else d
+
     def _rx_loop(self):
         self.sock.settimeout(0.25)
-        rx_pkts = 0
         while not self.stop_ev.is_set():
             try:
                 data, _ = self.sock.recvfrom(2048)
@@ -360,7 +432,7 @@ class RtpSession:
                 break
             if len(data) < 13:
                 continue
-            b0, b1 = data[0], data[1]
+            b0, b1, seq, _ts, ssrc = struct.unpack("!BBHII", data[:12])
             csrc = b0 & 0x0F
             has_ext = (b0 & 0x10) != 0
             has_pad = (b0 & 0x20) != 0
@@ -378,58 +450,159 @@ class RtpSession:
             pcm = b""
             if self.codec == "AMR" and pt == self.pt and self.amr:
                 pcm = self.amr.decode_rtp(payload, self.octet_align)
-            elif self.codec == "PCMU" and pt == 0:
-                pcm = struct.pack(f"<{len(payload)}h", *(_ULAW_DEC[b] for b in payload))
-            elif self.codec == "PCMA" and pt == 8:
-                pcm = struct.pack(f"<{len(payload)}h", *(_ALAW_DEC[b] for b in payload))
-            if pcm and self.pw_play and self.pw_play.stdin:
-                try:
-                    self.pw_play.stdin.write(pcm)
-                    self.pw_play.stdin.flush()
-                    rx_pkts += 1
-                    if rx_pkts == 1:
-                        vlog("RTP RX: first voice audio packet decoded -> PipeWire!")
-                except Exception:
-                    break
+            elif pt == 0:
+                pcm = _decode_ulaw(payload)
+            elif pt == 8:
+                pcm = _decode_alaw(payload)
+            else:
+                continue
+            if not pcm:
+                continue
+
+            # Split multi-frame packets (e.g., 40ms = 640B) into 20ms (320B) chunks
+            with self.jbuf_lock:
+                if self.rx_ssrc != ssrc:
+                    self.jbuf.clear()
+                    self.rx_ssrc = ssrc
+                    self.next_play_seq = seq
+                    self.jbuf_primed = False
+                if len(pcm) == 320:
+                    self.jbuf[seq] = pcm
+                else:
+                    # Normalize non-20ms packets sequentially
+                    for k in range(0, len(pcm), 320):
+                        chunk = pcm[k : k + 320]
+                        if len(chunk) == 320:
+                            self.jbuf[(seq + k // 320) & 0xFFFF] = chunk
+                # Bound jitter buffer to avoid unbounded drift (> 12 frames = 240ms)
+                while len(self.jbuf) > 12:
+                    oldest = min(self.jbuf.keys(), key=lambda s: self._seq_diff(s, self.next_play_seq))
+                    del self.jbuf[oldest]
+                    self.drop_frames += 1
+                self.rx_pkts += 1
+                if self.rx_pkts == 1:
+                    vlog("RTP RX: first voice audio packet decoded -> jitter buffer!")
+
+    def _playout_loop(self):
+        # Pace exact 20ms (320B) frames continuously into pw-cat so PipeWire never underruns
+        if not self.pw_play or not self.pw_play.stdin:
+            return
+        fd = self.pw_play.stdin.fileno()
+        last_pcm = _SILENCE_320
+        plc_streak = 0
+        next_t = time.monotonic()
+
+        while not self.stop_ev.is_set():
+            now = time.monotonic()
+            sleep_s = next_t - now
+            if sleep_s > 0:
+                time.sleep(sleep_s)
+            next_t += 0.020
+            if next_t < now - 0.100:
+                next_t = time.monotonic() + 0.020
+
+            frame = None
+            with self.jbuf_lock:
+                if not self.jbuf_primed:
+                    # Wait until 4 frames (80ms) buffered before starting speech playout
+                    if len(self.jbuf) >= 4:
+                        self.next_play_seq = min(self.jbuf.keys(), key=lambda s: self._seq_diff(s, self.next_play_seq or 0))
+                        self.jbuf_primed = True
+                if self.jbuf_primed:
+                    # If backlog grew > 8 frames (160ms) due to clock drift, fast-forward 1 frame
+                    if len(self.jbuf) > 8:
+                        self.jbuf.pop(self.next_play_seq, None)
+                        self.next_play_seq = (self.next_play_seq + 1) & 0xFFFF
+                        self.drop_frames += 1
+                    frame = self.jbuf.pop(self.next_play_seq, None)
+                    if frame is not None:
+                        self.next_play_seq = (self.next_play_seq + 1) & 0xFFFF
+                    elif self.jbuf:
+                        # If next_play_seq fell behind all queued packets (gap > 1), resync cleanly
+                        earliest = min(self.jbuf.keys(), key=lambda s: self._seq_diff(s, self.next_play_seq))
+                        gap = self._seq_diff(earliest, self.next_play_seq)
+                        if gap > 2 or gap < -10:
+                            self.next_play_seq = (earliest + 1) & 0xFFFF
+                            frame = self.jbuf.pop(earliest)
+                        else:
+                            self.next_play_seq = (self.next_play_seq + 1) & 0xFFFF
+
+            if frame is not None:
+                last_pcm = frame
+                plc_streak = 0
+                out = frame
+            else:
+                # Smooth PLC on first missing frame, then comfort silence (never starve PipeWire!)
+                plc_streak += 1
+                if plc_streak == 1 and last_pcm != _SILENCE_320:
+                    out = _attenuate_half(last_pcm)
+                    self.plc_frames += 1
+                else:
+                    out = _SILENCE_320
+                    if plc_streak > 8:
+                        with self.jbuf_lock:
+                            if not self.jbuf:
+                                self.jbuf_primed = False
+
+            try:
+                os.write(fd, out)
+            except Exception:
+                break
 
     def _tx_loop(self):
+        if not self.pw_rec or not self.pw_rec.stdout:
+            return
+        fd = self.pw_rec.stdout.fileno()
         first = True
-        tx_pkts = 0
-        while not self.stop_ev.is_set() and self.pw_rec and self.pw_rec.stdout:
-            pcm = self.pw_rec.stdout.read(320)  # 20ms @ 8kHz s16le mono
-            if not pcm or len(pcm) < 320:
+        acc = bytearray()
+        while not self.stop_ev.is_set():
+            try:
+                chunk = os.read(fd, 320 - len(acc))
+            except Exception:
+                break
+            if not chunk:
                 if self.stop_ev.is_set():
                     break
                 time.sleep(0.01)
                 continue
-            if self.codec == "AMR" and self.amr:
-                pay = self.amr.encode_rtp(pcm, self.octet_align)
-            elif self.codec == "PCMU":
-                samples = struct.unpack("<160h", pcm)
-                pay = bytes(_lin2ulaw(s) for s in samples)
-            elif self.codec == "PCMA":
-                samples = struct.unpack("<160h", pcm)
-                pay = bytes(_lin2alaw(s) for s in samples)
-            else:
-                pay = b""
-            if not pay:
+            acc.extend(chunk)
+            if len(acc) < 320:
                 continue
+            pcm = bytes(acc[:320])
+            del acc[:320]
+
             with self.tx_lock:
-                pt_b = self.pt | (0x80 if first else 0)
+                codec = self.codec
+                pt = self.pt
+                oa = self.octet_align
+                remote = self.remote
+                amr = self.amr
+                if codec == "AMR" and amr:
+                    pay = amr.encode_rtp(pcm, oa)
+                elif codec == "PCMU":
+                    pay = _encode_ulaw(pcm)
+                elif codec == "PCMA":
+                    pay = _encode_alaw(pcm)
+                else:
+                    pay = b""
+                if not pay:
+                    continue
+                pt_b = pt | (0x80 if first else 0)
                 first = False
                 hdr = struct.pack("!BBHII", 0x80, pt_b, self.seq & 0xFFFF, self.ts & 0xFFFFFFFF, self.ssrc)
                 self.seq = (self.seq + 1) & 0xFFFF
                 self.ts = (self.ts + 160) & 0xFFFFFFFF
                 try:
-                    self.sock.sendto(hdr + pay, self.remote)
-                    tx_pkts += 1
-                    if tx_pkts == 1:
+                    self.sock.sendto(hdr + pay, remote)
+                    self.tx_pkts += 1
+                    if self.tx_pkts == 1:
                         vlog("RTP TX: first mic voice packet encoded -> carrier!")
                 except Exception:
                     pass
 
     def stop(self):
         self.stop_ev.set()
+        vlog(f"RTP stats: rx={self.rx_pkts} tx={self.tx_pkts} plc={self.plc_frames} drop={self.drop_frames}")
         for p in (self.pw_play, self.pw_rec):
             if p:
                 try:
@@ -1141,6 +1314,8 @@ class VolteDaemon:
             return
         if not c.rtp:
             c.rtp = RtpSession(c.rtp_sock, rip, rport, cname, pt, oa, dtmf_pt)
+        else:
+            c.rtp.update(rip, rport, cname, pt, oa, dtmf_pt)
         c.rtp.start(send_tx=send_tx)
 
     def _handle_sip_packet(self, raw: str, addr):

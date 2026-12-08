@@ -1,0 +1,3 @@
+#!/bin/sh
+export QML_XHR_ALLOW_FILE_READ=1
+exec /usr/bin/qml6 /usr/local/share/oneos/oneos-sim-manager.qml "$@"

@@ -258,6 +258,24 @@ static void mmlog(const char *fmt, ...) {
     va_end(ap);
 }
 
+// Read persistent user SIM routing preferences from /etc/oneos-sim.conf:
+//   data_slot=0|1, voice_slot=-1|0|1 (-1 = ask in Calls), sms_slot=0|1
+static int read_sim_pref(const char *key, int def_val) {
+    FILE *f = fopen("/etc/oneos-sim.conf", "r");
+    if (!f) return def_val;
+    char line[128];
+    size_t klen = strlen(key);
+    int val = def_val;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, key, klen) == 0 && line[klen] == '=') {
+            val = atoi(line + klen + 1);
+            break;
+        }
+    }
+    fclose(f);
+    return val;
+}
+
 // ---- Minimal safe JSON helpers for oneos_ril's flat JSON-lines protocol ----
 
 static const char *json_find_key(const char *obj, const char *key) {
@@ -1388,9 +1406,10 @@ static int modem_prop_get(sd_bus *bus, const char *path, const char *iface, cons
     if (strcmp(prop, "Manufacturer") == 0)
         return sd_bus_message_append(reply, "s", "Qualcomm");
     if (strcmp(prop, "Model") == 0) {
-        const char *mdl = m->is_esim
-            ? (m->idx == 0 ? "Snapdragon X80 5G (eSIM 1)" : "Snapdragon X80 5G (eSIM 2)")
-            : (m->idx == 0 ? "Snapdragon X80 5G (SIM 1)"  : "Snapdragon X80 5G (SIM 2)");
+        char mdl[96];
+        const char *tag = (m->idx == 0) ? "SIM 1" : (m->is_esim ? "eSIM 2" : "SIM 2");
+        const char *lbl = m->label_hint[0] ? m->label_hint : (m->op_name[0] ? m->op_name : "Red móvil");
+        snprintf(mdl, sizeof(mdl), "%s · %s", tag, lbl);
         return sd_bus_message_append(reply, "s", mdl);
     }
     if (strcmp(prop, "Revision") == 0)
@@ -1907,7 +1926,9 @@ static int sms_send(sd_bus_message *msg, void *ud, sd_bus_error *err) {
         return -EINVAL;
     }
     char cmd[768];
-    snprintf(cmd, sizeof(cmd), "SEND_SMS %d - %s", s->slot, hex_pdu);
+    int tx_slot = read_sim_pref("sms_slot", s->slot);
+    if (tx_slot < 0 || tx_slot >= NUM_SLOTS || !g_slots[tx_slot].sim_present) tx_slot = s->slot;
+    snprintf(cmd, sizeof(cmd), "SEND_SMS %d - %s", tx_slot, hex_pdu);
     char resp[512];
     if (!ril_request(cmd, resp, sizeof(resp), 20000)) {
         sd_bus_error_set(err, "org.freedesktop.ModemManager1.Error.Core.Failed", "RIL SMS timeout");
@@ -1924,7 +1945,7 @@ static int sms_send(sd_bus_message *msg, void *ud, sd_bus_error *err) {
     s->state = MM_SMS_STATE_SENT;
     s->msg_ref = (uint32_t)(ref >= 0 ? ref : 0);
     sd_bus_emit_properties_changed(g_bus, s->path, MM_IFACE_SMS, "State", "MessageReference", NULL);
-    mmlog("slot%d sent SMS to %s (ref=%u)", s->slot + 1, s->number, s->msg_ref);
+    mmlog("slot%d sent SMS to %s (ref=%u)", tx_slot + 1, s->number, s->msg_ref);
     return sd_bus_reply_method_return(msg, "");
 }
 
@@ -2012,6 +2033,9 @@ static int call_start(sd_bus_message *msg, void *ud, sd_bus_error *err) {
         sd_bus_error_set(err, "org.freedesktop.ModemManager1.Error.Core.InvalidArgs", "Invalid phone number");
         return -EINVAL;
     }
+    int vpref = read_sim_pref("voice_slot", -1);
+    if (vpref >= 0 && vpref < NUM_SLOTS && g_slots[vpref].sim_present)
+        c->slot = vpref;
     char cmd[128], resp[512];
     snprintf(cmd, sizeof(cmd), "CALL_DIAL %d %s", c->slot, clean);
     mmlog("slot%d dialing %s (%s via %s)", c->slot + 1, clean, c->path,

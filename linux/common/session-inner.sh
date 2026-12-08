@@ -47,7 +47,7 @@ locale -a 2>/dev/null | grep -qi '^en_US\.utf-\?8$' && LANG_DEF=en_US.UTF-8
 export PATH=/usr/local/bin:/usr/bin:/bin TMPDIR=/tmp
 export SHELL=/bin/bash HOME=$UH USER=$U LOGNAME=$U XDG_RUNTIME_DIR=/run/user/$UIDN LANG=${X400_LANG:-$LANG_DEF} XDG_SESSION_TYPE=wayland
 export XKB_DEFAULT_LAYOUT=${X400_KBD_LAYOUT:-es}
-export XDG_DATA_DIRS=/usr/local/share:/usr/share XDG_CONFIG_DIRS=/etc/xdg
+export XDG_DATA_DIRS=/usr/local/share:/usr/share XDG_CONFIG_DIRS=/etc/xdg QML_XHR_ALLOW_FILE_READ=1
 if [ "$DE" = omarchy ] && [ -x /usr/bin/labwc ] && { [ "${DISPLAY_BACKEND:-wlhost}" = drm ] || [ -x /tmp/wlhost ]; }; then
   export OMARCHY_PATH=/usr/share/omarchy OMARCHY_TOUCH_MODE=1
   export XDG_CURRENT_DESKTOP=labwc XDG_SESSION_DESKTOP=labwc

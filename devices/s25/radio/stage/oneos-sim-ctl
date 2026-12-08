@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""OneOS Linux: Dual-SIM preference & mobile data controller (oneos-sim-ctl).
+Persists user preferences in /etc/oneos-sim.conf:
+  data_slot=0|1
+  voice_slot=-1|0|1   (-1 = Ask in GNOME Calls)
+  sms_slot=0|1
+"""
+
+import json
+import os
+import subprocess
+import sys
+
+CONF = "/etc/oneos-sim.conf"
+
+
+def read_prefs() -> dict:
+    prefs = {"data_slot": 0, "voice_slot": -1, "sms_slot": 0}
+    try:
+        with open(CONF, "r", encoding="utf-8") as f:
+            for ln in f:
+                ln = ln.strip()
+                if "=" in ln and not ln.startswith("#"):
+                    k, v = ln.split("=", 1)
+                    if k.strip() in prefs:
+                        try:
+                            prefs[k.strip()] = int(v.strip())
+                        except ValueError:
+                            pass
+    except OSError:
+        pass
+    return prefs
+
+
+def write_prefs(prefs: dict):
+    content = (
+        f"data_slot={prefs['data_slot']}\n"
+        f"voice_slot={prefs['voice_slot']}\n"
+        f"sms_slot={prefs['sms_slot']}\n"
+    )
+    if os.geteuid() == 0:
+        with open(CONF, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.chmod(CONF, 0o644)
+    else:
+        subprocess.run(
+            ["sudo", "-n", "tee", CONF],
+            input=content.encode("utf-8"),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        subprocess.run(["sudo", "-n", "chmod", "644", CONF], stderr=subprocess.DEVNULL, check=False)
+
+
+def nmcli(*args):
+    cmd = ["nmcli"] + list(args)
+    if os.geteuid() != 0:
+        cmd = ["sudo", "-n"] + cmd
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def gsm_conns():
+    """Return {slot_int: (conn_name, is_active)} from NetworkManager GSM connections."""
+    p = nmcli("-t", "-f", "NAME,TYPE,DEVICE,ACTIVE", "con", "show")
+    out = {}
+    for ln in p.stdout.splitlines():
+        parts = ln.split(":")
+        if len(parts) < 4 or parts[1] != "gsm":
+            continue
+        name, _, dev, act = parts[0], parts[1], parts[2], parts[3]
+        # Determine slot from connection's interface-name (oneos-ril0 / oneos-ril1)
+        p2 = nmcli("-g", "connection.interface-name", "con", "show", name)
+        iface = p2.stdout.strip()
+        if iface == "oneos-ril0":
+            slot = 0
+        elif iface == "oneos-ril1":
+            slot = 1
+        elif "2" in name:
+            slot = 1
+        else:
+            slot = 0
+        out[slot] = (name, act == "yes")
+    return out
+
+
+def set_data_slot(slot: int):
+    slot = 1 if slot == 1 else 0
+    prefs = read_prefs()
+    prefs["data_slot"] = slot
+    write_prefs(prefs)
+    conns = gsm_conns()
+    any_active = any(act for _, act in conns.values())
+    if any_active:
+        for s, (name, act) in conns.items():
+            if s != slot and act:
+                nmcli("con", "down", name)
+        if slot in conns and not conns[slot][1]:
+            nmcli("con", "up", conns[slot][0])
+
+
+def set_data_enabled(enable: bool, slot: int = None):
+    prefs = read_prefs()
+    target = prefs["data_slot"] if slot is None else (1 if slot == 1 else 0)
+    if slot is not None:
+        prefs["data_slot"] = target
+        write_prefs(prefs)
+    conns = gsm_conns()
+    if enable:
+        for s, (name, act) in conns.items():
+            if s != target and act:
+                nmcli("con", "down", name)
+        if target in conns:
+            nmcli("con", "up", conns[target][0])
+    else:
+        for _, (name, act) in conns.items():
+            if act:
+                nmcli("con", "down", name)
+
+
+def toggle_data():
+    conns = gsm_conns()
+    any_active = any(act for _, act in conns.values())
+    set_data_enabled(not any_active)
+
+
+def set_voice_slot(slot: int):
+    if slot not in (-1, 0, 1):
+        slot = -1
+    prefs = read_prefs()
+    prefs["voice_slot"] = slot
+    write_prefs(prefs)
+    # Sync GNOME Calls auto-use-default-origins so '-1' shows SIM selector in dialer
+    val = "false" if slot == -1 else "true"
+    env = os.environ.copy()
+    env.setdefault("HOME", "/home/x400")
+    env.setdefault("XDG_RUNTIME_DIR", "/run/user/12000")
+    env.setdefault("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/12000/bus")
+    cmd = ["gsettings", "set", "org.gnome.Calls", "auto-use-default-origins", val]
+    if os.geteuid() == 0:
+        cmd = ["setpriv", "--reuid=12000", "--regid=12000", "--init-groups"] + cmd
+    subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def set_sms_slot(slot: int):
+    slot = 1 if slot == 1 else 0
+    prefs = read_prefs()
+    prefs["sms_slot"] = slot
+    write_prefs(prefs)
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] == "status":
+        print(json.dumps(read_prefs()))
+        return 0
+    cmd = sys.argv[1]
+    if cmd == "set-data" and len(sys.argv) >= 3:
+        set_data_slot(int(sys.argv[2]))
+    elif cmd == "set-data-enabled" and len(sys.argv) >= 3:
+        sl = int(sys.argv[3]) if len(sys.argv) >= 4 else None
+        set_data_enabled(sys.argv[2] in ("1", "true", "on"), sl)
+    elif cmd == "toggle-data":
+        toggle_data()
+    elif cmd == "set-voice" and len(sys.argv) >= 3:
+        set_voice_slot(int(sys.argv[2]))
+    elif cmd == "set-sms" and len(sys.argv) >= 3:
+        set_sms_slot(int(sys.argv[2]))
+    else:
+        sys.stderr.write("Usage: oneos-sim-ctl {status|set-data <0|1>|set-data-enabled <0|1> [slot]|toggle-data|set-voice <-1|0|1>|set-sms <0|1>}\n")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

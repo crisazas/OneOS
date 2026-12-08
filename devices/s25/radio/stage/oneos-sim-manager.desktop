@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=SIM y Red Móvil
+GenericName=Dual SIM Manager
+Comment=Elegir SIM para datos móviles, llamadas VoLTE y SMS
+Exec=/usr/local/bin/oneos-sim-manager
+Icon=sim-card
+Categories=Settings;Network;
+Terminal=false
+StartupNotify=true

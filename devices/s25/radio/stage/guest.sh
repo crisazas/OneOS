@@ -66,6 +66,56 @@ elif on wifi; then
 
   # Start cellular ModemManager1 bridge (oneos-mm) BEFORE NetworkManager so NM sees SIM + eSIM immediately
   if on cellular && ! alive mm; then
+    # Install Dual-SIM CLI, Kirigami SIM Manager app, Mobile Data quicksetting override,
+    # and Dual-SIM + RAT (5G/LTE/3G/E) status bar indicator (all BEFORE plasmashell starts).
+    [ -f /etc/oneos-sim.conf ] || printf 'data_slot=0\nvoice_slot=-1\nsms_slot=0\n' > /etc/oneos-sim.conf
+    chmod 644 /etc/oneos-sim.conf 2>/dev/null || true
+    [ -f "$G/oneos-sim-ctl" ] && install -m 755 "$G/oneos-sim-ctl" /usr/local/bin/oneos-sim-ctl
+    if [ -f "$G/oneos-sim-manager" ] && [ -f "$G/oneos-sim-manager.qml" ]; then
+      mkdir -p /usr/local/share/oneos /usr/local/share/applications
+      install -m 755 "$G/oneos-sim-manager" /usr/local/bin/oneos-sim-manager
+      install -m 644 "$G/oneos-sim-manager.qml" /usr/local/share/oneos/oneos-sim-manager.qml
+      if [ -f "$G/oneos-sim-manager.desktop" ]; then
+        if ! cmp -s "$G/oneos-sim-manager.desktop" /usr/local/share/applications/oneos-sim-manager.desktop 2>/dev/null; then
+          install -m 644 "$G/oneos-sim-manager.desktop" /usr/local/share/applications/oneos-sim-manager.desktop
+          touch "$RUN/need-ksycoca"
+        fi
+      fi
+    fi
+    if [ -f "$G/mobiledata-main.qml" ] && [ -d /usr/share/plasma/quicksettings/org.kde.plasma.quicksetting.mobiledata ]; then
+      MD_OVR=/usr/local/share/plasma/quicksettings/org.kde.plasma.quicksetting.mobiledata
+      mkdir -p "$MD_OVR/contents/ui"
+      cp -f /usr/share/plasma/quicksettings/org.kde.plasma.quicksetting.mobiledata/metadata.json "$MD_OVR/metadata.json" 2>/dev/null || true
+      install -m 644 "$G/mobiledata-main.qml" "$MD_OVR/contents/ui/main.qml"
+    fi
+    MS_QML=/usr/lib/qt6/qml/org/kde/plasma/private/mobileshell
+    if [ -f "$G/SignalStrengthIndicator.qml" ] && [ -f "$MS_QML/SignalStrengthIndicator.qml" ]; then
+      [ -f "$MS_QML/SignalStrengthIndicator.qml.orig" ] || cp -p "$MS_QML/SignalStrengthIndicator.qml" "$MS_QML/SignalStrengthIndicator.qml.orig"
+      install -m 644 "$G/SignalStrengthIndicator.qml" "$MS_QML/SignalStrengthIndicator.qml"
+    fi
+    if [ -f "$MS_QML/StatusBar.qml" ] && command -v python3 >/dev/null 2>&1; then
+      [ -f "$MS_QML/StatusBar.qml.orig" ] || cp -p "$MS_QML/StatusBar.qml" "$MS_QML/StatusBar.qml.orig"
+      python3 -c '
+p = "/usr/lib/qt6/qml/org/kde/plasma/private/mobileshell/StatusBar.qml"
+s = open(p).read()
+old = """                    MobileShell.SignalStrengthIndicator {
+                        showLabel: false
+                        visible: root.showTime
+                        internetIndicator: internetIndicatorItem
+                        implicitHeight: mainRow.rowHeight
+                        Layout.preferredWidth: height
+                    }"""
+new = old.replace("Layout.preferredWidth: height", "Layout.preferredWidth: implicitWidth")
+if old in s:
+    open(p, "w").write(s.replace(old, new, 1))
+' 2>/dev/null || true
+    fi
+    # Ensure GNOME Calls shows the SIM selector when voice_slot=-1 (default)
+    if grep -q '^voice_slot=-1' /etc/oneos-sim.conf 2>/dev/null; then
+      setpriv --reuid=12000 --regid=12000 --init-groups env HOME=/home/x400 XDG_RUNTIME_DIR=/run/user/12000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/12000/bus \
+        gsettings set org.gnome.Calls auto-use-default-origins false 2>/dev/null || true
+    fi
+
     if [ -f "$RUN/telephony.db" ] && [ -f "$G/seed-cellular-apns.py" ] && command -v python3 >/dev/null 2>&1; then
       python3 "$G/seed-cellular-apns.py" "$WLAN_TABLE" >> "$LOG" 2>&1 || true
     fi
@@ -94,6 +144,10 @@ elif on wifi; then
   NetworkManager --no-daemon --config=/run/NetworkManager/s25.conf --config-dir=/nonexistent --pid-file="$RUN/nm-own.pid" >> /tmp/NetworkManager.log 2>&1 &
   echo $! > "$RUN/nm.pid"
   log "wifi: wpa_supplicant $(cat "$RUN/wpa.pid"), NetworkManager $(cat "$RUN/nm.pid") (route-table=$WLAN_TABLE)"
+  if [ -f "$RUN/need-ksycoca" ] && command -v kbuildsycoca6 >/dev/null 2>&1; then
+    rm -f "$RUN/need-ksycoca"
+    ( sleep 4; setpriv --reuid=12000 --regid=12000 --init-groups env HOME=/home/x400 USER=x400 XDG_RUNTIME_DIR=/run/user/12000 XDG_MENU_PREFIX=plasma- XDG_DATA_DIRS=/usr/local/share:/usr/share DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/12000/bus kbuildsycoca6 --noincremental >/dev/null 2>&1 || true ) &
+  fi
 fi
 
 if on bt && alive bluetoothd && alive btattach && alive bthci-pty; then
