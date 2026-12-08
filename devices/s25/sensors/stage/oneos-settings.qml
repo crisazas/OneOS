@@ -387,9 +387,8 @@ Kirigami.ApplicationWindow {
                         }
                         RowLayout {
                             Layout.fillWidth: true; spacing: 6
+                            Controls.Button { text: "DeX Dual"; Layout.fillWidth: true; onClicked: exec.connectSource("/usr/local/bin/oneos-display-ctl dex-dual") }
                             Controls.Button { text: "Extender →"; Layout.fillWidth: true; onClicked: exec.connectSource("/usr/local/bin/oneos-display-ctl extend-right") }
-                            Controls.Button { text: "Externa principal"; Layout.fillWidth: true; onClicked: exec.connectSource("/usr/local/bin/oneos-display-ctl external-primary") }
-                            Controls.Button { text: "Duplicar"; Layout.fillWidth: true; onClicked: exec.connectSource("/usr/local/bin/oneos-display-ctl mirror") }
                         }
                         Controls.Button {
                             text: "Abrir Touchpad DeX"; icon.name: "input-touchpad"; Layout.fillWidth: true
@@ -397,10 +396,10 @@ Kirigami.ApplicationWindow {
                         }
                         Controls.Button {
                             visible: win.dpConnected
-                            text: "Apagar pantalla del teléfono (solo monitor)"
-                            icon.name: "video-display-brightness"
+                            text: "Solo monitor externo (apagar pantalla del teléfono)"
+                            icon.name: "video-display"
                             Layout.fillWidth: true
-                            onClicked: exec.connectSource("/usr/local/bin/oneos-display-ctl phone-off")
+                            onClicked: exec.connectSource("/usr/local/bin/oneos-display-ctl dex-only")
                         }
                         Controls.Label {
                             visible: win.hwMsg.length > 0; text: win.hwMsg

@@ -738,16 +738,28 @@ static void ab_tick(void) {
     if (bl_write_int(next)) g_ab_last_written = next;
 }
 
-static void run_kscreen_timeout(const char *a1, const char *a2, const char *a3, int timeout_ms) {
+static void run_kscreen_args(const char *const *args, int timeout_ms) {
     pid_t p = fork();
     if (p == 0) {
         int dn = open("/dev/null", O_RDWR);
         if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); close(dn); }
-        execlp("setpriv", "setpriv", "--reuid=12000", "--regid=12000", "--init-groups",
-               "env", "HOME=/home/x400", "USER=x400", "XDG_RUNTIME_DIR=/run/user/12000",
-               "QT_QPA_PLATFORM=wayland", "WAYLAND_DISPLAY=wayland-x400",
-               "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/12000/bus",
-               "kscreen-doctor", a1, a2, a3, (char *)NULL);
+        const char *argv[24];
+        int k = 0;
+        argv[k++] = "setpriv";
+        argv[k++] = "--reuid=12000";
+        argv[k++] = "--regid=12000";
+        argv[k++] = "--init-groups";
+        argv[k++] = "env";
+        argv[k++] = "HOME=/home/x400";
+        argv[k++] = "USER=x400";
+        argv[k++] = "XDG_RUNTIME_DIR=/run/user/12000";
+        argv[k++] = "QT_QPA_PLATFORM=wayland";
+        argv[k++] = "WAYLAND_DISPLAY=wayland-x400";
+        argv[k++] = "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/12000/bus";
+        argv[k++] = "kscreen-doctor";
+        for (int i = 0; args[i] && k < 23; i++) argv[k++] = args[i];
+        argv[k] = NULL;
+        execvp("setpriv", (char *const *)argv);
         _exit(127);
     }
     if (p > 0) {
@@ -764,6 +776,34 @@ static void run_kscreen_timeout(const char *a1, const char *a2, const char *a3, 
         int st = 0;
         waitpid(p, &st, 0);
     }
+}
+
+static void run_kscreen_timeout(const char *a1, const char *a2, const char *a3, int timeout_ms) {
+    const char *args[4] = { a1, a2, a3, NULL };
+    run_kscreen_args(args, timeout_ms);
+}
+
+static bool dsi_panel_is_dpms_off(void) {
+    char b[32] = "";
+    int fd = open("/sys/class/drm/card0-DSI-1/dpms", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, b, sizeof(b) - 1);
+        close(fd);
+        if (n > 0) {
+            b[n] = '\0';
+            if (strncmp(b, "Off", 3) == 0) return true;
+        }
+    }
+    fd = open("/sys/class/drm/card0-DSI-1/enabled", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, b, sizeof(b) - 1);
+        close(fd);
+        if (n > 0) {
+            b[n] = '\0';
+            if (strncmp(b, "disabled", 8) == 0) return true;
+        }
+    }
+    return false;
 }
 
 static void set_wayland_dpms(bool on) {
@@ -817,16 +857,36 @@ static void set_internal_only_blank(bool off) {
         if (pre_bl > 0) g_saved_user_bl = pre_bl;
         bl_write_raw(0);
         hw_cmd("TOUCH_GRAB 1", rep, sizeof(rep), 1000);
+        // Disable DSI-1 CRTC via DRM so Samsung's ss_dsi_panel truly powers OFF (display_on=0, 0 nit!)
+        // while DP-1 becomes the clean standalone primary monitor at 0,0!
+        const char *args[] = {
+            "output.DP-1.enable", "output.DP-1.position.0,0", "output.DP-1.primary",
+            "output.DSI-1.disable", NULL
+        };
+        run_kscreen_args(args, 2500);
         hw_cmd("SCREEN_BLANK 1", rep, sizeof(rep), 1000);
         g_internal_only_blanked = true;
         write_small_file("/run/x400-hw/internal_off", "1\n");
-        hwlog("internal phone OLED OFF (DP-1 stays active & unlocked, saved_bl=%d)", g_saved_user_bl);
+        hwlog("internal phone OLED truly OFF via DSI-1.disable (DP-1 standalone at 0,0, saved_bl=%d)", g_saved_user_bl);
     } else {
         hw_cmd("SCREEN_BLANK 0", rep, sizeof(rep), 1000);
         int target = g_saved_user_bl > 0 ? g_saved_user_bl : bl_read_int("brightness");
         if (target < 1) target = 250;
         bl_write_int(target);
-        usleep(40000);
+        if (g_dp_connected) {
+            const char *args[] = {
+                "output.DSI-1.enable", "output.DSI-1.position.0,0", "output.DSI-1.scale.3",
+                "output.DP-1.enable", "output.DP-1.position.360,0", "output.DP-1.primary", NULL
+            };
+            run_kscreen_args(args, 2500);
+        } else {
+            const char *args[] = {
+                "output.DSI-1.enable", "output.DSI-1.position.0,0", "output.DSI-1.scale.3",
+                "output.DSI-1.primary", NULL
+            };
+            run_kscreen_args(args, 2500);
+        }
+        usleep(140000);
         bl_write_int(target > 1 ? target - 1 : target + 1);
         usleep(15000);
         bl_write_int(target);
@@ -881,7 +941,10 @@ static void apply_screen_blank_state(void) {
         set_wayland_dpms(false);
         hw_cmd("SCREEN_BLANK 1", rep, sizeof(rep), 1000);
         g_effective_blanked = true;
-        // Step 3: Lock silently AFTER screen is already dark (syncing with Plasma Screen Locking)
+        // Step 3: Wait until DRM confirms DSI-1 DPMS is physically Off (+80ms OLED settle)
+        // BEFORE emitting Lock, so the user NEVER sees the lockscreen flash before screen-off!
+        for (int wi = 0; wi < 20 && !dsi_panel_is_dpms_off(); wi++) usleep(20000);
+        usleep(80000);
         bool do_lock = g_pending_lock_after_blank && kscreenlocker_wants_lock_on_sleep();
         g_pending_lock_after_blank = false;
         if (do_lock && g_bus) {
@@ -2088,6 +2151,13 @@ static int run_system_daemon(void) {
         ab_tick();
         check_dp_hotplug();
         fp_poll_result();
+        // If PowerDevil turned DRM DPMS off on AC/USB idle, sync state & lock silently AFTER screen is already off
+        if (!g_effective_blanked && !g_internal_only_blanked && !g_dp_connected && !g_earpiece_active &&
+            time(NULL) >= g_wakelock_until && dsi_panel_is_dpms_off()) {
+            g_power_blanked = true;
+            g_pending_lock_after_blank = true;
+            apply_screen_blank_state();
+        }
         if (g_lock_blank_at > 0 && !g_effective_blanked && g_sess_locked &&
             !g_dp_connected && !g_earpiece_active && time(NULL) >= g_lock_blank_at) {
             g_lock_blank_at = 0;

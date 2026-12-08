@@ -1,3 +1,7 @@
 #!/bin/sh
+# Single-instance launcher with software 2D rendering (0 MB KGSL GPU, ~42 MB RAM)
+pkill -f '/usr/local/share/oneos/oneos-settings\.qml' 2>/dev/null || true
+unset QSG_RHI_BACKEND
+export QT_QUICK_BACKEND=software
 export QML_XHR_ALLOW_FILE_READ=1
 exec /usr/bin/qml6 /usr/local/share/oneos/oneos-settings.qml "$@"

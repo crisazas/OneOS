@@ -130,7 +130,9 @@ turnip_env() {
   unset LIBGL_ALWAYS_SOFTWARE EGL_PLATFORM
   export VK_DRIVER_FILES=${GPU_VK_ICD:-/opt/turnip/share/vulkan/icd.d/freedreno_icd.aarch64.json}
   export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink __GLX_VENDOR_LIBRARY_NAME=mesa
-  export QSG_RHI_BACKEND=${ONEOS_QSG_RHI_BACKEND:-vulkan}
+  # Use Zink OpenGL -> Turnip Vulkan for QtQuick by default: shares one GPU heap per process (~139 MB for plasmashell)
+  # instead of Qt6 RHI Vulkan's 128 MB VMA slab per QQuickWindow (~1.23 GB for plasmashell!). Still 100% Turnip HW-accel.
+  export QSG_RHI_BACKEND=${ONEOS_QSG_RHI_BACKEND:-opengl}
   export MOZ_ENABLE_WAYLAND=1 MOZ_USE_XINPUT2=1 MOZ_DISABLE_RDD_SANDBOX=1
 }
 
@@ -798,7 +800,7 @@ UDEVR
       [ "$U" != root ] && chown "$UIDN:$UIDN" "$UH/.config/kscreenlockerrc" 2>/dev/null || true
     fi
     if [ ! -f "$UH/.config/powerdevilrc" ]; then
-      printf '[AC][Display]\nTurnOffDisplayIdleTimeoutSec=300\nTurnOffDisplayWhenIdle=true\n\n[AC][SuspendAndShutdown]\nAutoSuspendAction=0\n\n[Battery][Display]\nDimDisplayIdleTimeoutSec=43\nDimDisplayWhenIdle=true\nTurnOffDisplayIdleTimeoutSec=58\nTurnOffDisplayWhenIdle=true\n\n[Battery][SuspendAndShutdown]\nAutoSuspendAction=1\nAutoSuspendIdleTimeoutSec=58\n' > "$UH/.config/powerdevilrc"
+      printf '[AC][Display]\nDimDisplayIdleTimeoutSec=42\nDimDisplayWhenIdle=true\nTurnOffDisplayIdleTimeoutSec=57\nTurnOffDisplayWhenIdle=true\n\n[AC][SuspendAndShutdown]\nAutoSuspendAction=0\n\n[Battery][Display]\nDimDisplayIdleTimeoutSec=42\nDimDisplayWhenIdle=true\nTurnOffDisplayIdleTimeoutSec=57\nTurnOffDisplayWhenIdle=true\n\n[Battery][SuspendAndShutdown]\nAutoSuspendAction=1\nAutoSuspendIdleTimeoutSec=57\n' > "$UH/.config/powerdevilrc"
       [ "$U" != root ] && chown "$UIDN:$UIDN" "$UH/.config/powerdevilrc" 2>/dev/null || true
     fi
   fi
@@ -898,7 +900,7 @@ fi
 
 [ -x "$L/kglobalacceld" ] && { as_user "$L/kglobalacceld" > /tmp/kga.log 2>&1 & }
 as_user kded6 > /tmp/kded.log 2>&1 &
-[ -x "$L/kactivitymanagerd" ] && { as_user "$L/kactivitymanagerd" > /tmp/kam.log 2>&1 & }
+[ -x "$L/kactivitymanagerd" ] && ! pidof kactivitymanagerd >/dev/null 2>&1 && { as_user "$L/kactivitymanagerd" > /tmp/kam.log 2>&1 & }
 [ -x "$L/org_kde_powerdevil" ] && { as_user "$L/org_kde_powerdevil" > /tmp/powerdevil.log 2>&1 & }
 sleep 0.5
 if ls "$UH/.cache"/ksycoca6_* >/dev/null 2>&1; then

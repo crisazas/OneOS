@@ -31,13 +31,14 @@ def write_lock_cfg(autolock, timeout):
     # Sync kscreenlockerrc + powerdevilrc so screen turns off / suspends 2s BEFORE kscreenlocker's standalone Timeout,
     # guaranteeing the OLED always goes black FIRST and locks silently in the dark via LockOnResume=true!
     secs = max(60, int(timeout) * 60)
-    off_secs = max(30, secs - 2)
+    off_secs = max(30, secs - 3)
     dim_secs = max(20, off_secs - 15)
     with open(CFG, "w") as f:
         f.write(f"[Daemon]\nAutolock={'true' if autolock else 'false'}\nLockOnResume={'true' if autolock else 'false'}\nTimeout={int(timeout)}\n")
     with open(PDCFG, "w") as f:
         f.write(
-            f"[AC][Display]\nTurnOffDisplayIdleTimeoutSec={max(300, off_secs)}\nTurnOffDisplayWhenIdle=true\n\n"
+            f"[AC][Display]\nDimDisplayIdleTimeoutSec={dim_secs}\nDimDisplayWhenIdle=true\n"
+            f"TurnOffDisplayIdleTimeoutSec={off_secs}\nTurnOffDisplayWhenIdle=true\n\n"
             f"[AC][SuspendAndShutdown]\nAutoSuspendAction=0\n\n"
             f"[Battery][Display]\nDimDisplayIdleTimeoutSec={dim_secs}\nDimDisplayWhenIdle=true\n"
             f"TurnOffDisplayIdleTimeoutSec={off_secs}\nTurnOffDisplayWhenIdle=true\n\n"
