@@ -1,0 +1,56 @@
+#!/bin/sh
+# OneOS Linux (Galaxy S25): NetworkManager dispatcher hook for Wi-Fi Hotspot (ipv4.method=shared).
+# Android's policy routing rules only match `iif lo` for table 1044 and end with `32000: unreachable`,
+# so forwarded hotspot client packets arriving on `iif wlan0` need an explicit `iif wlan0` lookup rule
+# plus IPv4 forwarding and NAT masquerade to share cellular (rmnet_data*) internet.
+IFACE=$1
+ACTION=$2
+[ "$IFACE" = "wlan0" ] || exit 0
+
+WLAN_TABLE=$(tr -d ' \r\n' < /run/x400-radio/wlan_table 2>/dev/null || true)
+case "$WLAN_TABLE" in ''|*[!0-9]*) WLAN_TABLE=1044 ;; esac
+
+cleanup_rules() {
+    ip rule del prio 10500 2>/dev/null || true
+    ip rule del prio 10501 2>/dev/null || true
+}
+
+case "$ACTION" in
+    up)
+        # Detect NetworkManager shared/AP hotspot mode (default subnet 10.42.0.0/24 or AP iw type)
+        IS_HOTSPOT=0
+        if ip -4 addr show dev wlan0 2>/dev/null | grep -q '10\.42\.'; then
+            IS_HOTSPOT=1
+        elif command -v iw >/dev/null 2>&1 && iw dev wlan0 info 2>/dev/null | grep -q 'type AP'; then
+            IS_HOTSPOT=1
+        fi
+        cleanup_rules
+        if [ "$IS_HOTSPOT" = 1 ]; then
+            echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true
+            ip rule add prio 10500 iif wlan0 lookup "$WLAN_TABLE" 2>/dev/null || true
+            ip rule add prio 10501 iif wlan0 lookup main 2>/dev/null || true
+            SUBNET=$(ip -4 route show dev wlan0 table "$WLAN_TABLE" 2>/dev/null | awk '/proto kernel/ {print $1; exit}')
+            [ -n "$SUBNET" ] || SUBNET="10.42.0.0/24"
+            # Android GKI kernels use legacy x_tables (iptables-legacy), not nf_tables
+            IPT=""
+            if command -v iptables-legacy >/dev/null 2>&1; then
+                IPT=iptables-legacy
+            elif command -v iptables >/dev/null 2>&1; then
+                IPT=iptables
+            fi
+            if [ -n "$IPT" ]; then
+                "$IPT" -t nat -C POSTROUTING -s "$SUBNET" ! -o wlan0 -j MASQUERADE 2>/dev/null || \
+                    "$IPT" -t nat -A POSTROUTING -s "$SUBNET" ! -o wlan0 -j MASQUERADE 2>/dev/null || true
+                "$IPT" -C FORWARD -i wlan0 -j ACCEPT 2>/dev/null || \
+                    "$IPT" -I FORWARD 1 -i wlan0 -j ACCEPT 2>/dev/null || true
+                "$IPT" -C FORWARD -o wlan0 -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+                    "$IPT" -I FORWARD 1 -o wlan0 -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
+            fi
+        fi
+        ;;
+    down|pre-down)
+        cleanup_rules
+        echo 0 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true
+        ;;
+esac
+exit 0

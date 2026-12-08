@@ -125,3 +125,12 @@ if { [ -f "$DIR/enable-cellular" ] || [ -f "$OUT/enable-cellular" ]; } && [ -x "
     chmod 600 "$OUT/ril.host.pid"
     echo "radio host.sh: oneos_ril started ($RILPID) on $OUT/ril.sock"
 fi
+
+# Allow Wi-Fi Hotspot forwarding past Android's default `tetherctrl_FORWARD -j DROP`
+# (inactive unless Linux enables net.ipv4.ip_forward=1 via 90-oneos-hotspot; cleaned up in stop.sh).
+if [ -x /system/bin/iptables ]; then
+    /system/bin/iptables -C tetherctrl_FORWARD -i wlan0 -j ACCEPT 2>/dev/null || \
+        /system/bin/iptables -I tetherctrl_FORWARD 1 -i wlan0 -j ACCEPT 2>/dev/null || true
+    /system/bin/iptables -C tetherctrl_FORWARD -o wlan0 -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+        /system/bin/iptables -I tetherctrl_FORWARD 1 -o wlan0 -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
+fi

@@ -20,5 +20,10 @@ stop_host_daemon() {
 }
 stop_host_daemon bthci
 stop_host_daemon ril
+if [ -x /system/bin/iptables ]; then
+    /system/bin/iptables -D tetherctrl_FORWARD -i wlan0 -j ACCEPT 2>/dev/null || true
+    /system/bin/iptables -D tetherctrl_FORWARD -o wlan0 -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
+fi
+echo 0 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true
 rm -f "$OUT/bthci.sock" "$OUT/ril.sock" "$OUT/telephony.db" "$OUT/sim-meta.txt"
 echo "radio stop.sh: oneos_bthci and oneos_ril stopped"

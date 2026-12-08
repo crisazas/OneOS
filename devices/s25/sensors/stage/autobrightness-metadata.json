@@ -1,0 +1,13 @@
+{
+    "KPackageStructure": "KPackage/GenericQML",
+    "KPlugin": {
+        "Description": "Automatic screen brightness using ambient light sensor",
+        "Description[es]": "Brillo automático de pantalla mediante sensor de luz ambiental",
+        "Icon": "brightness-high",
+        "Id": "org.kde.plasma.quicksetting.autobrightness",
+        "License": "GPL-2.0+",
+        "Name": "Auto Brightness",
+        "Name[es]": "Brillo automático",
+        "Website": "https://oneos.linux"
+    }
+}

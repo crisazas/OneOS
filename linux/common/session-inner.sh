@@ -200,6 +200,7 @@ if [ -f /tmp/x400/sensors/system-bus.conf ] && [ ! -S /run/dbus/system_bus_socke
   mkdir -p /run/dbus /run/x400-dbus-activation /etc/polkit-1/rules.d
   cp /usr/share/dbus-1/system-services/org.freedesktop.PackageKit.service \
      /usr/share/dbus-1/system-services/org.freedesktop.PolicyKit1.service \
+     /usr/share/dbus-1/system-services/org.freedesktop.nm_dispatcher.service \
      /usr/share/dbus-1/system-services/org.kde.powerdevil.*.service /run/x400-dbus-activation/ 2>/dev/null || true
   printf '%s\n' '// x400: the desktop user has sudo without a password; there is no authentication agent in this session' \
     'polkit.addRule(function(action, subject) { if (subject.user == "x400") return polkit.Result.YES; });' > /etc/polkit-1/rules.d/49-x400.rules

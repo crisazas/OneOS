@@ -10,6 +10,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -154,6 +155,25 @@ static bool json_i64(const char *j, const char *key, int64_t *out) {
 // =========================================================================
 
 static bool g_torch_on = false;
+static bool g_nfc_on = false;
+static bool g_earpiece_active = false;
+static bool g_prox_near = false;
+static bool g_prox_blanked = false;
+static bool g_power_blanked = false;
+static bool g_effective_blanked = false;
+
+static bool g_ab_enabled = true;
+static int g_ab_max_bl = 12750;
+static double g_ab_last_lux = -1.0;
+static double g_ab_ref_lux = -1.0;
+static int g_ab_target = -1;
+static int g_ab_last_written = -1;
+static bool g_ab_manual_override = false;
+static double g_ab_override_lux = -1.0;
+
+static void apply_screen_blank_state(void);
+static void ab_save_config(bool en);
+static void ab_on_lux(double lux, bool force);
 
 static int hw_toggle_torch(sd_bus_message *msg, void *ud, sd_bus_error *err) {
     (void)ud; (void)err;
@@ -178,17 +198,107 @@ static int hw_set_torch(sd_bus_message *msg, void *ud, sd_bus_error *err) {
     return sd_bus_reply_method_return(msg, "b", g_torch_on ? 1 : 0);
 }
 
-static int hw_prop_torch(sd_bus *bus, const char *path, const char *iface, const char *prop,
-                         sd_bus_message *reply, void *ud, sd_bus_error *err) {
-    (void)bus; (void)path; (void)iface; (void)prop; (void)ud; (void)err;
-    return sd_bus_message_append(reply, "b", g_torch_on ? 1 : 0);
+static int hw_toggle_power_sleep(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    g_power_blanked = !g_power_blanked;
+    apply_screen_blank_state();
+    return sd_bus_reply_method_return(msg, "b", g_effective_blanked ? 1 : 0);
+}
+
+static int hw_set_power_sleep(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    int off = 0;
+    int r = sd_bus_message_read(msg, "b", &off);
+    if (r < 0) return r;
+    g_power_blanked = (off != 0);
+    apply_screen_blank_state();
+    return sd_bus_reply_method_return(msg, "b", g_effective_blanked ? 1 : 0);
+}
+
+static int hw_wake_screen(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    if (g_power_blanked) {
+        g_power_blanked = false;
+        apply_screen_blank_state();
+    }
+    return sd_bus_reply_method_return(msg, "b", g_effective_blanked ? 0 : 1);
+}
+
+static int hw_toggle_autobrightness(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    g_ab_enabled = !g_ab_enabled;
+    g_ab_manual_override = false;
+    g_ab_last_written = -1;
+    ab_save_config(g_ab_enabled);
+    if (g_ab_enabled && g_ab_last_lux >= 0.0) ab_on_lux(g_ab_last_lux, true);
+    hwlog("auto-brightness %s", g_ab_enabled ? "ON" : "OFF");
+    sd_bus_emit_properties_changed(g_bus, "/org/oneos/Hardware", "org.oneos.Hardware", "AutoBrightnessEnabled", NULL);
+    return sd_bus_reply_method_return(msg, "b", g_ab_enabled ? 1 : 0);
+}
+
+static int hw_set_autobrightness(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    int en = 0;
+    int r = sd_bus_message_read(msg, "b", &en);
+    if (r < 0) return r;
+    g_ab_enabled = (en != 0);
+    g_ab_manual_override = false;
+    g_ab_last_written = -1;
+    ab_save_config(g_ab_enabled);
+    if (g_ab_enabled && g_ab_last_lux >= 0.0) ab_on_lux(g_ab_last_lux, true);
+    hwlog("auto-brightness %s", g_ab_enabled ? "ON" : "OFF");
+    sd_bus_emit_properties_changed(g_bus, "/org/oneos/Hardware", "org.oneos.Hardware", "AutoBrightnessEnabled", NULL);
+    return sd_bus_reply_method_return(msg, "b", g_ab_enabled ? 1 : 0);
+}
+
+static int hw_toggle_nfc(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    char cmd[32], rep[256];
+    snprintf(cmd, sizeof(cmd), "NFC_ENABLE %d", g_nfc_on ? 0 : 1);
+    if (hw_cmd(cmd, rep, sizeof(rep), 4000))
+        g_nfc_on = strstr(rep, "\"nfc\":true") != NULL;
+    sd_bus_emit_properties_changed(g_bus, "/org/oneos/Hardware", "org.oneos.Hardware", "NfcEnabled", NULL);
+    return sd_bus_reply_method_return(msg, "b", g_nfc_on ? 1 : 0);
+}
+
+static int hw_set_nfc(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    int on = 0;
+    int r = sd_bus_message_read(msg, "b", &on);
+    if (r < 0) return r;
+    char cmd[32], rep[256];
+    snprintf(cmd, sizeof(cmd), "NFC_ENABLE %d", on ? 1 : 0);
+    if (hw_cmd(cmd, rep, sizeof(rep), 4000))
+        g_nfc_on = strstr(rep, "\"nfc\":true") != NULL;
+    sd_bus_emit_properties_changed(g_bus, "/org/oneos/Hardware", "org.oneos.Hardware", "NfcEnabled", NULL);
+    return sd_bus_reply_method_return(msg, "b", g_nfc_on ? 1 : 0);
+}
+
+static int hw_prop_get(sd_bus *bus, const char *path, const char *iface, const char *prop,
+                       sd_bus_message *reply, void *ud, sd_bus_error *err) {
+    (void)bus; (void)path; (void)iface; (void)ud; (void)err;
+    if (strcmp(prop, "TorchEnabled") == 0)          return sd_bus_message_append(reply, "b", g_torch_on ? 1 : 0);
+    if (strcmp(prop, "NfcEnabled") == 0)            return sd_bus_message_append(reply, "b", g_nfc_on ? 1 : 0);
+    if (strcmp(prop, "ScreenOff") == 0)             return sd_bus_message_append(reply, "b", g_effective_blanked ? 1 : 0);
+    if (strcmp(prop, "AutoBrightnessEnabled") == 0) return sd_bus_message_append(reply, "b", g_ab_enabled ? 1 : 0);
+    return -ENOENT;
 }
 
 static const sd_bus_vtable g_hw_vtable[] = {
     SD_BUS_VTABLE_START(0),
-    SD_BUS_METHOD("ToggleTorch", "",  "b", hw_toggle_torch, SD_BUS_VTABLE_UNPRIVILEGED),
-    SD_BUS_METHOD("SetTorch",    "b", "b", hw_set_torch,    SD_BUS_VTABLE_UNPRIVILEGED),
-    SD_BUS_PROPERTY("TorchEnabled", "b", hw_prop_torch, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_METHOD("ToggleTorch",          "",  "b", hw_toggle_torch,          SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("SetTorch",             "b", "b", hw_set_torch,             SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("ToggleNfc",            "",  "b", hw_toggle_nfc,            SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("SetNfc",               "b", "b", hw_set_nfc,               SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("TogglePowerSleep",     "",  "b", hw_toggle_power_sleep,    SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("SetPowerSleep",        "b", "b", hw_set_power_sleep,       SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("WakeScreen",           "",  "b", hw_wake_screen,           SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("ToggleAutoBrightness", "",  "b", hw_toggle_autobrightness, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("SetAutoBrightness",    "b", "b", hw_set_autobrightness,    SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_PROPERTY("TorchEnabled",          "b", hw_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("NfcEnabled",            "b", hw_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("ScreenOff",             "b", hw_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("AutoBrightnessEnabled", "b", hw_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
     SD_BUS_VTABLE_END
 };
 
@@ -356,9 +466,123 @@ static void write_small_file(const char *path, const char *val) {
     rename(tmp, path);
 }
 
-static bool g_earpiece_active = false;
-static bool g_prox_near = false;
-static bool g_prox_blanked = false;
+static const char *kBlDir = "/sys/class/backlight/panel0-backlight";
+static const char *kAbCfg = "/home/x400/.config/oneos-autobrightness";
+
+static int bl_read_int(const char *name) {
+    char p[160], b[32];
+    snprintf(p, sizeof(p), "%s/%s", kBlDir, name);
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, b, sizeof(b) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    b[n] = '\0';
+    return atoi(b);
+}
+
+static bool bl_write_int(int val) {
+    if (val < 1) val = 1;
+    if (val > g_ab_max_bl) val = g_ab_max_bl;
+    char p[160], b[32];
+    snprintf(p, sizeof(p), "%s/brightness", kBlDir);
+    int fd = open(p, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    int n = snprintf(b, sizeof(b), "%d\n", val);
+    bool ok = (write(fd, b, (size_t)n) == n);
+    close(fd);
+    return ok;
+}
+
+static void ab_load_config(void) {
+    int mx = bl_read_int("max_brightness");
+    if (mx > 100) g_ab_max_bl = mx;
+    int fd = open(kAbCfg, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        g_ab_enabled = true;
+        return;
+    }
+    char b[16] = "";
+    ssize_t n = read(fd, b, sizeof(b) - 1);
+    close(fd);
+    if (n > 0 && b[0] == '0') g_ab_enabled = false;
+    else g_ab_enabled = true;
+}
+
+static void ab_save_config(bool en) {
+    int fd = open(kAbCfg, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        (void)write(fd, en ? "1\n" : "0\n", 2);
+        close(fd);
+        (void)chown(kAbCfg, 12000, 12000);
+    }
+}
+
+static int ab_lux_to_bl(double lux) {
+    if (lux < 0.0) lux = 0.0;
+    double norm = log10(lux + 1.0) / 4.3;
+    if (norm < 0.0) norm = 0.0;
+    if (norm > 1.0) norm = 1.0;
+    double curved = pow(norm, 2.6);
+    int min_bl = 110;
+    int v = min_bl + (int)((g_ab_max_bl - min_bl) * curved + 0.5);
+    if (v < min_bl) v = min_bl;
+    if (v > g_ab_max_bl) v = g_ab_max_bl;
+    return v;
+}
+
+static void ab_on_lux(double lux, bool force) {
+    g_ab_last_lux = lux;
+    if (!g_ab_enabled) return;
+    if (g_ab_manual_override && !force) {
+        double lo = g_ab_override_lux / 3.0;
+        double hi = g_ab_override_lux * 3.0;
+        if (fabs(lux - g_ab_override_lux) >= 12.0 && (lux < lo || lux > hi)) {
+            g_ab_manual_override = false;
+            g_ab_last_written = -1;
+            hwlog("auto-brightness: ambient shift (%.1f -> %.1f lux), resuming auto", g_ab_override_lux, lux);
+        } else {
+            return;
+        }
+    }
+    double thresh = g_ab_ref_lux > 0.0 ? fmax(3.0, g_ab_ref_lux * 0.25) : 0.0;
+    if (force || g_ab_ref_lux < 0.0 || fabs(lux - g_ab_ref_lux) >= thresh) {
+        g_ab_ref_lux = lux;
+        g_ab_target = ab_lux_to_bl(lux);
+    }
+}
+
+static void ab_tick(void) {
+    if (!g_ab_enabled || g_effective_blanked || g_ab_target < 0 || g_ab_manual_override) return;
+    int cur = bl_read_int("brightness");
+    if (cur < 0) return;
+    if (g_ab_last_written > 0) {
+        int tol = g_ab_last_written / 10;
+        if (tol < 60) tol = 60;
+        if (abs(cur - g_ab_last_written) > tol) {
+            g_ab_manual_override = true;
+            g_ab_override_lux = g_ab_last_lux >= 0.0 ? g_ab_last_lux : 0.0;
+            g_ab_last_written = cur;
+            hwlog("auto-brightness: manual slider detected (cur=%d), pausing until wake or large lux shift", cur);
+            return;
+        }
+    }
+    int diff = g_ab_target - cur;
+    if (abs(diff) <= 15) {
+        if (cur != g_ab_target && abs(diff) > 3) {
+            if (bl_write_int(g_ab_target)) g_ab_last_written = g_ab_target;
+        } else {
+            g_ab_last_written = cur;
+        }
+        return;
+    }
+    int step = diff / 4;
+    if (step == 0) step = diff > 0 ? 8 : -8;
+    else if (abs(step) < 12) step = diff > 0 ? 12 : -12;
+    int next = cur + step;
+    if ((diff > 0 && next > g_ab_target) || (diff < 0 && next < g_ab_target)) next = g_ab_target;
+    if (bl_write_int(next)) g_ab_last_written = next;
+}
 
 static void set_wayland_dpms(bool on) {
     pid_t p = fork();
@@ -378,6 +602,31 @@ static void set_wayland_dpms(bool on) {
     }
 }
 
+static void apply_screen_blank_state(void) {
+    bool want_blank = g_power_blanked || g_prox_blanked;
+    if (want_blank == g_effective_blanked) return;
+    char rep[128];
+    if (want_blank) {
+        write_small_file("/run/x400-hw/screen_off", "1\n");
+        // Grab touchscreen FIRST so touches cannot wake DPMS, then turn OLED panel off
+        hw_cmd("SCREEN_BLANK 1", rep, sizeof(rep), 1000);
+        set_wayland_dpms(false);
+        g_effective_blanked = true;
+        hwlog("screen OFF (power=%d prox=%d)", g_power_blanked ? 1 : 0, g_prox_blanked ? 1 : 0);
+    } else {
+        set_wayland_dpms(true);
+        hw_cmd("SCREEN_BLANK 0", rep, sizeof(rep), 1000);
+        write_small_file("/run/x400-hw/screen_off", "0\n");
+        g_effective_blanked = false;
+        g_ab_manual_override = false;
+        g_ab_last_written = -1;
+        if (g_ab_enabled && g_ab_last_lux >= 0.0) ab_on_lux(g_ab_last_lux, true);
+        hwlog("screen ON (power=%d prox=%d)", g_power_blanked ? 1 : 0, g_prox_blanked ? 1 : 0);
+    }
+    if (g_bus)
+        sd_bus_emit_properties_changed(g_bus, "/org/oneos/Hardware", "org.oneos.Hardware", "ScreenOff", NULL);
+}
+
 static void sync_call_proximity(void) {
     char b[32] = "";
     int fd = open("/tmp/x400-audio-route", O_RDONLY | O_CLOEXEC);
@@ -395,23 +644,15 @@ static void sync_call_proximity(void) {
             g_prox_near = false;
             write_small_file("/run/x400-hw/prox_near", "0\n");
             if (g_prox_blanked) {
-                set_wayland_dpms(true);
-                hw_cmd("SCREEN_BLANK 0", rep, sizeof(rep), 1000);
                 g_prox_blanked = false;
+                apply_screen_blank_state();
             }
         }
         hwlog("earpiece call mode=%d (proximity %s)", ear ? 1 : 0, ear ? "armed" : "off");
     }
     if (g_earpiece_active && g_prox_near != g_prox_blanked) {
-        if (g_prox_near) {
-            // Grab touchscreen FIRST so ear touches cannot wake DPMS, then turn OLED panel off
-            hw_cmd("SCREEN_BLANK 1", rep, sizeof(rep), 1000);
-            set_wayland_dpms(false);
-        } else {
-            set_wayland_dpms(true);
-            hw_cmd("SCREEN_BLANK 0", rep, sizeof(rep), 1000);
-        }
         g_prox_blanked = g_prox_near;
+        apply_screen_blank_state();
     }
 }
 
@@ -422,6 +663,7 @@ static void handle_hw_event(const char *line) {
             char buf[32];
             snprintf(buf, sizeof(buf), "%.1f\n", lux);
             write_small_file("/run/x400-hw/light_lux", buf);
+            ab_on_lux(lux, false);
         }
         return;
     }
@@ -430,6 +672,40 @@ static void handle_hw_event(const char *line) {
         g_prox_near = near;
         write_small_file("/run/x400-hw/prox_near", near ? "1\n" : "0\n");
         sync_call_proximity();
+        return;
+    }
+    if (strstr(line, "\"event\":\"nfc\"")) {
+        write_small_file("/run/x400-hw/last_nfc", line);
+        char rep[128];
+        hw_cmd("VIBRATE 35 0.70", rep, sizeof(rep), 500);
+        // Extract tech & uid for desktop notification
+        char tech[32] = "NFC", uid[64] = "";
+        const char *tp = strstr(line, "\"tech\":\"");
+        if (tp) { tp += 8; size_t i = 0; while (tp[i] && tp[i] != '"' && i < sizeof(tech) - 1) { tech[i] = tp[i]; i++; } tech[i] = '\0'; }
+        const char *up = strstr(line, "\"uid\":\"");
+        if (up) { up += 7; size_t i = 0; while (up[i] && up[i] != '"' && i < sizeof(uid) - 1) { uid[i] = up[i]; i++; } uid[i] = '\0'; }
+        hwlog("NFC tag: %s UID=%s", tech, uid);
+        pid_t p = fork();
+        if (p == 0) {
+            pid_t p2 = fork();
+            if (p2 == 0) {
+                int dn = open("/dev/null", O_RDWR);
+                if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); close(dn); }
+                char body[160];
+                snprintf(body, sizeof(body), "%s  UID: %s", tech, uid);
+                execlp("setpriv", "setpriv", "--reuid=12000", "--regid=12000", "--init-groups",
+                       "env", "HOME=/home/x400", "XDG_RUNTIME_DIR=/run/user/12000",
+                       "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/12000/bus",
+                       "qdbus6", "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                       "org.freedesktop.Notifications.Notify",
+                       "NFC", "0", "network-wireless-hotspot", "Etiqueta NFC detectada", body, "", "", "5000", (char *)NULL);
+                _exit(127);
+            }
+            _exit(0);
+        } else if (p > 0) {
+            int st = 0;
+            waitpid(p, &st, 0);
+        }
         return;
     }
     if (!g_bus || !strstr(line, "\"event\":\"gnss\"")) return;
@@ -629,6 +905,19 @@ static int run_system_daemon(void) {
     r = sd_bus_request_name(g_bus, "org.freedesktop.GeoClue2", SD_BUS_NAME_REPLACE_EXISTING | SD_BUS_NAME_ALLOW_REPLACEMENT);
     if (r < 0) hwlog("warn: request_name org.freedesktop.GeoClue2: %s", strerror(-r));
     hwlog("serving org.oneos.Hardware + org.freedesktop.GeoClue2 on system D-Bus");
+    ab_load_config();
+    write_small_file("/run/x400-hw/screen_off", "0\n");
+    {
+        char rep[256];
+        double init_lux = -1.0;
+        if (hw_cmd("SENSOR_STATUS", rep, sizeof(rep), 1000) && json_dbl(rep, "light_lux", &init_lux) && init_lux >= 0.0) {
+            char lb[32];
+            snprintf(lb, sizeof(lb), "%.1f\n", init_lux);
+            write_small_file("/run/x400-hw/light_lux", lb);
+            ab_on_lux(init_lux, true);
+        }
+    }
+    hwlog("auto-brightness=%s max_bl=%d", g_ab_enabled ? "ON" : "OFF", g_ab_max_bl);
 
     while (!g_stop) {
         while ((r = sd_bus_process(g_bus, NULL)) > 0) {}
@@ -651,6 +940,7 @@ static int run_system_daemon(void) {
             while (hw_read_line(line, sizeof(line), 0)) handle_hw_event(line);
         }
         sync_call_proximity();
+        ab_tick();
         if (g_gnss_running) {
             time_t now = time(NULL);
             bool fresh_gnss = g_loc.valid && g_loc.is_gnss && (now - g_last_gnss_fix_ts) < 12;
@@ -661,6 +951,11 @@ static int run_system_daemon(void) {
         }
     }
 
+    if (g_effective_blanked) {
+        g_power_blanked = false;
+        g_prox_blanked = false;
+        apply_screen_blank_state();
+    }
     if (g_gnss_running) { char rep[128]; hw_cmd("GNSS_STOP", rep, sizeof(rep), 1000); }
     hw_close();
     if (noc_slot) sd_bus_slot_unref(noc_slot);
@@ -916,25 +1211,106 @@ static int run_torch_cli(const char *action) {
     return 0;
 }
 
+static int run_sysbus_bool_call(const char *method, bool has_arg, int arg_val) {
+    sd_bus *bus = NULL;
+    if (sd_bus_open_system(&bus) < 0) return 1;
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    sd_bus_message *rep = NULL;
+    int r = has_arg
+        ? sd_bus_call_method(bus, "org.oneos.Hardware", "/org/oneos/Hardware",
+                             "org.oneos.Hardware", method, &err, &rep, "b", arg_val ? 1 : 0)
+        : sd_bus_call_method(bus, "org.oneos.Hardware", "/org/oneos/Hardware",
+                             "org.oneos.Hardware", method, &err, &rep, "");
+    int out = 0;
+    if (r >= 0 && rep) {
+        sd_bus_message_read(rep, "b", &out);
+        puts(out ? "1" : "0");
+    }
+    sd_bus_error_free(&err);
+    if (rep) sd_bus_message_unref(rep);
+    sd_bus_flush_close_unref(bus);
+    return r < 0 ? 1 : 0;
+}
+
+static int run_sysbus_bool_prop(const char *prop) {
+    sd_bus *bus = NULL;
+    if (sd_bus_open_system(&bus) < 0) return 1;
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    int out = 0;
+    int r = sd_bus_get_property_trivial(bus, "org.oneos.Hardware", "/org/oneos/Hardware",
+                                        "org.oneos.Hardware", prop, &err, 'b', &out);
+    if (r >= 0) puts(out ? "1" : "0");
+    sd_bus_error_free(&err);
+    sd_bus_flush_close_unref(bus);
+    return r < 0 ? 1 : 0;
+}
+
+static int run_ab_cli(const char *action) {
+    if (strcmp(action, "status") == 0) return run_sysbus_bool_prop("AutoBrightnessEnabled");
+    if (strcmp(action, "toggle") == 0) return run_sysbus_bool_call("ToggleAutoBrightness", false, 0);
+    int on = (strcmp(action, "on") == 0 || strcmp(action, "1") == 0) ? 1 : 0;
+    return run_sysbus_bool_call("SetAutoBrightness", true, on);
+}
+
+static int run_nfc_cli(const char *action) {
+    if (strcmp(action, "status") == 0) return run_sysbus_bool_prop("NfcEnabled");
+    if (strcmp(action, "toggle") == 0) return run_sysbus_bool_call("ToggleNfc", false, 0);
+    int on = (strcmp(action, "on") == 0 || strcmp(action, "1") == 0) ? 1 : 0;
+    return run_sysbus_bool_call("SetNfc", true, on);
+}
+
+static int run_raw_hw_cli(const char *cmd, int timeout_ms) {
+    char rep[512];
+    if (!hw_cmd(cmd, rep, sizeof(rep), timeout_ms)) return 1;
+    puts(rep);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, on_sig);
     signal(SIGINT, on_sig);
 
     bool mode_sys = false, mode_hap = false;
+    bool mode_pwr_toggle = false, mode_sleep = false, mode_wake = false;
+    bool mode_fp_status = false;
+    int fp_auth_sec = 0;
     const char *torch_act = NULL;
+    const char *ab_act = NULL;
+    const char *nfc_act = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc)
             snprintf(g_sock_path, sizeof(g_sock_path), "%.107s", argv[++i]);
         else if (strcmp(argv[i], "--system") == 0) mode_sys = true;
         else if (strcmp(argv[i], "--haptics") == 0) mode_hap = true;
         else if (strcmp(argv[i], "--torch") == 0 && i + 1 < argc) torch_act = argv[++i];
+        else if (strcmp(argv[i], "--autobrightness") == 0 && i + 1 < argc) ab_act = argv[++i];
+        else if (strcmp(argv[i], "--nfc") == 0 && i + 1 < argc) nfc_act = argv[++i];
+        else if (strcmp(argv[i], "--fp-status") == 0) mode_fp_status = true;
+        else if (strcmp(argv[i], "--fp-auth") == 0) {
+            fp_auth_sec = 10;
+            if (i + 1 < argc && isdigit((unsigned char)argv[i + 1][0])) fp_auth_sec = atoi(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--power-toggle") == 0) mode_pwr_toggle = true;
+        else if (strcmp(argv[i], "--sleep") == 0) mode_sleep = true;
+        else if (strcmp(argv[i], "--wake") == 0) mode_wake = true;
     }
 
-    if (torch_act) return run_torch_cli(torch_act);
-    if (mode_sys)  return run_system_daemon();
-    if (mode_hap)  return run_haptics_daemon();
+    if (torch_act)       return run_torch_cli(torch_act);
+    if (ab_act)          return run_ab_cli(ab_act);
+    if (nfc_act)         return run_nfc_cli(nfc_act);
+    if (mode_fp_status)  return run_raw_hw_cli("FP_STATUS", 3000);
+    if (fp_auth_sec > 0) {
+        char cmd[32];
+        snprintf(cmd, sizeof(cmd), "FP_AUTH %d", fp_auth_sec);
+        return run_raw_hw_cli(cmd, (fp_auth_sec + 3) * 1000);
+    }
+    if (mode_pwr_toggle) return run_sysbus_bool_call("TogglePowerSleep", false, 0);
+    if (mode_sleep)      return run_sysbus_bool_call("SetPowerSleep", true, 1);
+    if (mode_wake)       return run_sysbus_bool_call("WakeScreen", false, 0);
+    if (mode_sys)        return run_system_daemon();
+    if (mode_hap)        return run_haptics_daemon();
 
-    fprintf(stderr, "usage: oneos-hwd [--socket <path>] --system | --haptics | --torch <on|off|toggle|status>\n");
+    fprintf(stderr, "usage: oneos-hwd [--socket <path>] --system | --haptics | --torch <on|off|toggle|status> | --autobrightness <on|off|toggle|status> | --nfc <on|off|toggle|status> | --fp-status | --fp-auth [sec] | --power-toggle | --sleep | --wake\n");
     return 2;
 }

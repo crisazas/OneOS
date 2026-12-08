@@ -6,6 +6,7 @@ mkdir -p /run/dbus "$ACT"
 rm -f "$ACT"/*.service
 cp /usr/share/dbus-1/system-services/org.freedesktop.PackageKit.service \
    /usr/share/dbus-1/system-services/org.freedesktop.PolicyKit1.service \
+   /usr/share/dbus-1/system-services/org.freedesktop.nm_dispatcher.service \
    /usr/share/dbus-1/system-services/org.kde.powerdevil.*.service "$ACT/" 2>/dev/null || true
 # polkit has no agent here to ask anyone: the desktop user already has sudo without a password (x400/user/stage/setup.sh), so it may do what polkit guards (pkexec, Discover installing, KSystemLog's launcher)
 mkdir -p /etc/polkit-1/rules.d
@@ -28,6 +29,24 @@ if [ -f "$G/flashlight-main.qml" ] && [ -x "$G/oneos-hwd" ] && [ -d /usr/share/p
   cp -f /usr/share/plasma/quicksettings/org.kde.plasma.quicksetting.flashlight/metadata.json "$FL_OVR/metadata.json" 2>/dev/null || true
   cp -f "$G/flashlight-main.qml" "$FL_OVR/contents/ui/main.qml"
   chmod 644 "$FL_OVR/metadata.json" "$FL_OVR/contents/ui/main.qml" 2>/dev/null || true
+fi
+
+# Device-specific Auto-Brightness QuickSetting (TMD4914 ambient light sensor -> panel0-backlight)
+if [ -f "$G/autobrightness-main.qml" ] && [ -f "$G/autobrightness-metadata.json" ] && [ -x "$G/oneos-hwd" ]; then
+  AB_QS=/usr/local/share/plasma/quicksettings/org.kde.plasma.quicksetting.autobrightness
+  mkdir -p "$AB_QS/contents/ui"
+  cp -f "$G/autobrightness-metadata.json" "$AB_QS/metadata.json"
+  cp -f "$G/autobrightness-main.qml" "$AB_QS/contents/ui/main.qml"
+  chmod 644 "$AB_QS/metadata.json" "$AB_QS/contents/ui/main.qml" 2>/dev/null || true
+fi
+
+# Device-specific NFC QuickSetting (INfc/default NCI 2.0 tag scanner)
+if [ -f "$G/nfc-main.qml" ] && [ -f "$G/nfc-metadata.json" ] && [ -x "$G/oneos-hwd" ]; then
+  NFC_QS=/usr/local/share/plasma/quicksettings/org.kde.plasma.quicksetting.nfc
+  mkdir -p "$NFC_QS/contents/ui"
+  cp -f "$G/nfc-metadata.json" "$NFC_QS/metadata.json"
+  cp -f "$G/nfc-main.qml" "$NFC_QS/contents/ui/main.qml"
+  chmod 644 "$NFC_QS/metadata.json" "$NFC_QS/contents/ui/main.qml" 2>/dev/null || true
 fi
 
 # Install precision Wi-Fi Positioning helper (Apple WPS + IP fallback) for oneos-hwd GeoClue2

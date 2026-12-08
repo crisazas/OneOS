@@ -77,6 +77,19 @@ static constexpr uint32_t    kGnssCbLoc  = 4;
 static constexpr uint32_t    kGnssCbStat = 2;
 static constexpr uint32_t    kGnssCbSv   = 3;
 
+static constexpr const char *kNfcSvc     = "android.hardware.nfc.INfc/default";
+static constexpr const char *kNfcDesc    = "android.hardware.nfc.INfc";
+static constexpr const char *kNfcCbDesc  = "android.hardware.nfc.INfcClientCallback";
+static constexpr uint32_t    kNfcTxOpen  = 1;
+static constexpr uint32_t    kNfcTxClose = 2;
+static constexpr uint32_t    kNfcTxInitd = 3;
+static constexpr uint32_t    kNfcTxWrite = 8;
+
+static constexpr const char *kFpSvc      = "android.hardware.biometrics.fingerprint.IFingerprint/default";
+static constexpr const char *kFpDesc     = "android.hardware.biometrics.fingerprint.IFingerprint";
+static constexpr const char *kFpSessDesc = "android.hardware.biometrics.fingerprint.ISession";
+static constexpr const char *kFpCbDesc   = "android.hardware.biometrics.fingerprint.ISessionCallback";
+
 static constexpr const char *kTorchBright = "/sys/class/leds/led:torch_0/brightness";
 static constexpr const char *kTorchSwitch = "/sys/class/leds/led:switch_0/brightness";
 static constexpr const char *kPanelBright = "/sys/class/backlight/panel0-backlight/brightness";
@@ -106,6 +119,22 @@ static std::atomic<float> g_light_lux{-1.0f};
 static bool g_screen_blanked = false;
 static int g_saved_brightness = 1800;
 static int g_touch_grab_fd = -1;
+
+// NFC state (android.hardware.nfc.INfc/default — NCI 2.0)
+static AIBinder *g_nfc = nullptr;
+static AIBinder *g_nfc_cb = nullptr;
+static bool g_nfc_active = false;
+static std::atomic<int> g_nfc_event{-1};
+static std::atomic<int> g_nfc_rsp_cnt{0};
+static std::mutex g_nfc_mtx;
+
+// Fingerprint transient callback state
+static std::mutex g_fp_mtx;
+static std::vector<int32_t> g_fp_ids;
+static std::atomic<bool> g_fp_enum_done{false};
+static std::atomic<int> g_fp_auth_res{0}; // 0=pending, 1=ok, -1=fail, -2=err
+static std::atomic<int32_t> g_fp_auth_id{-1};
+static std::atomic<int32_t> g_fp_err_code{0};
 
 static void logi(const char *fmt, ...);
 
@@ -540,6 +569,345 @@ static bool gnss_stop() {
     return true;
 }
 
+// ---- Hardware NFC (android.hardware.nfc.INfc/default — NCI 2.0) ----
+
+static bool nfc_alloc_bytes(void *data, int32_t len, int8_t **out_buf) {
+    auto *vec = static_cast<std::vector<uint8_t> *>(data);
+    if (len < 0) return false;
+    vec->resize(static_cast<size_t>(len));
+    *out_buf = len > 0 ? reinterpret_cast<int8_t *>(vec->data()) : nullptr;
+    return true;
+}
+
+static bool nfc_write_nci(const uint8_t *buf, size_t len) {
+    if (!g_nfc || !buf || len == 0) return false;
+    AParcel *in = nullptr, *out = nullptr;
+    if (AIBinder_prepareTransaction(g_nfc, &in) != STATUS_OK) return false;
+    AParcel_writeByteArray(in, reinterpret_cast<const int8_t *>(buf), static_cast<int32_t>(len));
+    binder_status_t st = AIBinder_transact(g_nfc, kNfcTxWrite, &in, &out, 0);
+    int32_t ex = -1, ret = -1;
+    if (st == STATUS_OK && out) {
+        AParcel_readInt32(out, &ex);
+        if (ex == 0) AParcel_readInt32(out, &ret);
+    }
+    if (out) AParcel_delete(out);
+    return st == STATUS_OK && ex == 0 && ret > 0;
+}
+
+static std::string fmt_hex_uid(const uint8_t *p, size_t n) {
+    std::string out;
+    char b[4];
+    for (size_t i = 0; i < n; i++) {
+        if (i) out.push_back(':');
+        snprintf(b, sizeof(b), "%02X", p[i]);
+        out.append(b);
+    }
+    return out;
+}
+
+static binder_status_t nfc_cb_tx(AIBinder *, transaction_code_t code, const AParcel *in, AParcel *out) {
+    if (code == FIRST_CALL_TRANSACTION + 0) { // sendData(byte[] data)
+        std::vector<uint8_t> pkt;
+        if (AParcel_readByteArray(in, &pkt, nfc_alloc_bytes) == STATUS_OK && pkt.size() >= 3) {
+            uint8_t mt_gid = pkt[0], oid = pkt[1];
+            if ((mt_gid & 0xE0) == 0x40) {
+                g_nfc_rsp_cnt.fetch_add(1);
+            } else if (mt_gid == 0x61 && oid == 0x05 && pkt.size() >= 10) {
+                // NCI RF_INTF_ACTIVATED_NTF: [3]=rf_disc_id [4]=iface [5]=proto [6]=tech_mode [7]=max_payload [8]=credits [9]=tech_params_len
+                uint8_t tech = pkt[6];
+                uint8_t tlen = pkt[9];
+                const char *tname = "NFC";
+                std::string uid;
+                if (tech == 0x00 && pkt.size() >= 13 && tlen >= 3) {
+                    tname = "NFC-A";
+                    uint8_t uid_len = pkt[12];
+                    if (uid_len > 0 && uid_len <= 10 && pkt.size() >= static_cast<size_t>(13 + uid_len))
+                        uid = fmt_hex_uid(&pkt[13], uid_len);
+                } else if (tech == 0x01 && pkt.size() >= 14 && tlen >= 4) {
+                    tname = "NFC-B";
+                    uid = fmt_hex_uid(&pkt[10], 4);
+                } else if (tech == 0x02 && pkt.size() >= 19 && tlen >= 9) {
+                    tname = "NFC-F";
+                    uid = fmt_hex_uid(&pkt[11], 8);
+                } else if (tech == 0x06 && pkt.size() >= 20 && tlen >= 10) {
+                    tname = "NFC-V";
+                    uid = fmt_hex_uid(&pkt[12], 8);
+                }
+                if (uid.empty()) uid = fmt_hex_uid(pkt.data() + 3, std::min<size_t>(pkt.size() - 3, 8));
+                logi("NFC tag detected: %s UID=%s", tname, uid.c_str());
+                char jb[256];
+                snprintf(jb, sizeof(jb), "{\"event\":\"nfc\",\"tech\":\"%s\",\"uid\":\"%s\"}", tname, uid.c_str());
+                broadcast_event(jb);
+                // Re-arm RF discovery after a brief debounce so the next tag can be scanned
+                std::thread([]() {
+                    usleep(600000);
+                    std::lock_guard<std::mutex> lk(g_nfc_mtx);
+                    if (g_nfc_active && g_nfc) {
+                        const uint8_t deact_disc[] = { 0x21, 0x06, 0x01, 0x03 };
+                        nfc_write_nci(deact_disc, sizeof(deact_disc));
+                    }
+                }).detach();
+            }
+        }
+        AParcel_writeInt32(out, 0);
+        return STATUS_OK;
+    } else if (code == FIRST_CALL_TRANSACTION + 1) { // sendEvent(NfcEvent, NfcStatus)
+        int32_t ev = -1, st = -1;
+        AParcel_readInt32(in, &ev);
+        AParcel_readInt32(in, &st);
+        logi("INfcClientCallback::sendEvent ev=%d status=%d", ev, st);
+        if (st == 0) g_nfc_event.store(ev);
+        AParcel_writeInt32(out, 0);
+        return STATUS_OK;
+    }
+    return STATUS_UNKNOWN_TRANSACTION;
+}
+
+static bool nfc_set_enabled(bool en) {
+    std::lock_guard<std::mutex> lk(g_nfc_mtx);
+    if (en == g_nfc_active) return true;
+    if (!en) {
+        if (g_nfc) {
+            AParcel *in = nullptr, *out = nullptr;
+            if (AIBinder_prepareTransaction(g_nfc, &in) == STATUS_OK) {
+                AParcel_writeInt32(in, 0); // NfcCloseType::DISABLE
+                AIBinder_transact(g_nfc, kNfcTxClose, &in, &out, 0);
+                if (out) AParcel_delete(out);
+            }
+            AIBinder_decStrong(g_nfc);
+            g_nfc = nullptr;
+        }
+        if (g_nfc_cb) {
+            AIBinder_decStrong(g_nfc_cb);
+            g_nfc_cb = nullptr;
+        }
+        g_nfc_active = false;
+        logi("NFC disabled");
+        return true;
+    }
+
+    AIBinder *b = p_checkService(kNfcSvc);
+    if (!b) {
+        logi("NFC service %s unavailable", kNfcSvc);
+        return false;
+    }
+    AIBinder_associateClass(b, get_cls(kNfcDesc, proxy_tx));
+    AIBinder *cb = AIBinder_new(get_cls(kNfcCbDesc, nfc_cb_tx), nullptr);
+    if (p_markVintf) p_markVintf(cb);
+
+    g_nfc_event.store(-1);
+    AParcel *in = nullptr, *out = nullptr;
+    AIBinder_prepareTransaction(b, &in);
+    AParcel_writeStrongBinder(in, cb);
+    binder_status_t st = AIBinder_transact(b, kNfcTxOpen, &in, &out, 0);
+    int32_t ex = -1;
+    if (st == STATUS_OK && out) AParcel_readInt32(out, &ex);
+    if (out) AParcel_delete(out);
+    if (st != STATUS_OK || ex != 0) {
+        logi("INfc::open failed st=%d ex=%d", st, ex);
+        AIBinder_decStrong(cb);
+        AIBinder_decStrong(b);
+        return false;
+    }
+    for (int i = 0; i < 30 && g_nfc_event.load() != 0; i++) usleep(100000);
+    if (g_nfc_event.load() != 0) {
+        logi("INfc::open timed out waiting for OPEN_CPLT");
+        AIBinder_decStrong(cb);
+        AIBinder_decStrong(b);
+        return false;
+    }
+
+    g_nfc = b;
+    g_nfc_cb = cb;
+
+    auto send_and_wait = [&](const uint8_t *cmd, size_t len) {
+        int before = g_nfc_rsp_cnt.load();
+        if (!nfc_write_nci(cmd, len)) return false;
+        for (int i = 0; i < 15 && g_nfc_rsp_cnt.load() == before; i++) usleep(40000);
+        return g_nfc_rsp_cnt.load() > before;
+    };
+
+    const uint8_t core_reset[] = { 0x20, 0x00, 0x01, 0x01 };
+    const uint8_t core_init[]  = { 0x20, 0x01, 0x02, 0x00, 0x00 };
+    const uint8_t disc_map[]   = { 0x21, 0x00, 0x07, 0x02, 0x02, 0x01, 0x01, 0x04, 0x01, 0x02 };
+    const uint8_t rf_disc[]    = { 0x21, 0x03, 0x07, 0x03, 0x00, 0x01, 0x01, 0x01, 0x02, 0x01 };
+
+    send_and_wait(core_reset, sizeof(core_reset));
+    usleep(80000);
+    send_and_wait(core_init, sizeof(core_init));
+    {
+        g_nfc_event.store(-1);
+        in = nullptr; out = nullptr;
+        if (AIBinder_prepareTransaction(g_nfc, &in) == STATUS_OK) {
+            AIBinder_transact(g_nfc, kNfcTxInitd, &in, &out, 0);
+            if (out) AParcel_delete(out);
+        }
+        for (int i = 0; i < 15 && g_nfc_event.load() != 2; i++) usleep(50000);
+    }
+    send_and_wait(disc_map, sizeof(disc_map));
+    send_and_wait(rf_disc, sizeof(rf_disc));
+
+    g_nfc_active = true;
+    logi("NFC enabled & polling (NCI 2.0 NFC-A/B/F)");
+    return true;
+}
+
+// ---- Ultrasonic Fingerprint (android.hardware.biometrics.fingerprint.IFingerprint/default) ----
+
+static bool fp_alloc_i32(void *data, int32_t len, int32_t **out_buf) {
+    auto *vec = static_cast<std::vector<int32_t> *>(data);
+    if (len < 0) return false;
+    vec->resize(static_cast<size_t>(len));
+    *out_buf = len > 0 ? vec->data() : nullptr;
+    return true;
+}
+
+static binder_status_t fp_cb_tx(AIBinder *, transaction_code_t code, const AParcel *in, AParcel *out) {
+    if (code == FIRST_CALL_TRANSACTION + 1) { // onError(Error, int vendorCode)
+        int32_t err = 0;
+        AParcel_readInt32(in, &err);
+        g_fp_err_code.store(err);
+        g_fp_auth_res.store(-2);
+    } else if (code == FIRST_CALL_TRANSACTION + 4) { // onAuthenticationSucceeded(int enrollmentId, HardwareAuthToken)
+        int32_t eid = -1;
+        AParcel_readInt32(in, &eid);
+        g_fp_auth_id.store(eid);
+        g_fp_auth_res.store(1);
+    } else if (code == FIRST_CALL_TRANSACTION + 5) { // onAuthenticationFailed()
+        g_fp_auth_res.store(-1);
+    } else if (code == FIRST_CALL_TRANSACTION + 11) { // onEnrollmentsEnumerated(int[] enrollmentIds)
+        std::vector<int32_t> ids;
+        AParcel_readInt32Array(in, &ids, fp_alloc_i32);
+        {
+            std::lock_guard<std::mutex> lk(g_fp_mtx);
+            g_fp_ids = std::move(ids);
+        }
+        g_fp_enum_done.store(true);
+    }
+    AParcel_writeInt32(out, 0);
+    return STATUS_OK;
+}
+
+static AIBinder *fp_open_session(AIBinder **out_fp, AIBinder **out_cb) {
+    AIBinder *fp = p_checkService(kFpSvc);
+    if (!fp) return nullptr;
+    AIBinder_associateClass(fp, get_cls(kFpDesc, proxy_tx));
+    AIBinder *cb = AIBinder_new(get_cls(kFpCbDesc, fp_cb_tx), nullptr);
+    if (p_markVintf) p_markVintf(cb);
+
+    AParcel *in = nullptr, *out = nullptr;
+    AIBinder_prepareTransaction(fp, &in);
+    AParcel_writeInt32(in, 0); // sensorId
+    AParcel_writeInt32(in, 0); // userId
+    AParcel_writeStrongBinder(in, cb);
+    binder_status_t st = AIBinder_transact(fp, FIRST_CALL_TRANSACTION + 1, &in, &out, 0);
+    int32_t ex = -1;
+    AIBinder *sess = nullptr;
+    if (st == STATUS_OK && out) {
+        AParcel_readInt32(out, &ex);
+        if (ex == 0) AParcel_readStrongBinder(out, &sess);
+    }
+    if (out) AParcel_delete(out);
+    if (!sess) {
+        AIBinder_decStrong(cb);
+        AIBinder_decStrong(fp);
+        return nullptr;
+    }
+    AIBinder_associateClass(sess, get_cls(kFpSessDesc, proxy_tx));
+    *out_fp = fp;
+    *out_cb = cb;
+    return sess;
+}
+
+static void fp_close_session(AIBinder *fp, AIBinder *cb, AIBinder *sess) {
+    if (sess) {
+        AParcel *in = nullptr, *out = nullptr;
+        if (AIBinder_prepareTransaction(sess, &in) == STATUS_OK) {
+            AIBinder_transact(sess, FIRST_CALL_TRANSACTION + 10, &in, &out, 0); // close()
+            if (out) AParcel_delete(out);
+        }
+        AIBinder_decStrong(sess);
+    }
+    if (cb) AIBinder_decStrong(cb);
+    if (fp) AIBinder_decStrong(fp);
+}
+
+static std::string fp_query_status() {
+    AIBinder *fp = nullptr, *cb = nullptr;
+    AIBinder *sess = fp_open_session(&fp, &cb);
+    if (!sess) return "{\"ok\":false,\"available\":false,\"enrolled\":0}";
+    g_fp_enum_done.store(false);
+    {
+        std::lock_guard<std::mutex> lk(g_fp_mtx);
+        g_fp_ids.clear();
+    }
+    AParcel *in = nullptr, *out = nullptr;
+    if (AIBinder_prepareTransaction(sess, &in) == STATUS_OK) {
+        AIBinder_transact(sess, FIRST_CALL_TRANSACTION + 5, &in, &out, 0); // enumerateEnrollments()
+        if (out) AParcel_delete(out);
+    }
+    for (int i = 0; i < 20 && !g_fp_enum_done.load(); i++) usleep(50000);
+    fp_close_session(fp, cb, sess);
+
+    std::lock_guard<std::mutex> lk(g_fp_mtx);
+    std::ostringstream js;
+    js << "{\"ok\":true,\"available\":true,\"enrolled\":" << g_fp_ids.size() << ",\"ids\":[";
+    for (size_t i = 0; i < g_fp_ids.size(); i++) {
+        if (i) js << ",";
+        js << g_fp_ids[i];
+    }
+    js << "]}";
+    return js.str();
+}
+
+static std::string fp_run_auth(int timeout_sec) {
+    AIBinder *fp = nullptr, *cb = nullptr;
+    AIBinder *sess = fp_open_session(&fp, &cb);
+    if (!sess) return "{\"ok\":false,\"matched\":false,\"status\":\"unavailable\"}";
+    g_fp_auth_res.store(0);
+    g_fp_auth_id.store(-1);
+    g_fp_err_code.store(0);
+
+    AParcel *in = nullptr, *out = nullptr;
+    AIBinder *cancel_sig = nullptr;
+    if (AIBinder_prepareTransaction(sess, &in) == STATUS_OK) {
+        AParcel_writeInt64(in, 0); // operationId
+        binder_status_t st = AIBinder_transact(sess, FIRST_CALL_TRANSACTION + 3, &in, &out, 0); // authenticate()
+        int32_t ex = -1;
+        if (st == STATUS_OK && out) {
+            AParcel_readInt32(out, &ex);
+            if (ex == 0) AParcel_readStrongBinder(out, &cancel_sig);
+        }
+        if (out) AParcel_delete(out);
+    }
+    for (int i = 0; i < timeout_sec * 10 && g_fp_auth_res.load() == 0 && !g_stop.load(); i++) usleep(100000);
+    if (cancel_sig) {
+        if (g_fp_auth_res.load() == 0) {
+            AIBinder_associateClass(cancel_sig, get_cls("android.hardware.biometrics.common.ICancellationSignal", proxy_tx));
+            in = nullptr; out = nullptr;
+            if (AIBinder_prepareTransaction(cancel_sig, &in) == STATUS_OK) {
+                AIBinder_transact(cancel_sig, FIRST_CALL_TRANSACTION + 0, &in, &out, 0); // cancel()
+                if (out) AParcel_delete(out);
+            }
+        }
+        AIBinder_decStrong(cancel_sig);
+    }
+    fp_close_session(fp, cb, sess);
+
+    int res = g_fp_auth_res.load();
+    char jb[160];
+    if (res == 1) {
+        snprintf(jb, sizeof(jb), "{\"ok\":true,\"matched\":true,\"enrollment_id\":%d,\"status\":\"authenticated\"}", g_fp_auth_id.load());
+    } else if (res == -1) {
+        snprintf(jb, sizeof(jb), "{\"ok\":true,\"matched\":false,\"status\":\"not_recognized\"}");
+    } else if (res == -2) {
+        snprintf(jb, sizeof(jb), "{\"ok\":true,\"matched\":false,\"status\":\"error_%d\"}", g_fp_err_code.load());
+    } else {
+        snprintf(jb, sizeof(jb), "{\"ok\":true,\"matched\":false,\"status\":\"timeout\"}");
+    }
+    return jb;
+}
+
 // ---- Command dispatcher ----
 static std::string handle_cmd(const std::string &line) {
     std::istringstream ss(line);
@@ -623,6 +991,26 @@ static std::string handle_cmd(const std::string &line) {
         snprintf(out, sizeof(out), "{\"ok\":true,\"prox_near\":%s,\"light_lux\":%.1f}",
                  g_prox_near.load() ? "true" : "false", static_cast<double>(g_light_lux.load()));
         return out;
+    }
+    if (cmd == "NFC_ENABLE") {
+        int en = 0;
+        ss >> en;
+        bool ok = nfc_set_enabled(en != 0);
+        return std::string("{\"ok\":") + (ok ? "true" : "false") + ",\"nfc\":" + (g_nfc_active ? "true" : "false") + "}";
+    }
+    if (cmd == "NFC_STATUS") {
+        std::lock_guard<std::mutex> lk(g_nfc_mtx);
+        return std::string("{\"ok\":true,\"nfc\":") + (g_nfc_active ? "true" : "false") + "}";
+    }
+    if (cmd == "FP_STATUS") {
+        return fp_query_status();
+    }
+    if (cmd == "FP_AUTH") {
+        int sec = 10;
+        ss >> sec;
+        if (sec < 1) sec = 1;
+        if (sec > 30) sec = 30;
+        return fp_run_auth(sec);
     }
     return "{\"ok\":false,\"error\":\"unknown_cmd\"}";
 }
@@ -836,6 +1224,7 @@ int main(int argc, char **argv) {
     set_torch(false);
     vib_off();
     gnss_stop();
+    nfc_set_enabled(false);
     ::close(ls);
     ::unlink(sock_path.c_str());
     if (!pidfile.empty()) ::unlink(pidfile.c_str());

@@ -87,6 +87,8 @@ networkmanager
 modemmanager
 opencore-amr
 wpa_supplicant
+dnsmasq
+iw
 bluez
 bluez-utils
 iio-sensor-proxy

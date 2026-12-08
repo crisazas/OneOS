@@ -19,9 +19,30 @@
 
 static volatile int stopping;
 static volatile int suspend_req;
+static volatile int wake_req;
 static void on_sig(int n) { (void)n; stopping = 1; }
 static void on_usr1(int n) { (void)n; suspend_req = 1; }
+static void on_usr2(int n) { (void)n; wake_req = 1; }
 static void on_chld(int n) { (void)n; while (waitpid(-1, NULL, WNOHANG) > 0) {} }
+
+static int has_oneos_hw_power(void)
+{
+  return access("/run/x400-hw/hw.sock", F_OK) == 0 &&
+         access("/tmp/x400/sensors/oneos-hwd", X_OK) == 0;
+}
+
+static void run_oneos_hw_power(const char *flag)
+{
+  pid_t p = fork();
+  if (p == 0) {
+    setsid();
+    int z = open("/dev/null", O_RDWR);
+    if (z >= 0) { dup2(z, 0); dup2(z, 1); dup2(z, 2); if (z > 2) close(z); }
+    setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/run/dbus/system_bus_socket", 1);
+    execl("/tmp/x400/sensors/oneos-hwd", "oneos-hwd", flag, (char *)NULL);
+    _exit(127);
+  }
+}
 
 static void write_str_file(const char *path, const char *s)
 {
@@ -134,6 +155,8 @@ int main(int argc, char **argv)
   sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL); sigaction(SIGHUP, &sa, NULL);
   struct sigaction su = { .sa_handler = on_usr1 }; sigemptyset(&su.sa_mask);
   sigaction(SIGUSR1, &su, NULL);
+  struct sigaction su2 = { .sa_handler = on_usr2 }; sigemptyset(&su2.sa_mask);
+  sigaction(SIGUSR2, &su2, NULL);
   struct sigaction sc = { .sa_handler = on_chld, .sa_flags = SA_RESTART }; sigemptyset(&sc.sa_mask); sigaction(SIGCHLD, &sc, NULL);
   {
     char pids[32]; snprintf(pids, sizeof pids, "%d\n", (int)getpid());
@@ -157,9 +180,22 @@ int main(int argc, char **argv)
   char pct_up[16], pct_down[16]; snprintf(pct_up, sizeof pct_up, "%d%%+", step); snprintf(pct_down, sizeof pct_down, "%d%%-", step);
   if (!quiet) fprintf(stderr, "keys: reading %s, %s%s%s %s grab, backlight %s\n", dev[0], dev[1], dev[2] ? ", " : "", dev[2] ? dev[2] : "", grab ? "with" : "without", bl);
   while (!stopping) {
+    if (wake_req) {
+      wake_req = 0;
+      if (has_oneos_hw_power()) {
+        run_oneos_hw_power("--wake");
+      } else if (off) {
+        write_str_file("/tmp/fb/power", "2\n");
+        bl_write(bl, saved > 0 ? saved : 1);
+        off = 0;
+        if (!quiet) fprintf(stderr, "keys: SIGUSR2 -> screen on\n");
+      }
+      continue;
+    }
     if (suspend_req && !off) {
       suspend_req = 0;
-      do_sleep(bl, pf, quiet, &off, &saved, &power);
+      if (has_oneos_hw_power()) run_oneos_hw_power("--sleep");
+      else do_sleep(bl, pf, quiet, &off, &saved, &power);
       continue;
     }
     int timeout_ms = 500;
@@ -174,9 +210,22 @@ int main(int argc, char **argv)
       timeout_ms = soonest < 10 ? 10 : (soonest > 100 ? 100 : (int)soonest);
     }
     if (poll(pf, 3, timeout_ms) < 0 && errno != EINTR) break;
+    if (wake_req) {
+      wake_req = 0;
+      if (has_oneos_hw_power()) {
+        run_oneos_hw_power("--wake");
+      } else if (off) {
+        write_str_file("/tmp/fb/power", "2\n");
+        bl_write(bl, saved > 0 ? saved : 1);
+        off = 0;
+        if (!quiet) fprintf(stderr, "keys: SIGUSR2 -> screen on\n");
+      }
+      continue;
+    }
     if (suspend_req && !off) {
       suspend_req = 0;
-      do_sleep(bl, pf, quiet, &off, &saved, &power);
+      if (has_oneos_hw_power()) run_oneos_hw_power("--sleep");
+      else do_sleep(bl, pf, quiet, &off, &saved, &power);
       continue;
     }
     for (int i = 0; i < 3; i++) {
@@ -207,7 +256,10 @@ int main(int argc, char **argv)
           else if (e.value == 0 && power) {
             power = 0;
             if (now_ms() - pdown > shortms) continue;
-            if (!off) {
+            if (has_oneos_hw_power()) {
+              run_oneos_hw_power("--power-toggle");
+              if (!quiet) fprintf(stderr, "keys: power -> oneos-hwd --power-toggle\n");
+            } else if (!off) {
               do_sleep(bl, pf, quiet, &off, &saved, &power);
             } else {
               write_str_file("/tmp/fb/power", "2\n");

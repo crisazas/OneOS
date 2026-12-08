@@ -1,0 +1,13 @@
+{
+    "KPackageStructure": "KPackage/GenericQML",
+    "KPlugin": {
+        "Description": "Hardware NFC reader quick setting for Plasma Mobile",
+        "Description[es]": "Lector NFC de hardware para Plasma Mobile",
+        "Icon": "network-wireless-signal-excellent",
+        "Id": "org.kde.plasma.quicksetting.nfc",
+        "License": "GPL-2.0+",
+        "Name": "NFC",
+        "Name[es]": "NFC",
+        "Website": "https://oneos.linux"
+    }
+}

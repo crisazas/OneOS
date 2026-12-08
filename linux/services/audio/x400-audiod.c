@@ -38,11 +38,22 @@ static FILE *dlogf;
 static double max_amp = 1.0;
 static int low_latency = 0;
 static char route_file[256] = "/data/local/tmp/oneos/rootfs/tmp/x400-audio-route";
+static char mute_file[256] = "/data/local/tmp/oneos/rootfs/tmp/x400-mic-mute";
 static pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t route_mu = PTHREAD_MUTEX_INITIALIZER;
 
 enum { ROUTE_MEDIA = 0, ROUTE_EARPIECE = 1, ROUTE_SPEAKER = 2 };
 static volatile int g_active_route = -1;
+
+static int read_mic_muted(void)
+{
+	char b[8];
+	int fd = open(mute_file, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return 0;
+	ssize_t n = read(fd, b, sizeof b - 1);
+	close(fd);
+	return (n > 0 && b[0] == '1') ? 1 : 0;
+}
 
 static int read_desired_route(void)
 {
@@ -171,7 +182,9 @@ static AAudioStream *open_stream(int dir, int ch, int route)
 		if (perf == AAUDIO_PERFORMANCE_MODE_NONE)
 			AAudioStreamBuilder_setBufferCapacityInFrames(b, 9600);
 		if (dir == AAUDIO_DIRECTION_INPUT)
-			AAudioStreamBuilder_setInputPreset(b, in_call ? AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION : AAUDIO_INPUT_PRESET_CAMCORDER);
+			/* Samsung AIDL HAL routes VOICE_COMMUNICATION input to silent DSP dev=22 without system_server;
+			 * CAMCORDER routes to the real hardware MEMS mic (dev=24) in both media and call modes. */
+			AAudioStreamBuilder_setInputPreset(b, AAUDIO_INPUT_PRESET_CAMCORDER);
 		else
 			AAudioStreamBuilder_setUsage(b, in_call ? AAUDIO_USAGE_VOICE_COMMUNICATION : AAUDIO_USAGE_MEDIA);
 		aaudio_result_t r = AAudioStreamBuilder_openStream(b, &s);
@@ -314,18 +327,14 @@ static void serve_in(int c)
 	     AAudioStream_getSampleRate(s), AAudioStream_getChannelCount(s));
 	struct meter m = { "in", 0, 0, 0, 0, mono() };
 	int16_t mn[FRAMES], st[FRAMES * 2];
-	int tick = 0;
+	int tick = 0, muted = read_mic_muted();
 	for (;;) {
-		if (++tick >= 10) {
+		if (++tick >= 8) {
 			tick = 0;
-			int want = read_desired_route();
-			if ((want == ROUTE_MEDIA) != (cur_route == ROUTE_MEDIA)) {
-				dlog("in: live route switch %s -> %s", route_name(cur_route), route_name(want));
-				AAudioStream_requestStop(s);
-				AAudioStream_close(s);
-				cur_route = want;
-				s = open_stream(AAUDIO_DIRECTION_INPUT, 1, cur_route);
-				if (!s) return;
+			int wm = read_mic_muted();
+			if (wm != muted) {
+				muted = wm;
+				dlog("in: mic mute -> %s", muted ? "MUTED" : "LIVE");
 			}
 		}
 		aaudio_result_t r = AAudioStream_read(s, mn, FRAMES, 1000000000LL);
@@ -339,7 +348,11 @@ static void serve_in(int c)
 			continue;
 		}
 		if (r == 0) continue;
-		for (int i = 0; i < r; i++) st[2 * i] = st[2 * i + 1] = mn[i];
+		if (muted) {
+			memset(st, 0, (size_t)r * 4);
+		} else {
+			for (int i = 0; i < r; i++) st[2 * i] = st[2 * i + 1] = mn[i];
+		}
 		meter_add(&m, st, r * 2);
 		if (send(c, st, r * 4, MSG_NOSIGNAL) < 0) break;
 		meter_log(&m, 0);
@@ -381,9 +394,12 @@ int main(int argc, char **argv)
 	snprintf(po, sizeof po, "%s/x400-audio-out.sock", dir);
 	snprintf(pi, sizeof pi, "%s/x400-audio-in.sock", dir);
 	snprintf(route_file, sizeof route_file, "%s/x400-audio-route", dir);
+	snprintf(mute_file, sizeof mute_file, "%s/x400-mic-mute", dir);
 	{
 		int rf = open(route_file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
 		if (rf >= 0) { (void)write(rf, "media\n", 6); close(rf); chmod(route_file, 0666); }
+		int mf = open(mute_file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+		if (mf >= 0) { (void)write(mf, "0\n", 2); close(mf); chmod(mute_file, 0666); }
 	}
 	static int a_out[2], a_in[2];
 	a_out[0] = listen_unix(po); a_out[1] = 1;

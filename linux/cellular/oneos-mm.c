@@ -1042,6 +1042,12 @@ static CallObj *alloc_call(int slot, int gsm_index, int32_t state, int32_t reaso
     return c;
 }
 
+static void trigger_screen_wake(void) {
+    if (!g_bus) return;
+    sd_bus_call_method_async(g_bus, NULL, "org.oneos.Hardware", "/org/oneos/Hardware",
+                             "org.oneos.Hardware", "WakeScreen", NULL, NULL, "");
+}
+
 static void sync_calls_from_json(int slot, const char *line) {
     const char *p = json_find_key(line, "calls");
     if (!p || *p != '[') return;
@@ -1107,6 +1113,7 @@ static void sync_calls_from_json(int slot, const char *line) {
                 if (ci >= 0 && ci < MAX_CALLS) seen[ci] = true;
                 mmlog("slot%d %s call idx=%d num='%s' state=%d",
                       slot + 1, mt ? "incoming" : "outgoing", idx, num, mm_st);
+                if (mt) trigger_screen_wake();
             }
         }
     }
@@ -1161,6 +1168,7 @@ static void handle_ril_event(const char *line) {
                 sd_bus_emit_signal(g_bus, m->modem_path, MM_IFACE_MSG, "Added", "ob", s->path, 1);
                 sd_bus_emit_properties_changed(g_bus, m->modem_path, MM_IFACE_MSG, "Messages", NULL);
             }
+            trigger_screen_wake();
         }
     } else if (strcmp(ev, "calls") == 0) {
         sync_calls_from_json(slot, line);

@@ -64,6 +64,12 @@ elif on wifi; then
     [ -f "$f" ] && install -m 600 "$f" /etc/NetworkManager/system-connections/
   done
 
+  # Install Wi-Fi Hotspot policy-routing & NAT dispatcher hook for NetworkManager
+  if [ -f "$G/90-oneos-hotspot" ]; then
+    mkdir -p /etc/NetworkManager/dispatcher.d
+    install -m 755 -o 0 -g 0 "$G/90-oneos-hotspot" /etc/NetworkManager/dispatcher.d/90-oneos-hotspot
+  fi
+
   # Start cellular ModemManager1 bridge (oneos-mm) BEFORE NetworkManager so NM sees SIM + eSIM immediately
   if on cellular && ! alive mm; then
     # Install Dual-SIM CLI, Kirigami SIM Manager app, Mobile Data quicksetting override,
