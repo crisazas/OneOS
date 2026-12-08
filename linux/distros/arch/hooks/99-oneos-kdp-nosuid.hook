@@ -1,0 +1,12 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/bin/*
+Target = usr/lib/*
+Target = opt/*
+
+[Action]
+Description = [oneos-linux] Stripping SUID/SGID bits (Android kernel lacks USER_NS and Samsung KDP panics with WPON on SUID/SGID)
+When = PostTransaction
+Exec = /usr/bin/sh -c 'find /usr/bin /usr/lib /opt -xdev -type f \( -perm -4000 -o -perm -2000 \) -exec chmod a-s {} + 2>/dev/null || true; : > /var/lib/oneos-kdp-nosuid.stamp 2>/dev/null || true'

@@ -4,7 +4,7 @@
 # cellular RIL, hw) and writes a verified BUILD.stamp under out/host-bins/.
 #
 # Usage:
-#   sh linux/common/build-host-bins.sh [all|audio|camera|bluetooth|cellular|hw ...]
+#   sh linux/common/build-host-bins.sh [all|audio|camera|bluetooth|cellular|hw|loopdio ...]
 #
 # Run this before linux/common/deploy.sh so deploy stays pure (no hidden compilation).
 set -eu
@@ -21,6 +21,19 @@ want() {
         *" all "*|*" $1 "*) return 0 ;;
         *) return 1 ;;
     esac
+}
+
+find_ndk() {
+    if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "$ANDROID_NDK_HOME" ]; then
+        echo "$ANDROID_NDK_HOME"; return 0
+    fi
+    for base in "${ANDROID_HOME:-/opt/android-sdk}" "$HOME/Android/Sdk" /opt/android-sdk; do
+        if [ -d "$base/ndk" ]; then
+            cand=$(find "$base/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)
+            [ -n "$cand" ] && [ -d "$cand" ] && { echo "$cand"; return 0; }
+        fi
+    done
+    return 1
 }
 
 if want audio && [ -f "$ROOT/linux/services/audio/build-android.sh" ]; then
@@ -56,10 +69,20 @@ if want hw && [ -f "$ROOT/linux/hw/build.sh" ]; then
     [ -f "$ROOT/out/hw/oneos_hw" ] && cp -f "$ROOT/out/hw/oneos_hw" "$HOST_OUT/"
 fi
 
+NDK_DIR=$(find_ndk || true)
+if want loopdio && [ -f "$ROOT/linux/common/x400-loopdio.c" ]; then
+    [ -n "$NDK_DIR" ] || { echo "ERROR: Android NDK not found for x400-loopdio (set ANDROID_NDK_HOME)" >&2; exit 1; }
+    echo "== building host Direct-IO loop helper (x400-loopdio) =="
+    mkdir -p "$ROOT/out/display"
+    "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang" \
+        -O2 -Wall -o "$ROOT/out/display/x400-loopdio" "$ROOT/linux/common/x400-loopdio.c"
+    cp -f "$ROOT/out/display/x400-loopdio" "$HOST_OUT/"
+fi
+
 # Detect NDK clang for stamp metadata if available
 NDK_CLANG="android-ndk-clang"
-if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -x "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]; then
-    NDK_CLANG="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+if [ -n "$NDK_DIR" ] && [ -x "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]; then
+    NDK_CLANG="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
 fi
 
 if [ -n "$(find "$HOST_OUT" -maxdepth 1 -type f ! -name 'BUILD.stamp' -print -quit 2>/dev/null)" ]; then

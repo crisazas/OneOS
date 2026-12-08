@@ -33,19 +33,35 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libwayland-bin \
     wayland-protocols \
     libvulkan-dev \
+    libdrm-dev \
     glslang-tools \
     spirv-tools \
     python3 \
+    python3-venv \
+    python3-pip \
     python3-mako \
+    python3-jinja2 \
     python3-yaml \
+    python3-ply \
     python3-packaging \
     e2fsprogs \
     erofs-utils \
     libarchive-tools \
+    zstd \
+    gzip \
     shellcheck \
     adb \
     sudo \
     && rm -rf /var/lib/apt/lists/*
+
+# Pinned Python build venv (Mesa 26.x requires meson >= 1.4; Ubuntu 24.04 ships 1.3.2)
+RUN python3 -m venv /opt/oneos-venv && \
+    /opt/oneos-venv/bin/pip install --no-cache-dir \
+      meson==1.12.1 \
+      mako==1.3.10 \
+      jinja2==3.1.6 \
+      pyyaml==6.0.2 \
+      ply==3.11
 
 # Install pinned Android NDK r28c (28.2.13676358)
 ENV ANDROID_HOME=/opt/android-sdk
@@ -59,6 +75,6 @@ RUN mkdir -p /opt/android-sdk/ndk && \
     mv "/opt/android-sdk/ndk/android-ndk-${ANDROID_NDK_VERSION}" "${ANDROID_NDK_HOME}" && \
     rm -f /tmp/ndk.zip
 
-ENV PATH="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin:${PATH}"
+ENV PATH="/opt/oneos-venv/bin:${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin:${PATH}"
 WORKDIR /workspace
 CMD ["/bin/bash"]

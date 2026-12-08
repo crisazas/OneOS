@@ -19,9 +19,9 @@ docker run --rm -v "$PWD:/workspace" oneos-linux-builder \
 docker run --rm -v "$PWD:/workspace" oneos-linux-builder \
   sh linux/common/build-guest-bins.sh plasma-mobile
 
-# Build Android NDK host bridges (oneos_hw, oneos_bthci, oneos_ril, x400-audiod, x400-camd)
+# Build ALL Android NDK host bridges + loopdio (writes out/host-bins/BUILD.stamp)
 docker run --rm -v "$PWD:/workspace" oneos-linux-builder \
-  sh -c 'sh linux/hw/build.sh && sh linux/bluetooth/build.sh && sh linux/cellular/build.sh'
+  sh linux/common/build-host-bins.sh
 ```
 
 Building full rootfs images (`build-rootfs.sh`) requires `--privileged` (for `chroot` and bind-mounting `/proc`, `/sys`, `/dev`).
