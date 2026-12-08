@@ -79,7 +79,7 @@ else
   export WLR_BACKENDS=wayland
 fi
 export WLR_NO_HARDWARE_CURSORS=1
-if [ "${X400_NO_DIRECT_SCANOUT:-0}" = 1 ]; then
+if [ "${ONEOS_NO_DIRECT_SCANOUT:-${X400_NO_DIRECT_SCANOUT:-0}}" = 1 ]; then
   export WLR_SCENE_DISABLE_DIRECT_SCANOUT=1
 else
   unset WLR_SCENE_DISABLE_DIRECT_SCANOUT
@@ -88,7 +88,7 @@ export QSG_USE_SIMPLE_ANIMATION_DRIVER=1
 
 LABWC_LOG=/tmp/labwc.log
 LABWC_PRELOAD=""
-if [ "$GPU_USED" = hybris ] && [ "${X400_WLR_RGBA:-1}" != 0 ] && [ -f /tmp/x400_wlr_rgba.so ]; then
+if [ "$GPU_USED" = hybris ] && [ "${ONEOS_WLR_RGBA:-${X400_WLR_RGBA:-1}}" != 0 ] && [ -f /tmp/x400_wlr_rgba.so ]; then
   LABWC_PRELOAD=/tmp/x400_wlr_rgba.so
 fi
 if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
@@ -123,9 +123,9 @@ renice -n -10 "$LABWC_PID" >/dev/null 2>&1 || true
       done
       if [ "${DISPLAY_AUTO_ROTATE:-1}" = 0 ]; then
         pkill -f arch-ipad-rotation 2>/dev/null || true
-        as_user env WAYLAND_DISPLAY="$LWD" wlr-randr --output "${DISPLAY_DRM_OUTPUT:-DSI-1}" --on --transform normal --scale "${X400_SCALE:-${DISPLAY_SCALE_OMARCHY:-3}}" > /tmp/x400-omarchy-scale.log 2>&1 || true
+        as_user env WAYLAND_DISPLAY="$LWD" wlr-randr --output "${DISPLAY_DRM_OUTPUT:-DSI-1}" --on --transform normal --scale "${ONEOS_SCALE:-${DISPLAY_SCALE_OMARCHY:-3}}" > /tmp/x400-omarchy-scale.log 2>&1 || true
       else
-        as_user env WAYLAND_DISPLAY="$LWD" wlr-randr --output "${DISPLAY_DRM_OUTPUT:-DSI-1}" --on --scale "${X400_SCALE:-${DISPLAY_SCALE_OMARCHY:-3}}" > /tmp/x400-omarchy-scale.log 2>&1 || true
+        as_user env WAYLAND_DISPLAY="$LWD" wlr-randr --output "${DISPLAY_DRM_OUTPUT:-DSI-1}" --on --scale "${ONEOS_SCALE:-${DISPLAY_SCALE_OMARCHY:-3}}" > /tmp/x400-omarchy-scale.log 2>&1 || true
       fi
     else
       as_user env WAYLAND_DISPLAY="$LWD" /usr/local/bin/x400-omarchy-scale > /tmp/x400-omarchy-scale.log 2>&1 || true

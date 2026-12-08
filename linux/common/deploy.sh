@@ -55,61 +55,61 @@ case "$DISTRO" in
         BINS="$ROOT/out/ubuntu/bins"
         VIRTIO_SO="$ROOT/out/mesa-guest/libvulkan_virtio.so"
         USE_MESA25=1
-        DISTRO_ENV="X400_DISTRO=ubuntu
-X400_LIBDIR=/usr/lib/aarch64-linux-gnu
-X400_VULKAN_ICD=/usr/share/vulkan/icd.d/virtio_icd.json
-X400_MAXFR=zero
-X400_NEED_SYNCFD_SHIM=1"
+        DISTRO_ENV="ONEOS_DISTRO=ubuntu
+ONEOS_LIBDIR=/usr/lib/aarch64-linux-gnu
+ONEOS_VULKAN_ICD=/usr/share/vulkan/icd.d/virtio_icd.json
+ONEOS_MAXFR=zero
+ONEOS_NEED_SYNCFD_SHIM=1"
         ;;
     debian)
         IMG="$ROOT/out/debian-rootfs.erofs"; [ -f "$IMG" ] || IMG="$ROOT/out/debian-rootfs.ext4"
         BINS="$ROOT/out/debian/bins"
         VIRTIO_SO="$ROOT/out/debian-mesa-guest/libvulkan_virtio.so"
         USE_MESA25=0
-        DISTRO_ENV="X400_DISTRO=debian
-X400_LIBDIR=/usr/lib/aarch64-linux-gnu
-X400_VULKAN_ICD=/usr/share/vulkan/icd.d/virtio_icd.json
-X400_MAXFR=range
-X400_NEED_SYNCFD_SHIM=1"
+        DISTRO_ENV="ONEOS_DISTRO=debian
+ONEOS_LIBDIR=/usr/lib/aarch64-linux-gnu
+ONEOS_VULKAN_ICD=/usr/share/vulkan/icd.d/virtio_icd.json
+ONEOS_MAXFR=range
+ONEOS_NEED_SYNCFD_SHIM=1"
         ;;
     arch)
         IMG="$ROOT/out/arch-rootfs.erofs"; [ -f "$IMG" ] || IMG="$ROOT/out/arch-rootfs.ext4"
         BINS="$ROOT/out/arch/bins"
         VIRTIO_SO=""   # Arch mesa-x400 builds patched libvulkan_virtio.so directly inside the image
         USE_MESA25=0
-        DISTRO_ENV="X400_DISTRO=arch
-X400_LIBDIR=/usr/lib
-X400_VULKAN_ICD=/usr/share/vulkan/icd.d/virtio_icd.aarch64.json
-X400_MAXFR=90
-X400_NEED_SYNCFD_SHIM=0"
+        DISTRO_ENV="ONEOS_DISTRO=arch
+ONEOS_LIBDIR=/usr/lib
+ONEOS_VULKAN_ICD=/usr/share/vulkan/icd.d/virtio_icd.aarch64.json
+ONEOS_MAXFR=90
+ONEOS_NEED_SYNCFD_SHIM=0"
         ;;
     omarchy)
         IMG="$ROOT/out/omarchy-rootfs.erofs"; [ -f "$IMG" ] || IMG="$ROOT/out/omarchy-rootfs.ext4"
         BINS="$ROOT/out/omarchy/bins"
         VIRTIO_SO=""
         USE_MESA25=0
-        DISTRO_ENV="X400_DISTRO=omarchy
-X400_DE=omarchy
-X400_LIBDIR=/usr/lib
-X400_MAXFR=90
-X400_NEED_SYNCFD_SHIM=0"
+        DISTRO_ENV="ONEOS_DISTRO=omarchy
+ONEOS_DE=omarchy
+ONEOS_LIBDIR=/usr/lib
+ONEOS_MAXFR=90
+ONEOS_NEED_SYNCFD_SHIM=0"
         ;;
     plasma-mobile)
         IMG="$ROOT/out/plasma-mobile-rootfs.ext4"; [ -f "$IMG" ] || IMG="$ROOT/out/plasma-mobile-rootfs.erofs"
         BINS="$ROOT/out/plasma-mobile/bins"
         VIRTIO_SO=""
         USE_MESA25=0
-        DISTRO_ENV="X400_DISTRO=plasma-mobile
-X400_DE=kde
-X400_PLASMA_MOBILE=1
-X400_LIBDIR=/usr/lib
-X400_MAXFR=120
-X400_NEED_SYNCFD_SHIM=0"
+        DISTRO_ENV="ONEOS_DISTRO=plasma-mobile
+ONEOS_DE=kde
+ONEOS_PLASMA_MOBILE=1
+ONEOS_LIBDIR=/usr/lib
+ONEOS_MAXFR=120
+ONEOS_NEED_SYNCFD_SHIM=0"
         ;;
     *) echo "unknown distro: $DISTRO" >&2; exit 2 ;;
 esac
 
-VT=${X400_VT:-$ROOT/out/venus-build-import/virgl_test_server}
+VT=${ONEOS_VT:-${X400_VT:-$ROOT/out/venus-build-import/virgl_test_server}}
 [ -f "$VT" ] || VT="$ROOT/out/venus-build/virgl_test_server"
 REQ_BINS="$BINS/keys $BINS/pend $BINS/x400_kwin_input.so $BINS/libVkLayer_x400_drmid.so $BINS/VkLayer_x400_drmid.json"
 if [ "$DISTRO" = omarchy ]; then

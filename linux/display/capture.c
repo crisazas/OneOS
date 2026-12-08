@@ -293,9 +293,11 @@ int main(int argc, char **argv)
   stream = pw_stream_new_simple(pw_main_loop_get_loop(loop), "x400-capture", pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Screen", NULL), &ev, NULL);
   uint8_t b[2048]; struct spa_pod_builder pb = SPA_POD_BUILDER_INIT(b, sizeof b);
   const struct spa_pod *params[2]; int np = 0;
-  const char *fr = getenv("X400_FRAMES");
-  // X400_MAXFR=zero (default, KWin 6.6+: 0/1 disables scheduleRecord deferral) | range (KWin 6.3: 1/1..1000/1) | omit | <N> (e.g. 90: cap screencast to N fps)
-  const char *mf = getenv("X400_MAXFR");
+  const char *fr = getenv("ONEOS_FRAMES");
+  if (!fr) fr = getenv("X400_FRAMES");
+  // ONEOS_MAXFR (legacy X400_MAXFR): zero (default, KWin 6.6+: 0/1 disables scheduleRecord deferral) | range (KWin 6.3: 1/1..1000/1) | omit | <N> (e.g. 90: cap screencast to N fps)
+  const char *mf = getenv("ONEOS_MAXFR");
+  if (!mf) mf = getenv("X400_MAXFR");
   int maxfps = (mf && mf[0] >= '1' && mf[0] <= '9') ? atoi(mf) : 0;
   int mfm = maxfps > 0 ? 3 : (mf && !strcmp(mf, "range") ? 1 : mf && !strcmp(mf, "omit") ? 2 : 0);
   for (int dm = 1; dm >= 0; dm--) {

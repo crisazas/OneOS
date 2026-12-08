@@ -202,7 +202,7 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
         showSimpleDialog(
             getString(R.string.pref_security_title),
             "• El contenedor Linux corre bajo el dominio KernelSU u:r:ksu:s0 sin user/PID namespaces en kernels GKI stock.\n\n" +
-                "• Por defecto /mnt/oneui se monta en SOLO LECTURA (X400_SHARE=ro) para proteger tus fotos y archivos de One UI.\n\n" +
+                "• Por defecto /mnt/oneui se monta en SOLO LECTURA (ONEOS_SHARE=ro) para proteger tus fotos y archivos de One UI.\n\n" +
                 "• Los binarios SUID/SGID del rootfs se desactivan automáticamente para evitar reinicios KDP (WPON) en Samsung.\n\n" +
                 "• Ejecuta únicamente software de confianza dentro del escritorio Linux.",
         )

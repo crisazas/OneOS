@@ -33,7 +33,7 @@ fi
 # Pre-seed COSMIC output scale (default 150% = 1.5 -> 1408x880 logical) BEFORE cosmic-comp starts
 CC_STATE="$UH/.local/state/cosmic-comp"
 mkdir -p "$CC_STATE"
-SC="${X400_SCALE:-${DISPLAY_SCALE_COSMIC:-1.5}}"
+SC="${ONEOS_SCALE:-${DISPLAY_SCALE_COSMIC:-1.5}}"
 if [ ! -f "$CC_STATE/outputs.ron" ]; then
   cat > "$CC_STATE/outputs.ron" <<OUTRON
 (
@@ -67,9 +67,9 @@ if [ -S /run/dbus/system_bus_socket ] && [ -x /usr/lib/power-profiles-daemon ] &
   /usr/lib/power-profiles-daemon > /tmp/ppd.log 2>&1 &
 fi
 
-# Optional COSMIC lockscreen bypass (set X400_NO_LOCKSCREEN=1 to skip cosmic-greeter; enabled by default)
+# Optional COSMIC lockscreen bypass (set ONEOS_NO_LOCKSCREEN=1 to skip cosmic-greeter; enabled by default)
 COSMIC_PATH="$PATH"
-if [ "${X400_NO_LOCKSCREEN:-0}" != 0 ]; then
+if [ "${ONEOS_NO_LOCKSCREEN:-0}" != 0 ]; then
   mkdir -p /tmp/x400-cosmic-bin
   printf '#!/bin/sh\nexec sleep 2147483647\n' > /tmp/x400-cosmic-bin/cosmic-greeter
   chmod 755 /tmp/x400-cosmic-bin/cosmic-greeter
@@ -94,7 +94,7 @@ COSMIC_PID=$!
     as_user env WAYLAND_DISPLAY="$CWD" systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP DCONF_PROFILE WGPU_BACKEND XCURSOR_THEME XCURSOR_SIZE 2>/dev/null || true
     command -v dbus-update-activation-environment >/dev/null && as_user env WAYLAND_DISPLAY="$CWD" dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP DCONF_PROFILE WGPU_BACKEND XCURSOR_THEME XCURSOR_SIZE 2>/dev/null || true
   fi
-  if [ "${X400_NO_LOCKSCREEN:-0}" = 0 ]; then
+  if [ "${ONEOS_NO_LOCKSCREEN:-0}" = 0 ]; then
     n=0; while [ $n -lt 40 ] && ! pidof cosmic-greeter >/dev/null 2>&1; do sleep 0.25; n=$((n + 1)); done
     if pidof cosmic-greeter >/dev/null 2>&1; then
       while pidof cosmic-greeter >/dev/null 2>&1; do sleep 0.5; done

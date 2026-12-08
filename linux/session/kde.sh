@@ -7,7 +7,7 @@
 # Build KWin command line + LD_PRELOAD list cleanly
 KWIN=kwin_wayland
 SHIM=""
-if [ "$GPU_USED" = zink ] && [ "${X400_NEED_SYNCFD_SHIM:-1}" != 0 ] && [ -z "${X400_NOSHIM:-}" ] && [ -f "$M/libx400_syncfd.so" ]; then
+if [ "$GPU_USED" = zink ] && [ "${ONEOS_NEED_SYNCFD_SHIM:-1}" != 0 ] && [ -z "${ONEOS_NOSHIM:-${X400_NOSHIM:-}}" ] && [ -f "$M/libx400_syncfd.so" ]; then
   SHIM="$M/libx400_syncfd.so"
 fi
 
@@ -38,7 +38,7 @@ fi
 [ -f /tmp/x400-kwin-perf ] && { export KWIN_LOG_PERFORMANCE_DATA=1; cd /tmp; }
 
 MOBILE=0
-if { [ -e /tmp/x400-plasma-mobile ] || [ "${X400_PLASMA_MOBILE:-0}" = 1 ]; } && [ -d /usr/share/plasma/shells/org.kde.plasma.mobileshell ]; then
+if { [ -e /tmp/x400-plasma-mobile ] || [ "${ONEOS_PLASMA_MOBILE:-0}" = 1 ]; } && [ -d /usr/share/plasma/shells/org.kde.plasma.mobileshell ]; then
   MOBILE=1
   export QT_QUICK_CONTROLS_STYLE=org.kde.breeze QT_QUICK_CONTROLS_MOBILE=true QT_ENABLE_GLYPH_CACHE_WORKAROUND=1 PLASMA_INTEGRATION_USE_PORTAL=1 \
          PLASMA_PLATFORM=phone:handset QT_QPA_PLATFORMTHEME=KDE PLASMA_DEFAULT_SHELL=org.kde.plasma.mobileshell XDG_CONFIG_DIRS=$UH/.config/plasma-mobile:/etc/xdg
@@ -276,7 +276,8 @@ fi
 n=0; while [ $n -lt 50 ] && [ ! -S "$XDG_RUNTIME_DIR/wayland-x400" ]; do sleep 0.2; n=$((n + 1)); done
 [ "${DISPLAY_BACKEND:-wlhost}" = drm ] && [ -S "$XDG_RUNTIME_DIR/wayland-x400" ] && : > /tmp/linux-drm-ready
 export WAYLAND_DISPLAY=wayland-x400 QT_QPA_PLATFORM=wayland
-export X400_ROTATE=${X400_ROTATE:-${DISPLAY_AUTO_ROTATE:-1}}
+export ONEOS_ROTATE=${ONEOS_ROTATE:-${X400_ROTATE:-${DISPLAY_AUTO_ROTATE:-1}}}
+export X400_ROTATE=$ONEOS_ROTATE
 
 # Enable Qualcomm msm_vidc hardware VPU (/dev/video32 decoder, /dev/video33 encoder)
 VPU_SHIM=""
@@ -331,7 +332,7 @@ fi
 if [ "${DISPLAY_BACKEND:-wlhost}" = drm ] && command -v kscreen-doctor >/dev/null; then
   sleep 1
   DRM_OUT=${DISPLAY_DRM_OUTPUT:-DSI-1}
-  DRM_SCALE=${X400_SCALE:-${DISPLAY_SCALE_PLASMA:-${DISPLAY_SCALE_OMARCHY:-3}}}
+  DRM_SCALE=${ONEOS_SCALE:-${DISPLAY_SCALE_PLASMA:-${DISPLAY_SCALE_OMARCHY:-3}}}
   as_user kscreen-doctor -o > /tmp/kscreen.log 2>&1 || true
   for dis in ${DISPLAY_DRM_DISABLE:-}; do
     as_user kscreen-doctor "output.${dis}.disable" > /dev/null 2>&1 || true
@@ -443,7 +444,7 @@ if [ "${DISPLAY_BACKEND:-wlhost}" != drm ]; then
   /tmp/inputd --touch "$TOUCH_DEV" --pen "$INPUTD_PEN" --rot "$DISP_ROT" --size "${DISP_W}x${DISP_H}" --grab > /tmp/inputd.log 2>&1 &
   grp input
   sleep 1
-  X400_MAXFR=${X400_MAXFR:-zero} PIPEWIRE_DEBUG=${PWDBG:-1} /tmp/capture /tmp/fb/fb.bin > /tmp/capture.log 2>&1 &
+  ONEOS_MAXFR=${ONEOS_MAXFR:-zero} X400_MAXFR=${ONEOS_MAXFR:-zero} PIPEWIRE_DEBUG=${PWDBG:-1} /tmp/capture /tmp/fb/fb.bin > /tmp/capture.log 2>&1 &
 else
   grp input
 fi

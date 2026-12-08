@@ -10,9 +10,29 @@
 [ -f /tmp/x400-distro.env ] && . /tmp/x400-distro.env
 [ -f /tmp/oneos-user.env ] && . /tmp/oneos-user.env
 
+# Canonical ONEOS_* settings with full backward-compatible fallback to legacy X400_* variables
+ONEOS_DISTRO=${ONEOS_DISTRO:-${X400_DISTRO:-unknown}}
+ONEOS_DE=${ONEOS_DE:-${X400_DE:-}}
+ONEOS_PLASMA_MOBILE=${ONEOS_PLASMA_MOBILE:-${X400_PLASMA_MOBILE:-0}}
+ONEOS_HZ=${ONEOS_HZ:-${X400_HZ:-}}
+ONEOS_GPU=${ONEOS_GPU:-${X400_GPU:-auto}}
+ONEOS_USER=${ONEOS_USER:-${X400_USER:-x400}}
+ONEOS_LANG=${ONEOS_LANG:-${X400_LANG:-}}
+ONEOS_KBD_LAYOUT=${ONEOS_KBD_LAYOUT:-${X400_KBD_LAYOUT:-es}}
+ONEOS_VULKAN_ICD=${ONEOS_VULKAN_ICD:-${X400_VULKAN_ICD:-}}
+ONEOS_MAXFR=${ONEOS_MAXFR:-${X400_MAXFR:-zero}}
+ONEOS_NEED_SYNCFD_SHIM=${ONEOS_NEED_SYNCFD_SHIM:-${X400_NEED_SYNCFD_SHIM:-1}}
+ONEOS_SCALE=${ONEOS_SCALE:-${X400_SCALE:-}}
+ONEOS_SYSTEMD_USER=${ONEOS_SYSTEMD_USER:-${X400_SYSTEMD_USER:-1}}
+ONEOS_NO_LOCKSCREEN=${ONEOS_NO_LOCKSCREEN:-${X400_NO_LOCKSCREEN:-0}}
+ONEOS_QUICK=${ONEOS_QUICK:-${X400_QUICK:-gpu}}
+ONEOS_CURSOR_THEME=${ONEOS_CURSOR_THEME:-${X400_CURSOR_THEME:-breeze_cursors}}
+ONEOS_CURSOR_SIZE=${ONEOS_CURSOR_SIZE:-${X400_CURSOR_SIZE:-24}}
+ONEOS_WGPU_BACKEND=${ONEOS_WGPU_BACKEND:-${X400_WGPU_BACKEND:-vulkan}}
+
 DISP_W=${DISPLAY_WIDTH:-2112}
 DISP_H=${DISPLAY_HEIGHT:-1320}
-DISP_HZ=${X400_HZ:-${DISPLAY_HZ:-90}}
+DISP_HZ=${ONEOS_HZ:-${DISPLAY_HZ:-90}}
 DISP_ROT=${DISPLAY_ROTATION:-1}
 
 find_input_dev() {
@@ -34,7 +54,7 @@ DEV_HAS_PEN=${HAS_PEN:-1}
 PEN_ARG=""
 [ "$DEV_HAS_PEN" = 1 ] && [ -n "$PEN_DEV" ] && PEN_ARG="--pen $PEN_DEV"
 
-U=${X400_USER:-x400}
+U=${ONEOS_USER:-x400}
 if [ "$U" != root ] && [ -f /tmp/x400/user/setup.sh ] && PATH=/usr/bin:/usr/sbin:/bin:/sbin sh /tmp/x400/user/setup.sh > /tmp/x400-user.log 2>&1; then
   UH=/home/$U; UIDN=$(id -u "$U")
 else
@@ -55,7 +75,7 @@ if [ "$U" != root ]; then
 fi
 as_user() { if [ "$U" = root ]; then "$@"; else setpriv --reuid="$U" --regid="$U" --init-groups "$@"; fi; }
 
-DE=${X400_DE:-}
+DE=${ONEOS_DE:-}
 [ -z "$DE" ] && [ -f /tmp/x400-de ] && DE=$(tr -d ' \r\n' < /tmp/x400-de)
 [ -z "$DE" ] && [ ! -x /usr/bin/kwin_wayland ] && [ -x /usr/bin/labwc ] && [ -d /usr/share/omarchy ] && DE=omarchy
 [ -z "$DE" ] && [ ! -x /usr/bin/kwin_wayland ] && [ -x /usr/bin/cosmic-session ] && DE=cosmic
@@ -64,8 +84,8 @@ DE=${X400_DE:-}
 LANG_DEF=C.UTF-8
 locale -a 2>/dev/null | grep -qi '^en_US\.utf-\?8$' && LANG_DEF=en_US.UTF-8
 export PATH=/usr/local/bin:/usr/bin:/bin TMPDIR=/tmp
-export SHELL=/bin/bash HOME=$UH USER=$U LOGNAME=$U XDG_RUNTIME_DIR=/run/user/$UIDN LANG=${X400_LANG:-$LANG_DEF} XDG_SESSION_TYPE=wayland
-export XKB_DEFAULT_LAYOUT=${X400_KBD_LAYOUT:-es}
+export SHELL=/bin/bash HOME=$UH USER=$U LOGNAME=$U XDG_RUNTIME_DIR=/run/user/$UIDN LANG=${ONEOS_LANG:-$LANG_DEF} XDG_SESSION_TYPE=wayland
+export XKB_DEFAULT_LAYOUT=${ONEOS_KBD_LAYOUT:-es}
 export XDG_DATA_DIRS=/usr/local/share:/usr/share XDG_CONFIG_DIRS=/etc/xdg QML_XHR_ALLOW_FILE_READ=1
 if [ "$DE" = omarchy ] && [ -x /usr/bin/labwc ] && { [ "${DISPLAY_BACKEND:-wlhost}" = drm ] || [ -x /tmp/wlhost ]; }; then
   export OMARCHY_PATH=/usr/share/omarchy OMARCHY_TOUCH_MODE=1
@@ -73,15 +93,15 @@ if [ "$DE" = omarchy ] && [ -x /usr/bin/labwc ] && { [ "${DISPLAY_BACKEND:-wlhos
   export QT_QPA_PLATFORM=wayland QT_QPA_PLATFORMTHEME=gtk3
   export QT_QUICK_FRAME_SYNCHRONOUS_HOVER_INTERVAL=-1
   export MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland,x11 _JAVA_AWT_WM_NONREPARENTING=1
-  [ "${X400_NO_LOCKSCREEN:-0}" = 0 ] && export OMARCHY_START_LOCKED=1
+  [ "${ONEOS_NO_LOCKSCREEN:-0}" = 0 ] && export OMARCHY_START_LOCKED=1
   unset KDE_FULL_SESSION KDE_SESSION_VERSION XDG_MENU_PREFIX QSG_NO_DEPTH_BUFFER QSG_NO_STENCIL_BUFFER
 elif [ "$DE" = cosmic ] && [ -x /usr/bin/cosmic-session ] && [ -x /tmp/wlhost ]; then
   export XDG_CURRENT_DESKTOP=COSMIC XDG_SESSION_DESKTOP=COSMIC
   export _JAVA_AWT_WM_NONREPARENTING=1 GDK_BACKEND=wayland,x11 MOZ_ENABLE_WAYLAND=1
   export QT_QPA_PLATFORM="wayland;xcb" QT_AUTO_SCREEN_SCALE_FACTOR=1 QT_ENABLE_HIGHDPI_SCALING=1
   export DCONF_PROFILE=/usr/share/dconf/profile/cosmic
-  export XCURSOR_THEME=${X400_CURSOR_THEME:-breeze_cursors} XCURSOR_SIZE=${X400_CURSOR_SIZE:-24}
-  export WGPU_BACKEND=${X400_WGPU_BACKEND:-vulkan}
+  export XCURSOR_THEME=${ONEOS_CURSOR_THEME:-breeze_cursors} XCURSOR_SIZE=${ONEOS_CURSOR_SIZE:-24}
+  export WGPU_BACKEND=${ONEOS_WGPU_BACKEND:-vulkan}
   unset KDE_FULL_SESSION KDE_SESSION_VERSION XDG_MENU_PREFIX
 else
   DE=kde
@@ -89,7 +109,7 @@ else
 fi
 
 # Auto-detect Virtio-GPU Venus Vulkan ICD (Arch uses virtio_icd.aarch64.json, Debian/Ubuntu use virtio_icd.json)
-VICD=${X400_VULKAN_ICD:-}
+VICD=${ONEOS_VULKAN_ICD:-}
 if [ -z "$VICD" ]; then
   for c in /usr/share/vulkan/icd.d/virtio_icd.aarch64.json /usr/share/vulkan/icd.d/virtio_icd.json; do
     [ -f "$c" ] && { VICD=$c; break; }
@@ -161,7 +181,7 @@ sw_env() {
 }
 
 GPU_USED=sw
-case "${X400_GPU:-auto}" in
+case "${ONEOS_GPU:-auto}" in
   sw) sw_env ;;
   turnip) turnip_env; GPU_USED=turnip ;;
   hybris) hybris_env; GPU_USED=hybris ;;
@@ -193,7 +213,7 @@ case "${X400_GPU:-auto}" in
     fi ;;
 esac
 
-echo "x400: desktop GPU = $GPU_USED (distro=${X400_DISTRO:-unknown}, icd=$VK_DRIVER_FILES)" > /tmp/gpu-choice.txt
+echo "oneos-linux: desktop GPU = $GPU_USED (distro=${ONEOS_DISTRO:-unknown}, icd=$VK_DRIVER_FILES)" > /tmp/gpu-choice.txt
 if [ "$GPU_USED" = zink ]; then
   as_user timeout 40 vulkaninfo > /tmp/vulkaninfo.log 2>&1
   { echo "== vulkan dma-buf extensions"; grep -o -E 'VK_(KHR_external_memory_fd|EXT_external_memory_dma_buf|EXT_queue_family_foreign|EXT_image_drm_format_modifier|KHR_external_semaphore_fd)' /tmp/vulkaninfo.log | sort -u; echo "== end"; } >> /tmp/gpu-choice.txt
@@ -201,7 +221,7 @@ fi
 cat /tmp/eglprobe.log >> /tmp/gpu-choice.txt 2>/dev/null || true
 
 export KWIN_COMPOSE=${KWIN_COMPOSE:-O2}
-if [ "${X400_QUICK:-gpu}" = software ] || [ "$GPU_USED" = sw ]; then export QT_QUICK_BACKEND=software; else unset QT_QUICK_BACKEND; fi
+if [ "${ONEOS_QUICK:-gpu}" = software ] || [ "$GPU_USED" = sw ]; then export QT_QUICK_BACKEND=software; else unset QT_QUICK_BACKEND; fi
 [ "$DE" = kde ] && export KDE_SESSION_VERSION=6 KDE_APPLICATIONS_AS_SCOPE=0
 
 # Auto-detect KDE libexec directory (Arch: /usr/lib, Debian/Ubuntu: /usr/lib/aarch64-linux-gnu/libexec or /usr/libexec)
@@ -232,7 +252,7 @@ fi
 
 # Real systemd --user inside delegated cgroup v2 namespace (enables COSMIC, portals, PipeWire/WirePlumber units)
 SD_USER=0
-if [ "${X400_SYSTEMD_USER:-1}" != 0 ] && [ "$U" != root ] && [ -x /usr/lib/systemd/systemd ] && [ -f /sys/fs/cgroup/cgroup.procs ]; then
+if [ "${ONEOS_SYSTEMD_USER:-1}" != 0 ] && [ "$U" != root ] && [ -x /usr/lib/systemd/systemd ] && [ -f /sys/fs/cgroup/cgroup.procs ]; then
   chown "$UIDN:$UIDN" /sys/fs/cgroup /sys/fs/cgroup/cgroup.procs /sys/fs/cgroup/cgroup.threads /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || true
   mkdir -p /run/systemd/system
   export DBUS_SESSION_BUS_ADDRESS=unix:path="$XDG_RUNTIME_DIR/bus"

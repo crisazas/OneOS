@@ -24,13 +24,13 @@ loop_ro() {
     [ "$(cat "/sys/dev/block/$(printf '%d:%d' "0x$1" "0x$2")/ro" 2>/dev/null)" = 1 ]
 }
 enable_dio() {
-    [ "${X400_LOOP_DIO:-1}" = 0 ] && return 0
+    [ "${ONEOS_LOOP_DIO:-${X400_LOOP_DIO:-1}}" = 0 ] && return 0
     [ -x "$LSTAGE/x400-loopdio" ] || return 0
     "$LSTAGE/x400-loopdio" "$1" 1 2>/dev/null && echo "Direct I/O enabled on $1" || true
 }
 mkdir -p "$ROOTFS" "$STAGE/data"
 PERSIST="$STAGE/persist.img"; LOWER="$STAGE/lower"; PMNT="$STAGE/persist"
-PERSIST_SIZE=${X400_PERSIST_SIZE:-8G}
+PERSIST_SIZE=${ONEOS_PERSIST_SIZE:-${X400_PERSIST_SIZE:-8G}}
 
 free_loop() {
     _fl=$($BB losetup -f) || return 1
@@ -72,7 +72,7 @@ attach_image() {
 
 if grep -q " $ROOTFS " /proc/mounts; then
     echo "Rootfs already mounted"
-elif [ "$(detect_img_fstype)" = "ext4" ] && { [ "${X400_DIRECT_RW:-0}" = 1 ] || [ -e "$LSTAGE/direct-rw" ]; }; then
+elif [ "$(detect_img_fstype)" = "ext4" ] && { [ "${ONEOS_DIRECT_RW:-${X400_DIRECT_RW:-0}}" = 1 ] || [ -e "$LSTAGE/direct-rw" ]; }; then
     # Direct RW ext4 mode: single loop with Direct I/O, zero overlayfs, zero copy-up, 2.3x faster metadata I/O.
     [ -x /data/adb/ksud ] && /data/adb/ksud sepolicy patch "allow kernel apex_data_file file { read write }" >/dev/null 2>&1 || true
     $BB losetup -a | grep "system.raw" | cut -d: -f1 | while IFS= read -r l; do
@@ -92,7 +92,7 @@ elif [ "$(detect_img_fstype)" = "ext4" ] && { [ "${X400_DIRECT_RW:-0}" = 1 ] || 
     echo "Direct RW ext4 mounted on $ROOTFS ($LOOP, no overlayfs, $(df -h "$ROOTFS" | tail -n 1 | tr -s ' ' | cut -d' ' -f4) free)"
 else
     PERSIST_ON=1
-    [ "${X400_PERSIST:-1}" = 0 ] && persist_off "X400_PERSIST=0"
+    [ "${ONEOS_PERSIST:-${X400_PERSIST:-1}}" = 0 ] && persist_off "ONEOS_PERSIST=0"
     if [ $PERSIST_ON = 1 ]; then
         mkdir -p "$LOWER" "$PMNT"
         DWANT=$(cat "$STAGE/rootfs.distro" 2>/dev/null); [ -n "$DWANT" ] || DWANT=ubuntu

@@ -16,9 +16,9 @@ class LinuxOptionsTest {
         assertEquals(ShareMode.RO, opts.shareMode)
         assertEquals(DesktopMode.PLASMA_MOBILE, opts.desktopMode)
         val env = opts.toUserEnv()
-        assertTrue(env.contains("X400_SHARE=ro\n"))
-        assertTrue(env.contains("X400_DE=kde\n"))
-        assertTrue(env.contains("X400_PLASMA_MOBILE=1\n"))
+        assertTrue(env.contains("ONEOS_SHARE=ro\n"))
+        assertTrue(env.contains("ONEOS_DE=kde\n"))
+        assertTrue(env.contains("ONEOS_PLASMA_MOBILE=1\n"))
     }
 
     @Test
@@ -42,13 +42,42 @@ class LinuxOptionsTest {
     }
 
     @Test
+    fun parsesLegacyX400KeysWithCanonicalPrecedence() {
+        val legacyOnly = LinuxOptions.fromEnvMap(
+            mapOf(
+                "X400_SHARE" to "rw",
+                "X400_DE" to "omarchy",
+                "X400_HZ" to "90",
+                "X400_GPU" to "hybris",
+                "X400_THERMAL_CAP" to "75",
+            ),
+        )
+        assertEquals(ShareMode.RW, legacyOnly.shareMode)
+        assertEquals(DesktopMode.OMARCHY, legacyOnly.desktopMode)
+        assertEquals(90, legacyOnly.refreshHz)
+        assertEquals(GpuMode.HYBRIS, legacyOnly.gpuMode)
+        assertEquals(75, legacyOnly.thermalCapC)
+
+        val mixed = LinuxOptions.fromEnvMap(
+            mapOf(
+                "X400_SHARE" to "rw",
+                "ONEOS_SHARE" to "ro",
+                "X400_HZ" to "60",
+                "ONEOS_HZ" to "120",
+            ),
+        )
+        assertEquals(ShareMode.RO, mixed.shareMode)
+        assertEquals(120, mixed.refreshHz)
+    }
+
+    @Test
     fun invalidValuesFallbackSafely() {
         val restored = LinuxOptions.fromEnvMap(
             mapOf(
-                "X400_SHARE" to "evil;rm -rf /",
-                "X400_HZ" to "999",
-                "X400_THERMAL_CAP" to "200",
-                "X400_GPU" to "unknown",
+                "ONEOS_SHARE" to "evil;rm -rf /",
+                "ONEOS_HZ" to "999",
+                "ONEOS_THERMAL_CAP" to "200",
+                "ONEOS_GPU" to "unknown",
             ),
         )
         assertEquals(ShareMode.RO, restored.shareMode)

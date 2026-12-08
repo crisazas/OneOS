@@ -46,18 +46,18 @@ validate_user_env_line() {
     val=${line#*=}
     [ "$key" != "$line" ] || die "expected KEY=VALUE: $line"
     case "$key" in
-        X400_SHARE)
-            case "$val" in ro|rw|0) ;; *) die "invalid X400_SHARE=$val" ;; esac ;;
-        X400_DE)
-            case "$val" in kde|omarchy|cosmic) ;; *) die "invalid X400_DE=$val" ;; esac ;;
-        X400_PLASMA_MOBILE)
-            case "$val" in 0|1) ;; *) die "invalid X400_PLASMA_MOBILE=$val" ;; esac ;;
-        X400_HZ)
-            case "$val" in 60|90|120) ;; *) die "invalid X400_HZ=$val" ;; esac ;;
-        X400_GPU)
-            case "$val" in auto|turnip|hybris|zink|sw) ;; *) die "invalid X400_GPU=$val" ;; esac ;;
-        X400_THERMAL_CAP)
-            case "$val" in 0|70|75|78|82|85) ;; *) die "invalid X400_THERMAL_CAP=$val" ;; esac ;;
+        ONEOS_SHARE|X400_SHARE)
+            case "$val" in ro|rw|0) ;; *) die "invalid $key=$val" ;; esac ;;
+        ONEOS_DE|X400_DE)
+            case "$val" in kde|omarchy|cosmic) ;; *) die "invalid $key=$val" ;; esac ;;
+        ONEOS_PLASMA_MOBILE|X400_PLASMA_MOBILE)
+            case "$val" in 0|1) ;; *) die "invalid $key=$val" ;; esac ;;
+        ONEOS_HZ|X400_HZ)
+            case "$val" in 60|90|120) ;; *) die "invalid $key=$val" ;; esac ;;
+        ONEOS_GPU|X400_GPU)
+            case "$val" in auto|turnip|hybris|zink|sw) ;; *) die "invalid $key=$val" ;; esac ;;
+        ONEOS_THERMAL_CAP|X400_THERMAL_CAP)
+            case "$val" in 0|70|75|78|82|85) ;; *) die "invalid $key=$val" ;; esac ;;
         ONEOS_LOCKSCREEN)
             case "$val" in 0|1) ;; *) die "invalid ONEOS_LOCKSCREEN=$val" ;; esac ;;
         *)
@@ -80,6 +80,7 @@ case "$cmd" in
             gpu_backend=$(sed -n 's/^GPU_BACKEND=//p' "$LSTAGE/device.env" | cut -d'#' -f1 | tr -d ' "' | head -n 1)
         fi
         distro=$(cat "$STAGE/rootfs.distro" 2>/dev/null | tr -d '\r\n' || true)
+        [ -n "$distro" ] || distro=$(sed -n 's/^ONEOS_DISTRO=//p' "$LSTAGE/distro.env" 2>/dev/null | head -n 1 || true)
         [ -n "$distro" ] || distro=$(sed -n 's/^X400_DISTRO=//p' "$LSTAGE/distro.env" 2>/dev/null | head -n 1 || true)
         img_exists=0
         img_bytes=0
@@ -189,18 +190,18 @@ case "$cmd" in
         printf '%s\n' "$got_sha" > "$STAGE/rootfs.id"
         printf '%s\n' "$distro" > "$STAGE/rootfs.distro"
         chmod 644 "$STAGE/rootfs.id" "$STAGE/rootfs.distro"
-        # Update distro.env if missing or switching distros
+        # Update distro.env if missing or switching distros (canonical ONEOS_* keys)
         case "$distro" in
             plasma-mobile)
-                printf 'X400_DISTRO=plasma-mobile\nX400_DE=kde\nX400_PLASMA_MOBILE=1\nX400_LIBDIR=/usr/lib\nX400_MAXFR=120\nX400_NEED_SYNCFD_SHIM=0\n' > "$LSTAGE/distro.env" ;;
+                printf 'ONEOS_DISTRO=plasma-mobile\nONEOS_DE=kde\nONEOS_PLASMA_MOBILE=1\nONEOS_LIBDIR=/usr/lib\nONEOS_MAXFR=120\nONEOS_NEED_SYNCFD_SHIM=0\n' > "$LSTAGE/distro.env" ;;
             omarchy)
-                printf 'X400_DISTRO=omarchy\nX400_DE=omarchy\nX400_LIBDIR=/usr/lib\nX400_MAXFR=90\nX400_NEED_SYNCFD_SHIM=0\n' > "$LSTAGE/distro.env" ;;
+                printf 'ONEOS_DISTRO=omarchy\nONEOS_DE=omarchy\nONEOS_LIBDIR=/usr/lib\nONEOS_MAXFR=90\nONEOS_NEED_SYNCFD_SHIM=0\n' > "$LSTAGE/distro.env" ;;
             arch)
-                printf 'X400_DISTRO=arch\nX400_LIBDIR=/usr/lib\nX400_VULKAN_ICD=/usr/share/vulkan/icd.d/virtio_icd.aarch64.json\nX400_MAXFR=90\nX400_NEED_SYNCFD_SHIM=0\n' > "$LSTAGE/distro.env" ;;
+                printf 'ONEOS_DISTRO=arch\nONEOS_LIBDIR=/usr/lib\nONEOS_VULKAN_ICD=/usr/share/vulkan/icd.d/virtio_icd.aarch64.json\nONEOS_MAXFR=90\nONEOS_NEED_SYNCFD_SHIM=0\n' > "$LSTAGE/distro.env" ;;
             debian)
-                printf 'X400_DISTRO=debian\nX400_LIBDIR=/usr/lib/aarch64-linux-gnu\nX400_VULKAN_ICD=/usr/share/vulkan/icd.d/virtio_icd.json\nX400_MAXFR=range\nX400_NEED_SYNCFD_SHIM=1\n' > "$LSTAGE/distro.env" ;;
+                printf 'ONEOS_DISTRO=debian\nONEOS_LIBDIR=/usr/lib/aarch64-linux-gnu\nONEOS_VULKAN_ICD=/usr/share/vulkan/icd.d/virtio_icd.json\nONEOS_MAXFR=range\nONEOS_NEED_SYNCFD_SHIM=1\n' > "$LSTAGE/distro.env" ;;
             ubuntu)
-                printf 'X400_DISTRO=ubuntu\nX400_LIBDIR=/usr/lib/aarch64-linux-gnu\nX400_VULKAN_ICD=/usr/share/vulkan/icd.d/virtio_icd.json\nX400_MAXFR=zero\nX400_NEED_SYNCFD_SHIM=1\n' > "$LSTAGE/distro.env" ;;
+                printf 'ONEOS_DISTRO=ubuntu\nONEOS_LIBDIR=/usr/lib/aarch64-linux-gnu\nONEOS_VULKAN_ICD=/usr/share/vulkan/icd.d/virtio_icd.json\nONEOS_MAXFR=zero\nONEOS_NEED_SYNCFD_SHIM=1\n' > "$LSTAGE/distro.env" ;;
         esac
         chmod 644 "$LSTAGE/distro.env"
         echo "OK:$fstype:$got_sha"

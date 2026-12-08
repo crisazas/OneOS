@@ -12,22 +12,33 @@ for c in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/bus
 done
 [ -n "$BB" ] || { echo "[oneos-linux] FATAL: no busybox. Not starting the guest."; exit 1; }
 say() { echo "[${DEVICE_ID:-linux}] $(date +%T) $*"; }
-_CALLER_SHARE=${X400_SHARE:-}
-_CALLER_DE=${X400_DE:-}
-_CALLER_HZ=${X400_HZ:-}
-_CALLER_GPU=${X400_GPU:-}
-_CALLER_TCAP=${X400_THERMAL_CAP:-}
+_CALLER_SHARE=${ONEOS_SHARE:-${X400_SHARE:-}}
+_CALLER_DE=${ONEOS_DE:-${X400_DE:-}}
+_CALLER_PM=${ONEOS_PLASMA_MOBILE:-${X400_PLASMA_MOBILE:-}}
+_CALLER_HZ=${ONEOS_HZ:-${X400_HZ:-}}
+_CALLER_GPU=${ONEOS_GPU:-${X400_GPU:-}}
+_CALLER_TCAP=${ONEOS_THERMAL_CAP:-${X400_THERMAL_CAP:-}}
 _CALLER_LOCK=${ONEOS_LOCKSCREEN:-}
 [ -f "$LSTAGE/device.env" ] && . "$LSTAGE/device.env"
 [ -f "$LSTAGE/distro.env" ] && . "$LSTAGE/distro.env"
 [ -f "$LSTAGE/user.env" ]   && . "$LSTAGE/user.env"
-[ -n "$_CALLER_SHARE" ] && X400_SHARE=$_CALLER_SHARE
-[ -n "$_CALLER_DE" ]    && X400_DE=$_CALLER_DE
-[ -n "$_CALLER_HZ" ]    && X400_HZ=$_CALLER_HZ
-[ -n "$_CALLER_GPU" ]   && X400_GPU=$_CALLER_GPU
-[ -n "$_CALLER_TCAP" ]  && X400_THERMAL_CAP=$_CALLER_TCAP
+# Canonical ONEOS_* variables with backward-compatible fallback to legacy X400_* keys
+ONEOS_DISTRO=${ONEOS_DISTRO:-${X400_DISTRO:-unknown}}
+ONEOS_SHARE=${ONEOS_SHARE:-${X400_SHARE:-}}
+ONEOS_DE=${ONEOS_DE:-${X400_DE:-}}
+ONEOS_PLASMA_MOBILE=${ONEOS_PLASMA_MOBILE:-${X400_PLASMA_MOBILE:-}}
+ONEOS_HZ=${ONEOS_HZ:-${X400_HZ:-}}
+ONEOS_GPU=${ONEOS_GPU:-${X400_GPU:-}}
+ONEOS_THERMAL_CAP=${ONEOS_THERMAL_CAP:-${X400_THERMAL_CAP:-}}
+ONEOS_LIBDIR=${ONEOS_LIBDIR:-${X400_LIBDIR:-}}
+[ -n "$_CALLER_SHARE" ] && ONEOS_SHARE=$_CALLER_SHARE
+[ -n "$_CALLER_DE" ]    && ONEOS_DE=$_CALLER_DE
+[ -n "$_CALLER_PM" ]    && ONEOS_PLASMA_MOBILE=$_CALLER_PM
+[ -n "$_CALLER_HZ" ]    && ONEOS_HZ=$_CALLER_HZ
+[ -n "$_CALLER_GPU" ]   && ONEOS_GPU=$_CALLER_GPU
+[ -n "$_CALLER_TCAP" ]  && ONEOS_THERMAL_CAP=$_CALLER_TCAP
 [ -n "$_CALLER_LOCK" ]  && ONEOS_LOCKSCREEN=$_CALLER_LOCK
-say "Linux guest (${X400_DISTRO:-unknown} on ${DEVICE_ID:-x400}) starting in mount namespace $(readlink /proc/$$/ns/mnt)"
+say "Linux guest ($ONEOS_DISTRO on ${DEVICE_ID:-x400}) starting in mount namespace $(readlink /proc/$$/ns/mnt)"
 
 # Track background helper PIDs and host state so abnormal exits clean up mounts, sysctl & /dev perms cleanly
 THERMAL_PID=""
@@ -117,7 +128,7 @@ $BB mount -t proc proc "$R/proc"
 $BB mount -t sysfs sysfs "$R/sys"
 # Delegated cgroup v2 subtree for guest systemd --user (isolated from Android's /sys/fs/cgroup)
 X400_CG=/sys/fs/cgroup/x400-user
-if [ "${X400_SYSTEMD_USER:-1}" != 0 ] && [ -f /sys/fs/cgroup/cgroup.procs ]; then
+if [ "${ONEOS_SYSTEMD_USER:-${X400_SYSTEMD_USER:-1}}" != 0 ] && [ -f /sys/fs/cgroup/cgroup.procs ]; then
     mkdir -p "$X400_CG" "$R/sys/fs/cgroup" 2>/dev/null
     $BB mount --bind "$X400_CG" "$R/sys/fs/cgroup" && say "delegated cgroup v2 bound at /sys/fs/cgroup"
 fi
@@ -126,17 +137,25 @@ mkdir -p "$R/tmp/fb"; $BB mount --bind "$D/fb" "$R/tmp/fb"
 
 # Pass host-side flags into the clean chroot environment via /tmp markers
 [ -e "$LSTAGE/kwin-perf" ] && : > "$R/tmp/x400-kwin-perf"
-{ [ -e "$LSTAGE/kwin-gdb" ] || [ "${X400_KWIN_GDB:-0}" = 1 ]; } && : > "$R/tmp/x400-kwin-gdb"
-{ [ -e "$LSTAGE/debug" ] || [ "${X400_DEBUG:-0}" = 1 ]; } && : > "$R/tmp/x400-debug"
-{ [ -e "$LSTAGE/eds" ] || [ "${X400_NO_EDS:-1}" = 0 ]; } && : > "$R/tmp/x400-eds"
-[ "${X400_PEN_TABLET:-${HAS_PEN:-1}}" != 0 ] && [ ! -e "$LSTAGE/no-pen-tablet" ] && : > "$R/tmp/x400-pen-tablet"
-{ [ -e "$LSTAGE/plasma-mobile" ] || [ "${X400_PLASMA_MOBILE:-0}" = 1 ]; } && : > "$R/tmp/x400-plasma-mobile"
-DE_WANT=${X400_DE:-}
+{ [ -e "$LSTAGE/kwin-gdb" ] || [ "${ONEOS_KWIN_GDB:-${X400_KWIN_GDB:-0}}" = 1 ]; } && : > "$R/tmp/x400-kwin-gdb"
+{ [ -e "$LSTAGE/debug" ] || [ "${ONEOS_DEBUG:-${X400_DEBUG:-0}}" = 1 ]; } && : > "$R/tmp/x400-debug"
+{ [ -e "$LSTAGE/eds" ] || [ "${ONEOS_NO_EDS:-${X400_NO_EDS:-1}}" = 0 ]; } && : > "$R/tmp/x400-eds"
+[ "${ONEOS_PEN_TABLET:-${X400_PEN_TABLET:-${HAS_PEN:-1}}}" != 0 ] && [ ! -e "$LSTAGE/no-pen-tablet" ] && : > "$R/tmp/x400-pen-tablet"
+{ [ -e "$LSTAGE/plasma-mobile" ] || [ "${ONEOS_PLASMA_MOBILE:-0}" = 1 ]; } && : > "$R/tmp/x400-plasma-mobile"
+DE_WANT=${ONEOS_DE:-}
 [ -z "$DE_WANT" ] && [ -f "$LSTAGE/de" ] && DE_WANT=$(tr -d ' \r\n' < "$LSTAGE/de")
 [ -n "$DE_WANT" ] && printf '%s\n' "$DE_WANT" > "$R/tmp/x400-de"
 [ -f "$LSTAGE/device.env" ] && cp "$LSTAGE/device.env" "$R/tmp/linux-device.env"
 [ -f "$LSTAGE/distro.env" ] && cp "$LSTAGE/distro.env" "$R/tmp/x400-distro.env"
 [ -f "$LSTAGE/user.env" ]   && cp "$LSTAGE/user.env"   "$R/tmp/oneos-user.env"
+# Forward explicit caller overrides into the chroot so CLI env wins over user.env inside session-inner.sh
+{
+    [ -n "$_CALLER_DE" ]   && printf 'ONEOS_DE=%s\n' "$ONEOS_DE"
+    [ -n "$_CALLER_PM" ]   && printf 'ONEOS_PLASMA_MOBILE=%s\n' "$ONEOS_PLASMA_MOBILE"
+    [ -n "$_CALLER_HZ" ]   && printf 'ONEOS_HZ=%s\n' "$ONEOS_HZ"
+    [ -n "$_CALLER_GPU" ]  && printf 'ONEOS_GPU=%s\n' "$ONEOS_GPU"
+    [ -n "$_CALLER_LOCK" ] && printf 'ONEOS_LOCKSCREEN=%s\n' "$ONEOS_LOCKSCREEN"
+} >> "$R/tmp/oneos-user.env" 2>/dev/null || true
 
 # Bind optional Mesa 25 sidecar (Ubuntu) or x400 Vulkan layer + optional syncfd shim (Debian/Arch)
 if [ -d "$LSTAGE/mesa25" ]; then
@@ -154,7 +173,7 @@ fi
 
 # Native Mesa Turnip KGSL stack (Qualcomm Adreno, pure Linux /dev/kgsl-3d0, zero Bionic/hybris)
 USE_TURNIP=0
-if [ "${X400_GPU:-auto}" != zink ] && [ "${X400_GPU:-auto}" != sw ] && [ "${GPU_BACKEND:-}" = turnip ] && [ -f "$LSTAGE/turnip/lib/libvulkan_freedreno.so" ]; then
+if [ "${ONEOS_GPU:-auto}" != zink ] && [ "${ONEOS_GPU:-auto}" != sw ] && [ "${GPU_BACKEND:-}" = turnip ] && [ -f "$LSTAGE/turnip/lib/libvulkan_freedreno.so" ]; then
     mkdir -p "$R/opt/turnip"
     $BB mount --bind "$LSTAGE/turnip" "$R/opt/turnip"
     : > "$R/tmp/linux-turnip"
@@ -164,7 +183,7 @@ fi
 
 # Native libhybris GPU stack (runs in our already-private mount namespace after --make-rprivate /)
 USE_HYBRIS=0
-if [ "$USE_TURNIP" = 0 ] && [ "${X400_GPU:-auto}" != zink ] && [ "${X400_GPU:-auto}" != sw ] && [ -f "$LSTAGE/hybris/lib/libEGL_libhybris.so.0" ]; then
+if [ "$USE_TURNIP" = 0 ] && [ "${ONEOS_GPU:-auto}" != zink ] && [ "${ONEOS_GPU:-auto}" != sw ] && [ -f "$LSTAGE/hybris/lib/libEGL_libhybris.so.0" ]; then
     for d in system vendor apex odm; do
         [ -d "/$d" ] || continue
         mkdir -p "$R/$d"
@@ -199,7 +218,7 @@ XW
 fi
 
 # Auto-detect library directory (/usr/lib on Arch, /usr/lib/aarch64-linux-gnu on Debian/Ubuntu)
-LIBDIR=${X400_LIBDIR:-}
+LIBDIR=${ONEOS_LIBDIR:-}
 if [ -z "$LIBDIR" ]; then
     if [ -d "$R/usr/lib/aarch64-linux-gnu" ]; then LIBDIR=/usr/lib/aarch64-linux-gnu; else LIBDIR=/usr/lib; fi
 fi
@@ -284,18 +303,18 @@ for g in "$LSTAGE"/groups/*/; do
     [ -f "$g/host.sh" ] && { sh "$g/host.sh" > "$D/logs/group-$gn.log" 2>&1 & say "group $gn host.sh started ($!)"; }
 done
 
-# Shared One UI storage at /mnt/oneui (read-only by default; pass X400_SHARE=rw for read-write or 0 to disable)
-SHARE_MODE=${X400_SHARE:-ro}
+# Shared One UI storage at /mnt/oneui (read-only by default; pass ONEOS_SHARE=rw for read-write or 0 to disable)
+SHARE_MODE=${ONEOS_SHARE:-ro}
 case "$SHARE_MODE" in
-    0) say "One UI's storage: not shared (X400_SHARE=0)" ;;
+    0) say "One UI's storage: not shared (ONEOS_SHARE=0)" ;;
     *)
         SHR=/mnt/pass_through/0/emulated/0
         if [ -d "$SHR/" ] && mkdir -p "$R/mnt/oneui" && $BB mount --bind "$SHR" "$R/mnt/oneui" && $BB mount --make-private "$R/mnt/oneui"; then
             if [ "$SHARE_MODE" = rw ]; then
-                say "One UI's storage at /mnt/oneui, READ AND WRITE (explicit X400_SHARE=rw)"
+                say "One UI's storage at /mnt/oneui, READ AND WRITE (explicit ONEOS_SHARE=rw)"
             else
                 if $BB mount -o remount,bind,ro "$R/mnt/oneui" "$R/mnt/oneui"; then
-                    say "One UI's storage at /mnt/oneui, read only (pass X400_SHARE=rw for read-write)"
+                    say "One UI's storage at /mnt/oneui, read only (pass ONEOS_SHARE=rw for read-write)"
                 else
                     say "WARNING: could not make /mnt/oneui read only; unmounting to protect One UI storage"
                     $BB umount -l "$R/mnt/oneui" 2>/dev/null || true
@@ -364,7 +383,7 @@ fi
 
 # Venus server (host side) — only needed when NOT using native Turnip or libhybris
 if [ "$USE_TURNIP" = 0 ] && [ "$USE_HYBRIS" = 0 ]; then
-    VKR_DMA_HEAP_NODE=${X400_DMA_HEAP:-/dev/dma_heap/system-uncached} VKR_TRACE=${X400_VKR_TRACE:-} ANDROID_EMU_VK_LOADER_PATH=/system/lib64/libvulkan.so VIRGL_LOG_LEVEL=info \
+    VKR_DMA_HEAP_NODE=${ONEOS_DMA_HEAP:-${X400_DMA_HEAP:-/dev/dma_heap/system-uncached}} VKR_TRACE=${ONEOS_VKR_TRACE:-${X400_VKR_TRACE:-}} ANDROID_EMU_VK_LOADER_PATH=/system/lib64/libvulkan.so VIRGL_LOG_LEVEL=info \
         "$LSTAGE/x400vt" --venus --no-fork --multi-clients --socket-path="$R/tmp/.virgl_test" > "$D/logs/venus.log" 2>&1 &
     say "Venus server $!"
     sleep 1
@@ -373,7 +392,7 @@ else
 fi
 
 # Tune VM for 6 GB Linux desktop (reduce aggressive Android zram swap=130 and keep hot dentries/inodes in RAM)
-if [ "${X400_VM_TUNE:-1}" != 0 ]; then
+if [ "${ONEOS_VM_TUNE:-${X400_VM_TUNE:-1}}" != 0 ]; then
     OLD_SWAP=$(cat /proc/sys/vm/swappiness 2>/dev/null || echo "")
     OLD_VFS=$(cat /proc/sys/vm/vfs_cache_pressure 2>/dev/null || echo "")
     [ -w /proc/sys/vm/swappiness ] && echo 60 > /proc/sys/vm/swappiness 2>/dev/null
@@ -408,7 +427,7 @@ fi
 
 # Lift One UI's leftover CPU frequency cap
 BIG_POLICY="${CPU_BIG_POLICY:-policy4}"
-if [ "${X400_CPU_FULL:-1}" != 0 ]; then
+if [ "${ONEOS_CPU_FULL:-${X400_CPU_FULL:-1}}" != 0 ]; then
     CFL=/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit
     old=$(cat $CFL 2>/dev/null)
     [ -n "$old" ] && [ "$old" != -1 ] && echo "$old" > "$STAGE/cpufreq_max_limit.released"
@@ -417,8 +436,8 @@ if [ "${X400_CPU_FULL:-1}" != 0 ]; then
     say "CPU ceiling lifted: cpufreq_max_limit $old -> $(cat $CFL 2>/dev/null), big cluster ($BIG_POLICY) $(cat /sys/devices/system/cpu/cpufreq/$BIG_POLICY/scaling_max_freq 2>/dev/null) kHz"
 fi
 
-# Lightweight safety thermal guard (optional, default from device.env or 78 C on BIG cluster; X400_THERMAL_CAP=0 disables)
-TCAP=${X400_THERMAL_CAP:-${THERMAL_CAP_C:-78}}
+# Lightweight safety thermal guard (optional, default from device.env or 78 C on BIG cluster; ONEOS_THERMAL_CAP=0 disables)
+TCAP=${ONEOS_THERMAL_CAP:-${THERMAL_CAP_C:-78}}
 if [ "$TCAP" != 0 ] && [ -w "/sys/devices/system/cpu/cpufreq/$BIG_POLICY/scaling_max_freq" ]; then
     (
         BIG_Z=""
@@ -446,7 +465,7 @@ if [ "$TCAP" != 0 ] && [ -w "/sys/devices/system/cpu/cpufreq/$BIG_POLICY/scaling
 fi
 
 rm -f "$D/fb/fb.bin" "$R/tmp/linux-drm-ready"
-if [ "${X400_SYSTEMD_USER:-1}" != 0 ] && [ -f "$X400_CG/cgroup.procs" ] && [ -x "$R/usr/bin/unshare" ]; then
+if [ "${ONEOS_SYSTEMD_USER:-${X400_SYSTEMD_USER:-1}}" != 0 ] && [ -f "$X400_CG/cgroup.procs" ] && [ -x "$R/usr/bin/unshare" ]; then
     (
         # Write 0 (current process) — in POSIX sh $$ inside (...) is the parent PID!
         echo 0 > "$X400_CG/cgroup.procs" 2>/dev/null || true

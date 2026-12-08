@@ -45,11 +45,19 @@ for h in OneOSBootStatus.dex oneos_boot_icon.png zygote_exec OneOSEdmStub.dex on
     check "switcher/assets/$h exists" test -f "$ROOT/switcher/assets/$h"
 done
 
-echo "== [2/4] Security default checks"
-check "guest_start.sh defaults X400_SHARE to ro" \
-    grep -q 'SHARE_MODE=\${X400_SHARE:-ro}' "$ROOT/linux/common/guest_start.sh"
+echo "== [2/4] Security default & ONEOS_* / X400_* compat checks"
+check "guest_start.sh defaults ONEOS_SHARE to ro" \
+    grep -q 'SHARE_MODE=\${ONEOS_SHARE:-ro}' "$ROOT/linux/common/guest_start.sh"
+check "guest_start.sh preserves legacy X400_SHARE fallback" \
+    grep -q 'ONEOS_SHARE=\${ONEOS_SHARE:-\${X400_SHARE:-}}' "$ROOT/linux/common/guest_start.sh"
 check "guest_start.sh loads optional user.env" \
     grep -q 'LSTAGE/user\.env' "$ROOT/linux/common/guest_start.sh"
+check "guest_start.sh saves and restores device node permissions" \
+    grep -q 'restore_dev_nodes' "$ROOT/linux/common/guest_start.sh"
+check "deploy.sh does not hardcode KSU busybox" \
+    sh -c "! grep -q '/data/adb/ksu/bin/busybox tar' '$ROOT/linux/common/deploy.sh'"
+check "build-host-bins.sh exists and passes sh -n" \
+    sh -n "$ROOT/linux/common/build-host-bins.sh"
 check "app-linux root helper passes sh -n" \
     sh -n "$ROOT/app-linux/app/src/main/assets/root/oneos_linux_root.sh"
 check "debian guest_start.sh defaults X400_SHARE to ro" \
