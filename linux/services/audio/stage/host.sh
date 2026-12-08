@@ -19,6 +19,7 @@ LOG=$STAGE/logs
 [ -f "$STAGE/linux/device.env" ] && . "$STAGE/linux/device.env"
 IDX=${X400_STREAM_INDEX:-${AUDIO_STREAM_INDEX:-5}}
 LOWLAT=${X400_AUDIO_LOW_LATENCY:-${AUDIO_LOW_LATENCY:-0}}
+DOLBY=${X400_DOLBY:-${AUDIO_DOLBY:-off}}
 mkdir -p "$LOG" 2>/dev/null
 say() { echo "$(date +%T) host.sh: $*"; }
 
@@ -66,7 +67,7 @@ sockdir() {
 start_audiod() {
     pidof x400-audiod >/dev/null && return
     d=$(sockdir); [ -n "$d" ] || { say "no writable guest /tmp yet"; return; }
-    X400_STREAM_INDEX=$IDX X400_AUDIO_LOW_LATENCY=$LOWLAT nice -n -10 "$G/x400-audiod" --dir "$d" --log "$LOG/x400-audiod.log" >/dev/null 2>&1 &
+    X400_STREAM_INDEX=$IDX X400_AUDIO_LOW_LATENCY=$LOWLAT X400_DOLBY=$DOLBY nice -n -10 "$G/x400-audiod" --dir "$d" --log "$LOG/x400-audiod.log" >/dev/null 2>&1 &
     say "x400-audiod started ($!), log $LOG/x400-audiod.log"
 }
 

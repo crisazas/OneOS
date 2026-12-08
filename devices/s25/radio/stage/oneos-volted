@@ -18,6 +18,7 @@ import argparse
 import base64
 import ctypes
 import hashlib
+import ipaddress
 import json
 import os
 import random
@@ -346,6 +347,7 @@ class RtpSession:
         self.last_rx_ts = 0
         self.last_rx_t = 0.0
         self.last_stat_t = time.monotonic()
+        self.was_sink_muted = False
 
     def update(self, remote_ip: str, remote_port: int, codec: str, pt: int, octet_align: bool, dtmf_pt: int):
         changed = (remote_ip, remote_port) != self.remote or codec != self.codec or pt != self.pt or octet_align != self.octet_align
@@ -373,8 +375,41 @@ class RtpSession:
         env["XDG_RUNTIME_DIR"] = "/run/user/12000"
         return env
 
+    def _ensure_call_sink_unmuted(self):
+        try:
+            r = subprocess.run(
+                ["setpriv", "--reuid=12000", "--regid=12000", "--init-groups",
+                 "wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+                capture_output=True, text=True, timeout=1.5, env=self._pw_env(),
+            )
+            if "[MUTED]" in (r.stdout or ""):
+                self.was_sink_muted = True
+                subprocess.run(
+                    ["setpriv", "--reuid=12000", "--regid=12000", "--init-groups",
+                     "wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, env=self._pw_env(),
+                )
+                vlog("RTP: temporarily unmuted @DEFAULT_AUDIO_SINK@ for active voice call")
+        except Exception:
+            pass
+
+    def _restore_sink_mute(self):
+        if not self.was_sink_muted:
+            return
+        self.was_sink_muted = False
+        try:
+            subprocess.run(
+                ["setpriv", "--reuid=12000", "--regid=12000", "--init-groups",
+                 "wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, env=self._pw_env(),
+            )
+            vlog("RTP: restored @DEFAULT_AUDIO_SINK@ mute state after call")
+        except Exception:
+            pass
+
     def start(self, send_tx: bool = True):
         if self.rx_thread is None:
+            self._ensure_call_sink_unmuted()
             try:
                 # 120ms latency cleanly exceeds x400-audiod's 46.67ms hardware burst (2240 @ 48kHz)
                 self.pw_play = subprocess.Popen(
@@ -675,6 +710,7 @@ class RtpSession:
         if self.amr:
             self.amr.close()
             self.amr = None
+        self._restore_sink_mute()
 
 
 # ---- Main VoLTE IMS SIP Engine ----
@@ -816,6 +852,8 @@ class VolteDaemon:
         self.reg_cseq = 1
         self.reg_expires = 3600
         self.next_rereg = 0.0
+        self.rereg_pending = 0
+        self.force_pdn_reset = False
         self.last_auth_hdr = ""
         self.xfrm_entries = []  # (src, dst, spi, sel, dir) owned by this slot
 
@@ -898,6 +936,43 @@ class VolteDaemon:
                 except Exception:
                     pass
         self.sock_c = self.sock_s = None
+
+    def _ims_addr_present(self) -> bool:
+        if not self.ifname or not self.local_ip:
+            return False
+        try:
+            with open(f"/sys/class/net/{self.ifname}/flags") as f:
+                if (int(f.read().strip(), 16) & 0x1) == 0:
+                    return False
+        except OSError:
+            return False
+        try:
+            want_hex = ipaddress.IPv6Address(self.local_ip).packed.hex()
+            with open("/proc/net/if_inet6") as f:
+                for ln in f:
+                    parts = ln.split()
+                    if len(parts) >= 6 and parts[5] == self.ifname and parts[0].lower() == want_hex:
+                        return True
+            return False
+        except OSError:
+            return True
+
+    def _invalidate_registration(self, reason: str, teardown_pdn: bool = False):
+        was_reg = self.registered
+        self.registered = False
+        self.rereg_pending = 0
+        if was_reg:
+            vlog(f"slot{self.slot+1} VoLTE link lost ({reason}) -> re-registering")
+        if self.call:
+            self._teardown_call()
+        self._close_sip_sockets()
+        self._clear_xfrm()
+        if self.local_ip:
+            run_cmd(f"ip -6 rule del from {self.local_ip}/128 table {self.rt_table} 2>/dev/null || true")
+        if teardown_pdn:
+            self.force_pdn_reset = True
+        if was_reg:
+            self.push_state_event()
 
     def _setup_ims_net(self, ims: dict) -> bool:
         self.ifname = ims.get("ifname", "")
@@ -1016,6 +1091,11 @@ class VolteDaemon:
         return "", {}, ""
 
     def register_ims(self) -> bool:
+        if self.force_pdn_reset:
+            self.force_pdn_reset = False
+            vlog(f"slot{self.slot+1} resetting stale IMS PDN (IMS_DOWN -> IMS_UP)...")
+            self.ril_cmd(f"IMS_DOWN {self.slot}", timeout=6.0)
+            time.sleep(0.5)
         st = self.ril_cmd(f"IMS_STATUS {self.slot}")
         ims = st.get("ims", {})
         if not ims.get("active") or not ims.get("pcscf"):
@@ -1045,20 +1125,29 @@ class VolteDaemon:
         )
 
         # Bind UDP6 sockets on port_c and port_s
-        self.sock_s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
-        self.sock_s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock_s.bind((self.local_ip, self.port_s))
+        try:
+            self.sock_s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            self.sock_s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.sock_s.bind((self.local_ip, self.port_s))
 
-        self.sock_c = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
-        self.sock_c.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock_c.bind((self.local_ip, self.port_c))
+            self.sock_c = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            self.sock_c.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.sock_c.bind((self.local_ip, self.port_c))
 
-        auth1 = f'Digest username="{self.impi}", realm="{self.domain}", nonce="", uri="sip:{self.domain}", response="", algorithm=AKAv1-MD5'
-        reg1 = self._build_register(self.port_s, self.reg_cseq, auth1)
-        vlog(f"sending REGISTER #1 -> [{self.pcscf}]:5060")
-        first1, hdrs1, _ = self._send_and_recv(self.sock_s, (self.pcscf, 5060), reg1, timeout=6.0)
+            auth1 = f'Digest username="{self.impi}", realm="{self.domain}", nonce="", uri="sip:{self.domain}", response="", algorithm=AKAv1-MD5'
+            reg1 = self._build_register(self.port_s, self.reg_cseq, auth1)
+            vlog(f"sending REGISTER #1 -> [{self.pcscf}]:5060")
+            first1, hdrs1, _ = self._send_and_recv(self.sock_s, (self.pcscf, 5060), reg1, timeout=6.0)
+        except OSError as e:
+            vlog(f"slot{self.slot+1} REGISTER #1 socket error: {e}")
+            self._close_sip_sockets()
+            self.force_pdn_reset = True
+            return False
         if "401" not in first1:
             vlog(f"REGISTER #1 unexpected: {first1 or 'timeout'}")
+            self._close_sip_sockets()
+            if not first1:
+                self.force_pdn_reset = True
             return False
 
         # Handle up to 2 auth attempts (in case of 0xDC SQN resync -> AUTS)
@@ -1088,7 +1177,13 @@ class VolteDaemon:
                     f'algorithm={wa.get("algorithm", "AKAv1-MD5")}, auts="{auts_b64}"'
                 )
                 reg_rs = self._build_register(self.port_s, self.reg_cseq, resync_auth)
-                first1, hdrs1, _ = self._send_and_recv(self.sock_s, (self.pcscf, 5060), reg_rs, timeout=6.0)
+                try:
+                    first1, hdrs1, _ = self._send_and_recv(self.sock_s, (self.pcscf, 5060), reg_rs, timeout=6.0)
+                except OSError as e:
+                    vlog(f"slot{self.slot+1} AUTS resync socket error: {e}")
+                    self._close_sip_sockets()
+                    self.force_pdn_reset = True
+                    return False
                 if "401" not in first1:
                     vlog(f"AUTS resync failed: {first1}")
                     return False
@@ -1125,9 +1220,17 @@ class VolteDaemon:
             self.reg_cseq += 1
             reg2 = self._build_register(self.port_c, self.reg_cseq, auth2, sec_verify=self.sec_verify)
             vlog(f"sending protected REGISTER #2 -> [{self.pcscf}]:{self.s_port_s}")
-            first2, hdrs2, _ = self._send_and_recv(self.sock_c, (self.pcscf, self.s_port_s), reg2, timeout=6.0)
+            try:
+                first2, hdrs2, _ = self._send_and_recv(self.sock_c, (self.pcscf, self.s_port_s), reg2, timeout=6.0)
+            except OSError as e:
+                vlog(f"slot{self.slot+1} REGISTER #2 socket error: {e}")
+                self._close_sip_sockets()
+                self._clear_xfrm()
+                self.force_pdn_reset = True
+                return False
             if "200" in first2:
                 self.registered = True
+                self.rereg_pending = 0
                 # Extract P-Associated-URI & Service-Route
                 pau = ", ".join(hdrs2.get("p-associated-uri", []))
                 uris = re.findall(r"<([^>]+)>", pau)
@@ -1207,17 +1310,35 @@ class VolteDaemon:
         rs.bind((self.local_ip, 0))
         return rs, rs.getsockname()[1]
 
-    def _send_sip(self, msg: str):
-        if self.sock_c:
+    def _send_sip(self, msg: str) -> bool:
+        if not self.sock_c:
+            return False
+        try:
             self.sock_c.sendto(msg.encode(), (self.pcscf, self.s_port_s))
+            return True
+        except OSError as e:
+            self._invalidate_registration(f"SIP sendto failed: {e}", teardown_pdn=True)
+            return False
 
-    def _send_sip_reply(self, msg: str, dst):
-        if self.sock_s:
+    def _send_sip_reply(self, msg: str, dst) -> bool:
+        if not self.sock_s:
+            return False
+        try:
             self.sock_s.sendto(msg.encode(), dst)
+            return True
+        except OSError as e:
+            self._invalidate_registration(f"SIP reply failed: {e}", teardown_pdn=True)
+            return False
 
-    def _send_sip_bytes(self, data: bytes):
-        if self.sock_c:
+    def _send_sip_bytes(self, data: bytes) -> bool:
+        if not self.sock_c:
+            return False
+        try:
             self.sock_c.sendto(data, (self.pcscf, self.s_port_s))
+            return True
+        except OSError as e:
+            self._invalidate_registration(f"SIP sendto(bytes) failed: {e}", teardown_pdn=True)
+            return False
 
     def _get_smsc(self) -> str:
         if self.smsc:
@@ -1342,7 +1463,14 @@ class VolteDaemon:
         clean = re.sub(r"[\s\-()]", "", number)
         if not clean:
             return False
-        rs, rtp_port = self._open_rtp_sock()
+        if not self._ims_addr_present():
+            self._invalidate_registration("IMS IPv6 missing on dial", teardown_pdn=True)
+            return False
+        try:
+            rs, rtp_port = self._open_rtp_sock()
+        except OSError as e:
+            self._invalidate_registration(f"RTP socket bind failed: {e}", teardown_pdn=True)
+            return False
         cid = f"call-{random.randint(100000, 9999999)}@{self.local_ip}"
         ltag = f"oc{random.randint(10000, 99999)}"
         c = ActiveCall(1, clean, False, cid, ltag)
@@ -1385,7 +1513,8 @@ class VolteDaemon:
         c.inv_branch = branch
         _set_audio_route("earpiece", only_if_media=True)
         vlog(f"slot{self.slot+1} VoLTE INVITE -> {c.remote_uri} (rtp_port={rtp_port})")
-        self._send_sip("\r\n".join(lines))
+        if not self._send_sip("\r\n".join(lines)):
+            return False
         self.push_calls_event()
         return True
 
@@ -1596,7 +1725,11 @@ class VolteDaemon:
                 exp_m = re.search(r"expires=(\d+)", " ".join(hdrs.get("contact", [])), re.IGNORECASE)
                 self.reg_expires = int(exp_m.group(1)) if exp_m else 3600
                 self.next_rereg = time.time() + max(300, min(self.reg_expires // 2, 1800))
+                self.rereg_pending = 0
                 vlog(f"VoLTE re-REGISTER 200 OK (expires={self.reg_expires}s)")
+                return
+            if method == "REGISTER" and code >= 400:
+                self._invalidate_registration(f"re-REGISTER rejected ({first})", teardown_pdn=False)
                 return
 
             c = self.call
@@ -1849,7 +1982,11 @@ class VolteDaemon:
                     txt = ln.decode("utf-8", errors="ignore").strip()
                     if not txt:
                         continue
-                    rep = self.handle_client_cmd(txt) + "\n"
+                    try:
+                        rep = self.handle_client_cmd(txt) + "\n"
+                    except Exception as e:
+                        vlog(f"slot{self.slot+1} client cmd '{txt[:40]}' error: {e}")
+                        rep = '{"ok":false,"error":"internal_error"}\n'
                     conn.sendall(rep.encode())
         except Exception:
             pass
@@ -1886,27 +2023,45 @@ class VolteDaemon:
     def run_slot_loop(self):
         retry_at = 0.0
         fail_streak = 0
+        next_net_check = 0.0
         while not self.stop_ev.is_set():
-            now = time.time()
-            if not self.registered and now >= retry_at:
-                if not self.register_ims():
-                    fail_streak += 1
-                    backoff = 120.0 if fail_streak >= 2 else 15.0
-                    retry_at = time.time() + backoff
-                else:
-                    fail_streak = 0
-                    retry_at = 0.0
-            elif self.registered and now >= self.next_rereg:
-                self.reg_cseq += 1
-                reg = self._build_register(self.port_c, self.reg_cseq, self.last_auth_hdr, sec_verify=self.sec_verify)
-                self._send_sip(reg)
-                self.next_rereg = now + 60.0  # retry in 60s if 200 OK doesn't push it out
-
-            socks = [s for s in (self.sock_c, self.sock_s) if s is not None]
-            if not socks:
-                time.sleep(0.5)
-                continue
             try:
+                now = time.time()
+                if self.registered and now >= next_net_check:
+                    next_net_check = now + 5.0
+                    if not self._ims_addr_present():
+                        self._invalidate_registration("IMS interface/IPv6 lost", teardown_pdn=True)
+                        fail_streak = 0
+                        retry_at = 0.0
+
+                if not self.registered and now >= retry_at:
+                    if not self.register_ims():
+                        fail_streak += 1
+                        backoff = 120.0 if fail_streak >= 2 else 15.0
+                        retry_at = time.time() + backoff
+                    else:
+                        fail_streak = 0
+                        retry_at = 0.0
+                        next_net_check = time.time() + 5.0
+                elif self.registered and now >= self.next_rereg:
+                    if self.rereg_pending >= 2:
+                        self._invalidate_registration("re-REGISTER timeout", teardown_pdn=True)
+                        fail_streak = 0
+                        retry_at = 0.0
+                    else:
+                        self.rereg_pending += 1
+                        self.reg_cseq += 1
+                        reg = self._build_register(self.port_c, self.reg_cseq, self.last_auth_hdr, sec_verify=self.sec_verify)
+                        if self._send_sip(reg):
+                            self.next_rereg = now + 60.0  # retry in 60s if 200 OK doesn't push it out
+                        else:
+                            fail_streak = 0
+                            retry_at = 0.0
+
+                socks = [s for s in (self.sock_c, self.sock_s) if s is not None]
+                if not socks:
+                    time.sleep(0.5)
+                    continue
                 rd, _, _ = select.select(socks, [], [], 0.5)
                 for r in rd:
                     data, addr = r.recvfrom(8192)
@@ -2005,7 +2160,11 @@ class MultiSlotVolteServer:
                     txt = ln.decode("utf-8", errors="ignore").strip()
                     if not txt:
                         continue
-                    rep = self.handle_cmd(txt) + "\n"
+                    try:
+                        rep = self.handle_cmd(txt) + "\n"
+                    except Exception as e:
+                        vlog(f"client cmd '{txt[:40]}' error: {e}")
+                        rep = '{"ok":false,"error":"internal_error"}\n'
                     conn.sendall(rep.encode())
         except Exception:
             pass

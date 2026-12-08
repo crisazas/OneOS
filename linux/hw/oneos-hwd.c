@@ -448,6 +448,68 @@ static int hw_return_to_oneui(sd_bus_message *msg, void *ud, sd_bus_error *err) 
     return sd_bus_reply_method_return(msg, "b", 1);
 }
 
+static const char *dolby_normalize(const char *in) {
+    if (!in) return NULL;
+    while (*in == ' ' || *in == '\t' || *in == '\r' || *in == '\n') in++;
+    if (strncasecmp(in, "off", 3) == 0 || in[0] == '0') return "off";
+    if (strncasecmp(in, "auto", 4) == 0 || strncasecmp(in, "dynamic", 7) == 0 || strncasecmp(in, "on", 2) == 0 || in[0] == '1') return "auto";
+    if (strncasecmp(in, "movie", 5) == 0) return "movie";
+    if (strncasecmp(in, "music", 5) == 0) return "music";
+    if (strncasecmp(in, "voice", 5) == 0) return "voice";
+    return NULL;
+}
+
+static const char *dolby_read_mode(void) {
+    char b[32] = "";
+    int fd = open("/tmp/x400-audio-dolby", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) fd = open("/home/x400/.config/oneos-dolby.conf", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, b, sizeof(b) - 1);
+        close(fd);
+        if (n > 0) {
+            b[n] = '\0';
+            const char *m = dolby_normalize(b);
+            if (m) return m;
+        }
+    }
+    return "off";
+}
+
+static const char *dolby_set_mode(const char *req, bool persist) {
+    const char *m = dolby_normalize(req);
+    if (!m) m = "off";
+    char line[16];
+    int ln = snprintf(line, sizeof(line), "%s\n", m);
+    int fd = open("/tmp/x400-audio-dolby", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (fd >= 0) {
+        if (ln > 0) (void)write(fd, line, (size_t)ln);
+        close(fd);
+        chmod("/tmp/x400-audio-dolby", 0666);
+    }
+    if (persist) {
+        mkdir("/home/x400/.config", 0755);
+        int cf = open("/home/x400/.config/oneos-dolby.conf", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (cf >= 0) {
+            if (ln > 0) (void)write(cf, line, (size_t)ln);
+            close(cf);
+            chown("/home/x400/.config/oneos-dolby.conf", 12000, 12000);
+            chmod("/home/x400/.config/oneos-dolby.conf", 0644);
+        }
+    }
+    return m;
+}
+
+static int hw_set_dolby_mode(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    const char *req = NULL;
+    if (sd_bus_message_read(msg, "s", &req) < 0 || !req) return -EINVAL;
+    const char *m = dolby_set_mode(req, true);
+    hwlog("dolby mode -> %s", m);
+    if (g_bus)
+        sd_bus_emit_properties_changed(g_bus, "/org/oneos/Hardware", "org.oneos.Hardware", "DolbyMode", NULL);
+    return sd_bus_reply_method_return(msg, "s", m);
+}
+
 static int hw_prop_get(sd_bus *bus, const char *path, const char *iface, const char *prop,
                        sd_bus_message *reply, void *ud, sd_bus_error *err) {
     (void)bus; (void)path; (void)iface; (void)ud; (void)err;
@@ -456,6 +518,7 @@ static int hw_prop_get(sd_bus *bus, const char *path, const char *iface, const c
     if (strcmp(prop, "ScreenOff") == 0)             return sd_bus_message_append(reply, "b", g_effective_blanked ? 1 : 0);
     if (strcmp(prop, "InternalScreenOff") == 0)     return sd_bus_message_append(reply, "b", g_internal_only_blanked ? 1 : 0);
     if (strcmp(prop, "AutoBrightnessEnabled") == 0) return sd_bus_message_append(reply, "b", g_ab_enabled ? 1 : 0);
+    if (strcmp(prop, "DolbyMode") == 0)             return sd_bus_message_append(reply, "s", dolby_read_mode());
     return -ENOENT;
 }
 
@@ -472,6 +535,7 @@ static const sd_bus_vtable g_hw_vtable[] = {
     SD_BUS_METHOD("ToggleInternalScreenOff", "",  "b", hw_toggle_internal_screen_off, SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_METHOD("ToggleAutoBrightness", "",  "b", hw_toggle_autobrightness, SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_METHOD("SetAutoBrightness",    "b", "b", hw_set_autobrightness,    SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("SetDolbyMode",         "s", "s", hw_set_dolby_mode,        SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_METHOD("VerifyPassword",       "ss",  "b", hw_verify_password,       SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_METHOD("ChangePassword",       "sss", "b", hw_change_password,       SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_METHOD("ReturnToOneUI",        "",    "b", hw_return_to_oneui,       SD_BUS_VTABLE_UNPRIVILEGED),
@@ -480,6 +544,7 @@ static const sd_bus_vtable g_hw_vtable[] = {
     SD_BUS_PROPERTY("ScreenOff",             "b", hw_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
     SD_BUS_PROPERTY("InternalScreenOff",     "b", hw_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
     SD_BUS_PROPERTY("AutoBrightnessEnabled", "b", hw_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("DolbyMode",             "s", hw_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
     SD_BUS_VTABLE_END
 };
 
@@ -2560,6 +2625,24 @@ static int run_system_daemon(void) {
         return 1;
     }
 
+    /* Restore saved Dolby Atmos mode if the user previously chose one */
+    {
+        char db[32] = "";
+        int df = open("/home/x400/.config/oneos-dolby.conf", O_RDONLY | O_CLOEXEC);
+        if (df >= 0) {
+            ssize_t n = read(df, db, sizeof(db) - 1);
+            close(df);
+            if (n > 0) {
+                db[n] = '\0';
+                const char *m = dolby_normalize(db);
+                if (m) {
+                    dolby_set_mode(m, false);
+                    hwlog("dolby: restored saved mode '%s'", m);
+                }
+            }
+        }
+    }
+
     int r = sd_bus_open_system(&g_bus);
     if (r < 0) {
         hwlog("FATAL: sd_bus_open_system: %s", strerror(-r));
@@ -3008,6 +3091,16 @@ static int run_internal_screen_cli(const char *action) {
     return run_sysbus_bool_call("SetInternalScreenOff", true, off);
 }
 
+static int run_dolby_cli(const char *action) {
+    if (strcmp(action, "status") == 0) {
+        puts(dolby_read_mode());
+        return 0;
+    }
+    const char *m = dolby_set_mode(action, true);
+    puts(m);
+    return 0;
+}
+
 static int run_raw_hw_cli(const char *cmd, int timeout_ms) {
     char rep[512];
     if (!hw_cmd(cmd, rep, sizeof(rep), timeout_ms)) return 1;
@@ -3028,6 +3121,7 @@ int main(int argc, char **argv) {
     const char *ab_act = NULL;
     const char *nfc_act = NULL;
     const char *int_scr_act = NULL;
+    const char *dolby_act = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc)
             snprintf(g_sock_path, sizeof(g_sock_path), "%.107s", argv[++i]);
@@ -3037,6 +3131,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--autobrightness") == 0 && i + 1 < argc) ab_act = argv[++i];
         else if (strcmp(argv[i], "--nfc") == 0 && i + 1 < argc) nfc_act = argv[++i];
         else if (strcmp(argv[i], "--internal-screen") == 0 && i + 1 < argc) int_scr_act = argv[++i];
+        else if (strcmp(argv[i], "--dolby") == 0 && i + 1 < argc) dolby_act = argv[++i];
         else if (strcmp(argv[i], "--fp-status") == 0) mode_fp_status = true;
         else if (strcmp(argv[i], "--fp-auth") == 0) {
             fp_auth_sec = 10;
@@ -3052,6 +3147,7 @@ int main(int argc, char **argv) {
     if (ab_act)            return run_ab_cli(ab_act);
     if (nfc_act)           return run_nfc_cli(nfc_act);
     if (int_scr_act)       return run_internal_screen_cli(int_scr_act);
+    if (dolby_act)         return run_dolby_cli(dolby_act);
     if (mode_fp_status)    return run_raw_hw_cli("FP_STATUS", 3000);
     if (fp_auth_sec > 0) {
         char cmd[32];

@@ -35,6 +35,8 @@ Kirigami.ApplicationWindow {
     property bool abEnabled: true
     property bool nfcEnabled: false
     property bool torchEnabled: false
+    property string dolbyMode: "auto"
+    property string lastDolbyProfile: "auto"
     property bool dpConnected: false
     property string dpMode: ""
     property string lastNfc: ""
@@ -131,6 +133,11 @@ Kirigami.ApplicationWindow {
                 if (out === "1" || out === "0") win.nfcEnabled = (out === "1");
             } else if (sourceName.indexOf("--torch") !== -1) {
                 if (out === "1" || out === "0") win.torchEnabled = (out === "1");
+            } else if (sourceName.indexOf("--dolby") !== -1) {
+                if (out === "off" || out === "auto" || out === "movie" || out === "music" || out === "voice") {
+                    win.dolbyMode = out;
+                    if (out !== "off") win.lastDolbyProfile = out;
+                }
             } else if (sourceName.indexOf("oneos-display-ctl status") !== -1) {
                 try {
                     var d = JSON.parse(out);
@@ -157,6 +164,7 @@ Kirigami.ApplicationWindow {
         exec.connectSource("/tmp/x400/sensors/oneos-hwd --autobrightness status");
         exec.connectSource("/tmp/x400/sensors/oneos-hwd --nfc status");
         exec.connectSource("/tmp/x400/sensors/oneos-hwd --torch status");
+        exec.connectSource("/tmp/x400/sensors/oneos-hwd --dolby status");
     }
 
     function saveLock(al, to) {
@@ -439,6 +447,49 @@ Kirigami.ApplicationWindow {
                                 checked: win.torchEnabled
                                 onToggled: exec.connectSource("/tmp/x400/sensors/oneos-hwd --torch " + (checked ? "on" : "off"))
                             }
+                        }
+
+                        Kirigami.Separator { Layout.fillWidth: true }
+                        Kirigami.Heading { text: "Audio · Dolby Atmos"; level: 3 }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Controls.Label { text: "Dolby Atmos (Samsung DAX3)"; Layout.fillWidth: true }
+                            Controls.Switch {
+                                checked: win.dolbyMode !== "off"
+                                onToggled: {
+                                    var target = checked ? (win.lastDolbyProfile || "auto") : "off";
+                                    win.dolbyMode = target;
+                                    exec.connectSource("/tmp/x400/sensors/oneos-hwd --dolby " + target);
+                                }
+                            }
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 4
+                            enabled: win.dolbyMode !== "off"
+                            opacity: enabled ? 1.0 : 0.45
+                            Repeater {
+                                model: [
+                                    { id: "auto",  label: "Auto" },
+                                    { id: "movie", label: "Cine" },
+                                    { id: "music", label: "Música" },
+                                    { id: "voice", label: "Voz" }
+                                ]
+                                delegate: Controls.Button {
+                                    required property var modelData
+                                    text: modelData.label
+                                    highlighted: win.dolbyMode === modelData.id
+                                    Layout.fillWidth: true
+                                    onClicked: {
+                                        win.dolbyMode = modelData.id;
+                                        win.lastDolbyProfile = modelData.id;
+                                        exec.connectSource("/tmp/x400/sensors/oneos-hwd --dolby " + modelData.id);
+                                    }
+                                }
+                            }
+                        }
+                        Controls.Label {
+                            text: "Usa el motor nativo Dolby Atmos del S25 en altavoces y audífonos. Se desactiva automáticamente durante llamadas."
+                            opacity: 0.78; font.pointSize: 9; wrapMode: Text.WordWrap; Layout.fillWidth: true
                         }
 
                         Kirigami.Separator { Layout.fillWidth: true }

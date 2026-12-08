@@ -21,10 +21,12 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -39,11 +41,48 @@ static double max_amp = 1.0;
 static int low_latency = 0;
 static char route_file[256] = "/data/local/tmp/oneos/rootfs/tmp/x400-audio-route";
 static char mute_file[256] = "/data/local/tmp/oneos/rootfs/tmp/x400-mic-mute";
+static char dolby_file[256] = "/data/local/tmp/oneos/rootfs/tmp/x400-audio-dolby";
 static pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t route_mu = PTHREAD_MUTEX_INITIALIZER;
 
 enum { ROUTE_MEDIA = 0, ROUTE_EARPIECE = 1, ROUTE_SPEAKER = 2 };
 static volatile int g_active_route = -1;
+
+static int dolby_parse_mode(const char *s)
+{
+	if (!s) return -1;
+	while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+	if (!strncasecmp(s, "auto", 4) || !strncasecmp(s, "dynamic", 7) || !strncasecmp(s, "on", 2) || s[0] == '1') return 0;
+	if (!strncasecmp(s, "movie", 5)) return 1;
+	if (!strncasecmp(s, "music", 5)) return 2;
+	if (!strncasecmp(s, "voice", 5)) return 3;
+	if (!strncasecmp(s, "game", 4)) return 4;
+	return -1; /* off */
+}
+
+static const char *dolby_mode_name(int m)
+{
+	switch (m) {
+	case 0: return "auto";
+	case 1: return "movie";
+	case 2: return "music";
+	case 3: return "voice";
+	case 4: return "game";
+	default: return "off";
+	}
+}
+
+static int read_desired_dolby(void)
+{
+	char b[32];
+	int fd = open(dolby_file, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return -1;
+	ssize_t n = read(fd, b, sizeof b - 1);
+	close(fd);
+	if (n <= 0) return -1;
+	b[n] = '\0';
+	return dolby_parse_mode(b);
+}
 
 static int read_mic_muted(void)
 {
@@ -98,6 +137,165 @@ static void dlog(const char *fmt, ...)
  * re-applies through x400-setvol. */
 static int stream_index = 5;
 
+/* Samsung Dolby Atmos DAX3 (libswdapaidl.so) attached to AUDIO_SESSION_OUTPUT_MIX (0) via libaudioclient AudioEffect.
+ * Gracefully no-ops on devices without the Samsung DAP effect UUID. Automatically bypassed during voice calls. */
+typedef struct {
+	int32_t status;
+	uint32_t psize;
+	uint32_t vsize;
+	int32_t data[4];
+} dap_effect_param_t;
+
+static struct {
+	int probed;
+	int available;
+	void *eff;
+	ptrdiff_t refbase_off;
+	int applied_mode; /* -2=uninitialized, -1=off, 0..4=DAX profile */
+	void (*ctor)(void *, const void *);
+	void (*inc_strong)(const void *, const void *);
+	void (*dec_strong)(const void *, const void *);
+	void *(*op_new)(size_t);
+	int (*set_str)(void *, const char *, const char *, int, void *, void *, int, int, const void *, int, int);
+	int (*set_en)(void *, int);
+	int (*set_param)(void *, void *);
+	void *vt_dev;
+	void *vt_attr;
+} g_dolby = { .applied_mode = -2 };
+
+static void dolby_destroy_locked(void)
+{
+	if (g_dolby.eff && g_dolby.dec_strong) {
+		g_dolby.dec_strong((uint8_t *)g_dolby.eff + g_dolby.refbase_off, g_dolby.eff);
+	}
+	g_dolby.eff = NULL;
+	g_dolby.applied_mode = -2;
+}
+
+static int dolby_ensure_locked(void)
+{
+	if (g_dolby.eff) return 1;
+	if (g_dolby.probed && !g_dolby.available) return 0;
+	if (!g_dolby.probed) {
+		g_dolby.probed = 1;
+		void *hc = dlopen("libaudioclient.so", RTLD_NOW);
+		void *hf = dlopen("libaudiofoundation.so", RTLD_NOW);
+		void *hu = dlopen("libutils.so", RTLD_NOW);
+		void *hx = dlopen("libc++.so", RTLD_NOW);
+		if (hc && hf && hu) {
+			g_dolby.ctor = dlsym(hc, "_ZN7android11AudioEffectC1ERKNS_7content22AttributionSourceStateE");
+			g_dolby.set_str = dlsym(hc, "_ZN7android11AudioEffect3setEPKcS2_iPFviPvS3_ES3_15audio_session_tiRKNS_19AudioDeviceTypeAddrEbb");
+			g_dolby.set_en = dlsym(hc, "_ZN7android11AudioEffect10setEnabledEb");
+			g_dolby.set_param = dlsym(hc, "_ZN7android11AudioEffect12setParameterEP14effect_param_s");
+			g_dolby.inc_strong = dlsym(hu, "_ZNK7android7RefBase9incStrongEPKv");
+			g_dolby.dec_strong = dlsym(hu, "_ZNK7android7RefBase9decStrongEPKv");
+			g_dolby.op_new = hx ? dlsym(hx, "_Znwm") : NULL;
+			g_dolby.vt_dev = dlsym(hf, "_ZTVN7android19AudioDeviceTypeAddrE");
+			g_dolby.vt_attr = dlsym(RTLD_DEFAULT, "_ZTVN7android7content22AttributionSourceStateE");
+		}
+		if (!g_dolby.ctor || !g_dolby.set_str || !g_dolby.set_en || !g_dolby.set_param ||
+		    !g_dolby.inc_strong || !g_dolby.dec_strong || !g_dolby.vt_dev) {
+			dlog("dolby: libaudioclient AudioEffect symbols unavailable (disabled)");
+			g_dolby.available = 0;
+			return 0;
+		}
+		g_dolby.available = 1;
+	}
+
+	uint8_t attr[256];
+	memset(attr, 0, sizeof attr);
+	if (g_dolby.vt_attr) *(void **)attr = (char *)g_dolby.vt_attr + 16;
+	*(int32_t *)(attr + 0x08) = (int32_t)getpid();
+	*(int32_t *)(attr + 0x0c) = (int32_t)getuid();
+
+	uint8_t dev[64];
+	memset(dev, 0, sizeof dev);
+	*(void **)dev = (char *)g_dolby.vt_dev + 16;
+
+	uint8_t *eff = g_dolby.op_new ? g_dolby.op_new(1024) : calloc(1, 1024);
+	if (!eff) return 0;
+	memset(eff, 0, 1024);
+	g_dolby.ctor(eff, attr);
+	/* Itanium C++ ABI virtual-base offset to RefBase lives at vptr[-3] (offset -24) */
+	ptrdiff_t vbo = 0x1c8;
+	char *vptr = *(char **)eff;
+	if (vptr) {
+		ptrdiff_t cand = *(ptrdiff_t *)(vptr - 24);
+		if (cand >= 0x80 && cand <= 0x380) vbo = cand;
+	}
+	g_dolby.refbase_off = vbo;
+	g_dolby.inc_strong(eff + vbo, eff);
+
+	static const char *kDapType = "46d279d9-9be7-453d-9d7c-ef937f675587";
+	static const char *kDapUuid = "6ab06da4-c516-4611-8166-452799218539";
+	int r = g_dolby.set_str(eff, kDapType, kDapUuid, 0, NULL, NULL, 0 /*AUDIO_SESSION_OUTPUT_MIX*/, 0, dev, 0, 0);
+	if (r != 0) {
+		g_dolby.dec_strong(eff + vbo, eff);
+		if (r == -2 || r == -22 || r == -38) {
+			dlog("dolby: Samsung DAX3 effect not present on this device (r=%d)", r);
+			g_dolby.available = 0;
+		} else {
+			dlog("dolby: AudioEffect::set(dap) failed (r=%d), will retry", r);
+		}
+		return 0;
+	}
+	g_dolby.eff = eff;
+	g_dolby.applied_mode = -1;
+	dlog("dolby: Samsung DAX3 attached to output mix (vbo=0x%tx)", vbo);
+	return 1;
+}
+
+static void dolby_sync(int route)
+{
+	int want = (route == ROUTE_MEDIA) ? read_desired_dolby() : -1;
+	pthread_mutex_lock(&route_mu);
+	if (want == g_dolby.applied_mode) {
+		pthread_mutex_unlock(&route_mu);
+		return;
+	}
+	if (want < 0) {
+		if (g_dolby.eff) {
+			int r = g_dolby.set_en(g_dolby.eff, 0);
+			if (r == -32) dolby_destroy_locked();
+			dlog("dolby: OFF (%s, r=%d)", route == ROUTE_MEDIA ? "user" : "call-bypass", r);
+		}
+		g_dolby.applied_mode = -1;
+		pthread_mutex_unlock(&route_mu);
+		return;
+	}
+	for (int attempt = 0; attempt < 2; attempt++) {
+		if (!dolby_ensure_locked()) break;
+		dap_effect_param_t p;
+		memset(&p, 0, sizeof p);
+		p.psize = 4;
+		p.vsize = 4;
+		p.data[0] = 0; /* EFFECT_PARAM_PROFILE */
+		p.data[1] = want;
+		int rp = g_dolby.set_param(g_dolby.eff, &p);
+		int re = g_dolby.set_en(g_dolby.eff, 1);
+		if (rp == -32 || re == -32) {
+			dlog("dolby: audioserver restarted (DEAD_OBJECT), reattaching");
+			dolby_destroy_locked();
+			continue;
+		}
+		if (rp == 0 && p.status == 0 && re == 0) {
+			g_dolby.applied_mode = want;
+			dlog("dolby: ON profile=%s (%d)", dolby_mode_name(want), want);
+		} else {
+			dlog("dolby: apply profile=%s failed (rp=%d st=%d re=%d)", dolby_mode_name(want), rp, p.status, re);
+		}
+		break;
+	}
+	pthread_mutex_unlock(&route_mu);
+}
+
+static void dolby_reset(void)
+{
+	pthread_mutex_lock(&route_mu);
+	dolby_destroy_locked();
+	pthread_mutex_unlock(&route_mu);
+}
+
 static void policy_volume_and_route(int route)
 {
 	static void *h;
@@ -131,8 +329,11 @@ static void policy_volume_and_route(int route)
 			int f = set_force(0 /*FOR_COMMUNICATION*/, 0 /*FORCE_NONE -> earpiece*/);
 			dlog("route -> earpiece (setPhoneState=%d setForceUse=%d)", p, f);
 		} else if (route == ROUTE_SPEAKER) {
-			int p = set_phone(3 /*AUDIO_MODE_IN_COMMUNICATION*/, 0);
-			int f = set_force(0 /*FOR_COMMUNICATION*/, 1 /*FORCE_SPEAKER*/);
+			/* Android 15 AudioPolicyManager ignores legacy setForceUse(FOR_COMMUNICATION, FORCE_SPEAKER)
+			 * without system_server's AudioDeviceBroker, leaving VOICE_COMMUNICATION stuck on Earpiece (dev=2).
+			 * AUDIO_MODE_NORMAL + AAUDIO_USAGE_MEDIA routes cleanly to Speaker (dev=3) with Dolby bypassed. */
+			int f = set_force(0 /*FOR_COMMUNICATION*/, 0 /*FORCE_NONE*/);
+			int p = set_phone(0 /*AUDIO_MODE_NORMAL*/, 0);
 			dlog("route -> speaker (setPhoneState=%d setForceUse=%d)", p, f);
 		} else {
 			int f = set_force(0 /*FOR_COMMUNICATION*/, 0 /*FORCE_NONE*/);
@@ -142,6 +343,7 @@ static void policy_volume_and_route(int route)
 	}
 	g_active_route = route;
 	pthread_mutex_unlock(&route_mu);
+	dolby_sync(route);
 }
 
 static void policy_volume(void)
@@ -168,6 +370,7 @@ static AAudioStream *open_stream(int dir, int ch, int route)
 	AAudioStreamBuilder *b;
 	AAudioStream *s = NULL;
 	int in_call = (route == ROUTE_EARPIECE || route == ROUTE_SPEAKER);
+	int use_earpiece = (route == ROUTE_EARPIECE);
 	int perf = (dir == AAUDIO_DIRECTION_OUTPUT && low_latency && !in_call)
 		? AAUDIO_PERFORMANCE_MODE_LOW_LATENCY
 		: AAUDIO_PERFORMANCE_MODE_NONE;
@@ -186,7 +389,7 @@ static AAudioStream *open_stream(int dir, int ch, int route)
 			 * CAMCORDER routes to the real hardware MEMS mic (dev=24) in both media and call modes. */
 			AAudioStreamBuilder_setInputPreset(b, AAUDIO_INPUT_PRESET_CAMCORDER);
 		else
-			AAudioStreamBuilder_setUsage(b, in_call ? AAUDIO_USAGE_VOICE_COMMUNICATION : AAUDIO_USAGE_MEDIA);
+			AAudioStreamBuilder_setUsage(b, use_earpiece ? AAUDIO_USAGE_VOICE_COMMUNICATION : AAUDIO_USAGE_MEDIA);
 		aaudio_result_t r = AAudioStreamBuilder_openStream(b, &s);
 		AAudioStreamBuilder_delete(b);
 		if (r == AAUDIO_OK) {
@@ -290,6 +493,8 @@ static void serve_out(int c)
 				s = open_stream(AAUDIO_DIRECTION_OUTPUT, 2, cur_route);
 				if (!s) return;
 				dlog("out: reopened (route=%s dev=%d)", route_name(cur_route), AAudioStream_getDeviceId(s));
+			} else {
+				dolby_sync(cur_route);
 			}
 		}
 		int lim = (int)(max_amp * 32767);
@@ -300,6 +505,7 @@ static void serve_out(int c)
 			dlog("out: write: %s (reopening stream)", AAudio_convertResultToText(r));
 			AAudioStream_requestStop(s);
 			AAudioStream_close(s);
+			dolby_reset();
 			cur_route = read_desired_route();
 			policy_volume_and_route(cur_route);
 			s = open_stream(AAUDIO_DIRECTION_OUTPUT, 2, cur_route);
@@ -395,11 +601,22 @@ int main(int argc, char **argv)
 	snprintf(pi, sizeof pi, "%s/x400-audio-in.sock", dir);
 	snprintf(route_file, sizeof route_file, "%s/x400-audio-route", dir);
 	snprintf(mute_file, sizeof mute_file, "%s/x400-mic-mute", dir);
+	snprintf(dolby_file, sizeof dolby_file, "%s/x400-audio-dolby", dir);
 	{
 		int rf = open(route_file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
 		if (rf >= 0) { (void)write(rf, "media\n", 6); close(rf); chmod(route_file, 0666); }
 		int mf = open(mute_file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
 		if (mf >= 0) { (void)write(mf, "0\n", 2); close(mf); chmod(mute_file, 0666); }
+		/* Preserve pre-existing guest dolby setting if present; otherwise seed from X400_DOLBY (default off). */
+		int df = open(dolby_file, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+		if (df >= 0) {
+			const char *init_dolby = dolby_mode_name(dolby_parse_mode(getenv("X400_DOLBY")));
+			char line[16];
+			int ln = snprintf(line, sizeof line, "%s\n", init_dolby);
+			if (ln > 0) (void)write(df, line, (size_t)ln);
+			close(df);
+			chmod(dolby_file, 0666);
+		}
 	}
 	static int a_out[2], a_in[2];
 	a_out[0] = listen_unix(po); a_out[1] = 1;
