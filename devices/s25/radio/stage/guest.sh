@@ -89,12 +89,6 @@ elif on wifi; then
       mkdir -p /usr/local/share/oneos /usr/local/share/applications
       install -m 755 "$G/oneos-sim-manager" /usr/local/bin/oneos-sim-manager
       install -m 644 "$G/oneos-sim-manager.qml" /usr/local/share/oneos/oneos-sim-manager.qml
-      if [ -f "$G/oneos-sim-manager.desktop" ]; then
-        if ! cmp -s "$G/oneos-sim-manager.desktop" /usr/local/share/applications/oneos-sim-manager.desktop 2>/dev/null; then
-          install -m 644 "$G/oneos-sim-manager.desktop" /usr/local/share/applications/oneos-sim-manager.desktop
-          touch "$RUN/need-ksycoca"
-        fi
-      fi
     fi
     if [ -f "$G/mobiledata-main.qml" ] && [ -d /usr/share/plasma/quicksettings/org.kde.plasma.quicksetting.mobiledata ]; then
       MD_OVR=/usr/local/share/plasma/quicksettings/org.kde.plasma.quicksetting.mobiledata

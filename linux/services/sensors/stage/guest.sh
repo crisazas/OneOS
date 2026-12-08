@@ -54,10 +54,10 @@ if [ -f "$G/oneos-wps-locate" ]; then
   install -m 755 "$G/oneos-wps-locate" /usr/local/bin/oneos-wps-locate 2>/dev/null || true
 fi
 
-# Install DeX Touchpad + External Display app and Security (PIN & Fingerprint) app
+# Install unified OneOS Settings (SIM, PIN/Fingerprint, Hardware) + DeX Touchpad app
 NEED_SYC=0
 mkdir -p /usr/local/share/oneos /usr/local/share/applications
-for app in oneos-dex-pad oneos-security; do
+for app in oneos-dex-pad oneos-settings; do
   if [ -f "$G/$app" ] && [ -f "$G/$app.qml" ]; then
     install -m 755 "$G/$app" "/usr/local/bin/$app" 2>/dev/null || true
     install -m 644 "$G/$app.qml" "/usr/local/share/oneos/$app.qml" 2>/dev/null || true
@@ -69,10 +69,74 @@ for app in oneos-dex-pad oneos-security; do
     fi
   fi
 done
+# Remove legacy standalone desktop duplicates now merged into Ajustes OneOS
+for old in oneos-security.desktop oneos-sim-manager.desktop; do
+  if [ -f "/usr/local/share/applications/$old" ]; then
+    rm -f "/usr/local/share/applications/$old"
+    NEED_SYC=1
+  fi
+done
 [ -f "$G/oneos-display-ctl" ] && install -m 755 "$G/oneos-display-ctl" /usr/local/bin/oneos-display-ctl 2>/dev/null || true
 [ -f "$G/oneos-security-ctl" ] && install -m 755 "$G/oneos-security-ctl" /usr/local/bin/oneos-security-ctl 2>/dev/null || true
+if [ -x /usr/local/bin/oneos-settings ]; then
+  ln -sf /usr/local/bin/oneos-settings /usr/local/bin/oneos-security 2>/dev/null || true
+fi
 if [ "$NEED_SYC" = 1 ] && command -v kbuildsycoca6 >/dev/null 2>&1; then
   ( sleep 4; setpriv --reuid=12000 --regid=12000 --init-groups env HOME=/home/x400 USER=x400 XDG_RUNTIME_DIR=/run/user/12000 XDG_MENU_PREFIX=plasma- XDG_DATA_DIRS=/usr/local/share:/usr/share DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/12000/bus kbuildsycoca6 --noincremental >/dev/null 2>&1 || true ) &
+fi
+
+# Add subtle ultrasonic fingerprint target ring to Plasma Mobile LockScreen (visible ONLY when fp_enrolled > 0)
+LS_QML=/usr/share/plasma/shells/org.kde.plasma.mobileshell/contents/lockscreen/LockScreen.qml
+if [ -w "$LS_QML" ] && ! grep -q 'oneosFpIndicator' "$LS_QML" 2>/dev/null && command -v python3 >/dev/null 2>&1; then
+  [ -f "$LS_QML.orig" ] || cp -p "$LS_QML" "$LS_QML.orig"
+  python3 - "$LS_QML" <<'FPPY' 2>/dev/null || true
+import sys
+p = sys.argv[1]
+s = open(p).read()
+anchor = "            // scroll up icon"
+snippet = """            // OneOS: Ultrasonic fingerprint sensor target ring (shown ONLY when 1+ fingerprints are enrolled)
+            Item {
+                id: oneosFpIndicator
+                property int fpCount: 0
+                visible: fpCount > 0 && opacity > 0.02
+                opacity: Math.max(0, 1 - flickable.openFactor * 2.2)
+                width: 66
+                height: 66
+                anchors.horizontalCenter: parent.horizontalCenter
+                y: Math.round(parent.height * 0.77) - height / 2
+
+                Component.onCompleted: {
+                    var xhr = new XMLHttpRequest();
+                    xhr.open("GET", "file:///run/x400-hw/fp_enrolled", true);
+                    xhr.onreadystatechange = function() {
+                        if (xhr.readyState === XMLHttpRequest.DONE && xhr.responseText) {
+                            oneosFpIndicator.fpCount = parseInt(xhr.responseText.trim()) || 0;
+                        }
+                    };
+                    xhr.send();
+                }
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: width / 2
+                    color: "#33000000"
+                    border.color: "#cc66e0ff"
+                    border.width: 2
+
+                    Kirigami.Icon {
+                        source: "fingerprint"
+                        anchors.centerIn: parent
+                        width: 34
+                        height: 34
+                        color: "#e6ffffff"
+                    }
+                }
+            }
+
+            // scroll up icon"""
+if anchor in s and "oneosFpIndicator" not in s:
+    open(p, "w").write(s.replace(anchor, snippet, 1))
+FPPY
 fi
 
 # Install Knox-KDP-safe PAM module (pam_oneos.so) and /etc/pam.d/kde for Plasma Mobile lockscreen

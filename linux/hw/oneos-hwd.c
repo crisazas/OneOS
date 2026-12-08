@@ -769,16 +769,23 @@ static void apply_screen_blank_state(void) {
         g_effective_blanked = true;
         hwlog("screen OFF (power=%d prox=%d)", g_power_blanked ? 1 : 0, g_prox_blanked ? 1 : 0);
     } else {
-        // Safe reverse order: restore bl_power=0 + brightness FIRST, then DPMS on, then release touch
+        // Safe reverse order: restore bl_power=0 + brightness, DPMS on, wait 1 frame, then kick brightness
+        // so Samsung's ss_dsi_panel driver always transitions display_on 0 -> 1 after dsi_display_post_enable.
         hw_cmd("SCREEN_BLANK 0", rep, sizeof(rep), 1000);
         set_wayland_dpms(true);
+        usleep(140000);
+        int cur = bl_read_int("brightness");
+        if (cur < 50) cur = 600;
+        bl_write_int(cur > 2 ? cur - 1 : cur + 1);
+        usleep(15000);
+        bl_write_int(cur);
         hw_cmd("TOUCH_GRAB 0", rep, sizeof(rep), 1000);
         write_small_file("/run/x400-hw/screen_off", "0\n");
         g_effective_blanked = false;
         g_ab_manual_override = false;
-        g_ab_last_written = -1;
+        g_ab_last_written = cur;
         if (g_ab_enabled && g_ab_last_lux >= 0.0) ab_on_lux(g_ab_last_lux, true);
-        hwlog("screen ON (power=%d prox=%d)", g_power_blanked ? 1 : 0, g_prox_blanked ? 1 : 0);
+        hwlog("screen ON (power=%d prox=%d bl=%d)", g_power_blanked ? 1 : 0, g_prox_blanked ? 1 : 0, cur);
     }
     if (g_bus)
         sd_bus_emit_properties_changed(g_bus, "/org/oneos/Hardware", "org.oneos.Hardware", "ScreenOff", NULL);
@@ -1579,6 +1586,7 @@ static bool uinput_ensure_open(void) {
     ioctl(fd, UI_SET_KEYBIT, BTN_LEFT);
     ioctl(fd, UI_SET_KEYBIT, BTN_RIGHT);
     ioctl(fd, UI_SET_KEYBIT, BTN_MIDDLE);
+    for (int k = 1; k <= 127; k++) ioctl(fd, UI_SET_KEYBIT, k);
     ioctl(fd, UI_SET_EVBIT, EV_REL);
     ioctl(fd, UI_SET_RELBIT, REL_X);
     ioctl(fd, UI_SET_RELBIT, REL_Y);
@@ -1613,6 +1621,50 @@ static void uinput_emit(uint16_t type, uint16_t code, int32_t val) {
     (void)write(g_uinput_fd, &ev, sizeof(ev));
 }
 
+static void uinput_tap_key(uint16_t code, bool shift) {
+    if (shift) { uinput_emit(EV_KEY, KEY_LEFTSHIFT, 1); uinput_emit(EV_SYN, SYN_REPORT, 0); }
+    uinput_emit(EV_KEY, code, 1); uinput_emit(EV_SYN, SYN_REPORT, 0);
+    usleep(6000);
+    uinput_emit(EV_KEY, code, 0); uinput_emit(EV_SYN, SYN_REPORT, 0);
+    if (shift) { uinput_emit(EV_KEY, KEY_LEFTSHIFT, 0); uinput_emit(EV_SYN, SYN_REPORT, 0); }
+}
+
+static void uinput_type_char(unsigned char ch) {
+    static const struct { unsigned char ch; uint16_t code; bool sh; } map[] = {
+        {'a',KEY_A,0},{'b',KEY_B,0},{'c',KEY_C,0},{'d',KEY_D,0},{'e',KEY_E,0},{'f',KEY_F,0},
+        {'g',KEY_G,0},{'h',KEY_H,0},{'i',KEY_I,0},{'j',KEY_J,0},{'k',KEY_K,0},{'l',KEY_L,0},
+        {'m',KEY_M,0},{'n',KEY_N,0},{'o',KEY_O,0},{'p',KEY_P,0},{'q',KEY_Q,0},{'r',KEY_R,0},
+        {'s',KEY_S,0},{'t',KEY_T,0},{'u',KEY_U,0},{'v',KEY_V,0},{'w',KEY_W,0},{'x',KEY_X,0},
+        {'y',KEY_Y,0},{'z',KEY_Z,0},
+        {'0',KEY_0,0},{'1',KEY_1,0},{'2',KEY_2,0},{'3',KEY_3,0},{'4',KEY_4,0},
+        {'5',KEY_5,0},{'6',KEY_6,0},{'7',KEY_7,0},{'8',KEY_8,0},{'9',KEY_9,0},
+        {' ',KEY_SPACE,0},{'\n',KEY_ENTER,0},{'\t',KEY_TAB,0},
+        {'.',KEY_DOT,0},{',',KEY_COMMA,0},{'-',KEY_MINUS,0},{'=',KEY_EQUAL,0},
+        {'/',KEY_SLASH,0},{';',KEY_SEMICOLON,0},{'\'',KEY_APOSTROPHE,0},
+        {'[',KEY_LEFTBRACE,0},{']',KEY_RIGHTBRACE,0},{'\\',KEY_BACKSLASH,0},
+        {'!',KEY_1,1},{'@',KEY_2,1},{'#',KEY_3,1},{'$',KEY_4,1},{'%',KEY_5,1},
+        {'&',KEY_7,1},{'*',KEY_8,1},{'(',KEY_9,1},{')',KEY_0,1},
+        {'_',KEY_MINUS,1},{'+',KEY_EQUAL,1},{':',KEY_SEMICOLON,1},{'"',KEY_APOSTROPHE,1},
+        {'?',KEY_SLASH,1},{'<',KEY_COMMA,1},{'>',KEY_DOT,1}
+    };
+    if (ch >= 'A' && ch <= 'Z') {
+        unsigned char lo = (unsigned char)(ch - 'A' + 'a');
+        for (size_t i = 0; i < sizeof(map)/sizeof(map[0]); i++)
+            if (map[i].ch == lo) { uinput_tap_key(map[i].code, true); return; }
+    }
+    for (size_t i = 0; i < sizeof(map)/sizeof(map[0]); i++)
+        if (map[i].ch == ch) { uinput_tap_key(map[i].code, map[i].sh); return; }
+}
+
+static void uinput_jump_external(void) {
+    // Sweep pointer rightward onto DP-1 (at x=360) and center vertically
+    for (int i = 0; i < 6; i++) {
+        uinput_emit(EV_REL, REL_X, 160);
+        uinput_emit(EV_SYN, SYN_REPORT, 0);
+        usleep(4000);
+    }
+}
+
 static void uinput_handle_cmd(const char *s) {
     if (!uinput_ensure_open()) return;
     if (s[0] == 'M') {
@@ -1644,6 +1696,15 @@ static void uinput_handle_cmd(const char *s) {
         usleep(12000);
         uinput_emit(EV_KEY, code, 0);
         uinput_emit(EV_SYN, SYN_REPORT, 0);
+    } else if (strncmp(s, "JUMP", 4) == 0) {
+        uinput_jump_external();
+    } else if (s[0] == 'K') {
+        int code = 0;
+        if (sscanf(s + 1, "%d", &code) == 1 && code >= 1 && code <= 127)
+            uinput_tap_key((uint16_t)code, false);
+    } else if (s[0] == 'T' && s[1] == ' ') {
+        for (const unsigned char *p = (const unsigned char *)(s + 2); *p; p++)
+            uinput_type_char(*p);
     }
 }
 
@@ -1696,7 +1757,10 @@ static void handle_ws_client(int cfd) {
                       "Connection: Upgrade\r\n"
                       "Sec-WebSocket-Accept: %s\r\n\r\n", accept_b64);
     (void)send(cfd, resp, (size_t)rn, MSG_NOSIGNAL);
-    uinput_ensure_open();
+    if (uinput_ensure_open() && g_dp_connected) {
+        usleep(80000);
+        uinput_jump_external();
+    }
 
     while (!g_stop) {
         uint8_t b[2];
@@ -1823,6 +1887,11 @@ static int run_system_daemon(void) {
             write_small_file("/run/x400-hw/light_lux", lb);
             ab_on_lux(init_lux, true);
         }
+        int64_t fp_cnt = 0;
+        if (hw_cmd("FP_STATUS", rep, sizeof(rep), 2000)) json_i64(rep, "enrolled", &fp_cnt);
+        char fb[16];
+        snprintf(fb, sizeof(fb), "%lld\n", (long long)fp_cnt);
+        write_small_file("/run/x400-hw/fp_enrolled", fb);
     }
     hwlog("auto-brightness=%s max_bl=%d", g_ab_enabled ? "ON" : "OFF", g_ab_max_bl);
     pthread_t dex_thr;

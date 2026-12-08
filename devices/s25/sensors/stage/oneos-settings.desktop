@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=OneOS Settings
+Name[es]=Ajustes OneOS
+Comment=Dual-SIM, Security (PIN & Fingerprint), Hardware, NFC, Auto-Brightness and External Display
+Comment[es]=Dual-SIM, Seguridad (PIN y Huella), Hardware, NFC, Brillo automático y Pantalla externa
+Exec=/usr/local/bin/oneos-settings
+Icon=configure
+Categories=System;Settings;
+Terminal=false
