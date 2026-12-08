@@ -778,25 +778,37 @@ QSPY
   # Expose Qualcomm hardware VPU (/dev/video32 decoder, /dev/video33 encoder) to unprivileged guest apps
   for vd in /dev/video32 /dev/video33; do [ -e "$vd" ] && chmod 0666 "$vd" 2>/dev/null || true; done
   # Android GKI kernels commonly disable CONFIG_USER_NS & CONFIG_PID_NS, and Samsung Knox KDP
-  # panics the hypervisor if an unprivileged UID executes a SUID-root chrome-sandbox.
-  # Strip SUID from any chrome-sandbox and configure Chromium/Electron/QtWebEngine cleanly.
-  for sb in /usr/lib/*/chrome-sandbox /opt/*/chrome-sandbox; do
-    [ -f "$sb" ] && chmod 0755 "$sb" 2>/dev/null || true
+  # panics the hypervisor (WPON) if an unprivileged UID executes ANY SUID/SGID binary
+  # (e.g. chrome-sandbox, /usr/lib/utempter/utempter spawned by konsole, unix_chkpwd, pkexec, fusermount3).
+  for sb in /usr/lib/*/chrome-sandbox /opt/*/chrome-sandbox \
+            /usr/lib/utempter/utempter /usr/bin/unix_chkpwd \
+            /usr/lib/polkit-1/polkit-agent-helper-1 /usr/bin/pkexec \
+            /usr/bin/fusermount3 /usr/bin/fusermount; do
+    [ -f "$sb" ] && chmod a-s "$sb" 2>/dev/null || true
   done
+  NO_NS_SANDBOX=0
+  if [ -r /proc/config.gz ] && ! zcat /proc/config.gz 2>/dev/null | grep -q '^CONFIG_USER_NS=y$' && ! zcat /proc/config.gz 2>/dev/null | grep -q '^CONFIG_PID_NS=y$'; then
+    NO_NS_SANDBOX=1
+  fi
+  if [ "$NO_NS_SANDBOX" = 1 ]; then
+    find /usr/bin /usr/lib /opt -xdev -type f \( -perm -4000 -o -perm -2000 \) -exec chmod a-s {} + 2>/dev/null || true
+  fi
   if [ -d /etc/pacman.d/hooks ] && [ -w /etc/pacman.d/hooks ] 2>/dev/null; then
-    if [ ! -f /etc/pacman.d/hooks/99-oneos-chrome-sandbox.hook ]; then
-      cat > /etc/pacman.d/hooks/99-oneos-chrome-sandbox.hook <<'CHHOOK'
+    rm -f /etc/pacman.d/hooks/99-oneos-chrome-sandbox.hook 2>/dev/null || true
+    if [ ! -f /etc/pacman.d/hooks/99-oneos-kdp-nosuid.hook ]; then
+      cat > /etc/pacman.d/hooks/99-oneos-kdp-nosuid.hook <<'CHHOOK'
 [Trigger]
 Operation = Install
 Operation = Upgrade
 Type = Path
-Target = usr/lib/*/chrome-sandbox
-Target = opt/*/chrome-sandbox
+Target = usr/bin/*
+Target = usr/lib/*
+Target = opt/*
 
 [Action]
-Description = [oneos-linux] Stripping SUID from chrome-sandbox (Android kernel lacks PID_NS and Samsung KDP panics on SUID)
+Description = [oneos-linux] Stripping SUID/SGID bits (Android kernel lacks USER_NS and Samsung KDP panics with WPON on SUID/SGID)
 When = PostTransaction
-Exec = /usr/bin/sh -c 'for f in /usr/lib/*/chrome-sandbox /opt/*/chrome-sandbox; do [ -f "$f" ] && chmod 0755 "$f" 2>/dev/null || true; done'
+Exec = /usr/bin/sh -c 'find /usr/bin /usr/lib /opt -xdev -type f \( -perm -4000 -o -perm -2000 \) -exec chmod a-s {} + 2>/dev/null || true'
 CHHOOK
     fi
     if [ ! -f /etc/pacman.d/hooks/99-oneos-ksycoca.hook ]; then
@@ -814,10 +826,6 @@ When = PostTransaction
 Exec = /usr/bin/sh -c 'command -v kbuildsycoca6 >/dev/null 2>&1 || exit 0; for rd in /run/user/*; do [ -S "$rd/bus" ] || continue; uid=${rd##*/}; usr=$(id -nu "$uid" 2>/dev/null) || continue; home=$(getent passwd "$usr" | cut -d: -f6); [ -d "$home" ] || continue; setpriv --reuid="$uid" --regid="$uid" --init-groups env HOME="$home" USER="$usr" XDG_RUNTIME_DIR="$rd" XDG_MENU_PREFIX=plasma- XDG_DATA_DIRS=/usr/local/share:/usr/share DBUS_SESSION_BUS_ADDRESS="unix:path=$rd/bus" kbuildsycoca6 --noincremental >/dev/null 2>&1 || true; done'
 SYHOOK
     fi
-  fi
-  NO_NS_SANDBOX=0
-  if [ -r /proc/config.gz ] && ! zcat /proc/config.gz 2>/dev/null | grep -q '^CONFIG_USER_NS=y$' && ! zcat /proc/config.gz 2>/dev/null | grep -q '^CONFIG_PID_NS=y$'; then
-    NO_NS_SANDBOX=1
   fi
   if [ "$NO_NS_SANDBOX" = 1 ]; then
     export QTWEBENGINE_DISABLE_SANDBOX=1 ELECTRON_DISABLE_SANDBOX=1

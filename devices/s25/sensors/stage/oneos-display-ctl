@@ -128,41 +128,50 @@ pick_dp_scale() {
       *) echo "$saved"; return ;;
     esac
   fi
-  # Auto-pick comfortable HiDPI scale from DP-1 physical mode width
+  # Auto-pick comfortable HiDPI scale from DP-1 max physical dimension
+  # (handles both landscape 1920x1080 and portrait-native 1080x1920 portable monitors!)
   pmode=$(head -n 1 /sys/class/drm/card0-DP-1/modes 2>/dev/null || true)
   pw=${pmode%%x*}
+  ph=${pmode#*x}; ph=${ph%%[^0-9]*}
   case "$pw" in ''|*[!0-9]*) pw=1920 ;; esac
-  if [ "$pw" -ge 3200 ]; then
-    echo "2"
-  elif [ "$pw" -ge 2200 ]; then
-    echo "1.5"
-  elif [ "$pw" -ge 1600 ]; then
-    echo "1.25"
+  case "$ph" in ''|*[!0-9]*) ph=1080 ;; esac
+  pmax=$pw
+  [ "$ph" -gt "$pmax" ] && pmax=$ph
+  if [ "$pmax" -ge 3200 ]; then
+    auto_sc="2"
+  elif [ "$pmax" -ge 2200 ]; then
+    auto_sc="1.75"
+  elif [ "$pmax" -ge 1600 ]; then
+    auto_sc="1.5"
   else
-    echo "1"
+    auto_sc="1.25"
   fi
+  printf '%s\n' "$auto_sc" > /tmp/oneos-dp-scale 2>/dev/null || true
+  echo "$auto_sc"
 }
 
 apply_dp_below() {
   # DEFAULT: DSI-1 stays at 0,0 (screen 0, primary, 1080x2340@120 scale 3) so Plasma Mobile's
   # Status Bar, Folio, and Navigation Bar NEVER migrate onto DP-1!
-  # DP-1 sits cleanly at 0,780 with crisp auto-HiDPI scaling: ZERO overlap in portrait OR landscape!
-  sc=$(pick_dp_scale "${1:-}")
+  # Outer DP-1 runs at crisp 1:1 physical pixels (scale 1, position 0,780 = zero overlap)
+  # while oneos-dex-session applies crisp HiDPI scaling ($sc) across Plasma Desktop, Qt, GTK,
+  # Chromium, Breeze titlebars, and cursor (KWin's nested Wayland backend locks WL-0 to Scale 1).
+  pick_dp_scale "${1:-}" >/dev/null
   kscreen-doctor \
     output.DSI-1.enable output.DSI-1.mirror.none output.DSI-1.mode.1080x2340@120 \
     output.DSI-1.scale.3 output.DSI-1.position.0,0 output.DSI-1.primary \
-    output.DP-1.enable output.DP-1.mirror.none output.DP-1.position.0,780 output.DP-1.scale."$sc" >/dev/null 2>&1 || true
+    output.DP-1.enable output.DP-1.mirror.none output.DP-1.position.0,780 output.DP-1.scale.1 >/dev/null 2>&1 || true
   printf 'D\n' > /tmp/oneos-dp-side 2>/dev/null || true
   configure_input_devices
 }
 
 apply_dp_left() {
-  sc=$(pick_dp_scale "${1:-}")
-  kscreen-doctor output.DP-1.enable output.DP-1.mirror.none output.DP-1.scale."$sc" >/dev/null 2>&1 || true
+  pick_dp_scale "${1:-}" >/dev/null
+  kscreen-doctor output.DP-1.enable output.DP-1.mirror.none output.DP-1.scale.1 >/dev/null 2>&1 || true
   sleep 0.2
-  dp_w=$(get_output_width DP-1 1600)
+  dp_w=$(get_output_width DP-1 1920)
   kscreen-doctor \
-    output.DP-1.enable output.DP-1.mirror.none output.DP-1.position.0,0 output.DP-1.scale."$sc" \
+    output.DP-1.enable output.DP-1.mirror.none output.DP-1.position.0,0 output.DP-1.scale.1 \
     output.DSI-1.enable output.DSI-1.mirror.none output.DSI-1.mode.1080x2340@120 \
     output.DSI-1.scale.3 output.DSI-1.position."$dp_w",0 output.DSI-1.primary >/dev/null 2>&1 || true
   printf 'L\n' > /tmp/oneos-dp-side 2>/dev/null || true
@@ -170,12 +179,12 @@ apply_dp_left() {
 }
 
 apply_dp_right() {
-  sc=$(pick_dp_scale "${1:-}")
+  pick_dp_scale "${1:-}" >/dev/null
   dsi_w=$(get_output_width DSI-1 360)
   kscreen-doctor \
     output.DSI-1.enable output.DSI-1.mirror.none output.DSI-1.mode.1080x2340@120 \
     output.DSI-1.scale.3 output.DSI-1.position.0,0 output.DSI-1.primary \
-    output.DP-1.enable output.DP-1.mirror.none output.DP-1.position."$dsi_w",0 output.DP-1.scale."$sc" >/dev/null 2>&1 || true
+    output.DP-1.enable output.DP-1.mirror.none output.DP-1.position."$dsi_w",0 output.DP-1.scale.1 >/dev/null 2>&1 || true
   printf 'R\n' > /tmp/oneos-dp-side 2>/dev/null || true
   configure_input_devices
 }
@@ -251,7 +260,7 @@ case "$cmd" in
     sleep 0.3
     start_dex_desktop
     # Re-bind any late-enumerating USB-C monitor touchscreen onto DP-1 (while keeping sec_touchscreen on DSI-1)
-    ( sleep 1.5; configure_input_devices; sleep 2.0; configure_input_devices ) &
+    ( sleep 1.5; configure_input_devices; sleep 2.0; configure_input_devices ) </dev/null >/dev/null 2>&1 &
     echo "ok"
     ;;
   auto-dp-off)

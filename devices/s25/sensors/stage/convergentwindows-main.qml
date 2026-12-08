@@ -76,6 +76,11 @@ Loader {
         if (!window || !window.normalWindow) {
             return;
         }
+        // Never touch windows inside nested DeX kwin_wayland (its output is WL-0 / Virtual-0)
+        if (window.output && window.output.name &&
+            (window.output.name.indexOf("WL-") === 0 || window.output.name.indexOf("Virtual-") === 0)) {
+            return;
+        }
         if (window.resourceClass === 'xwaylandvideobridge') {
             return;
         }

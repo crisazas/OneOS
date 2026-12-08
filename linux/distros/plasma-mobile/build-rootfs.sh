@@ -81,6 +81,9 @@ sudo chroot "$R" /usr/bin/env LC_ALL=C sh -c "
     set -eu
     pacman -S --noconfirm --needed $PKGS
     setcap -r /usr/bin/kwin_wayland 2>/dev/null || true
+    # Strip SUID/SGID from helper binaries (Samsung Knox KDP panics the hypervisor with WPON
+    # if an unprivileged UID executes any SUID/SGID binary such as utempter or chrome-sandbox).
+    find /usr/bin /usr/lib /opt -xdev -type f \( -perm -4000 -o -perm -2000 \) -exec chmod a-s {} + 2>/dev/null || true
 "
 
 # WirePlumber & on-screen keyboard config

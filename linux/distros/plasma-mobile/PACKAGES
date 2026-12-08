@@ -28,6 +28,12 @@ plasma-workspace
 plasma-mobile
 plasma-desktop
 plasma-settings
+kinfocenter
+kdeplasma-addons
+breeze-gtk
+kde-gtk-config
+tesseract-data-eng
+spectacle
 powerdevil
 bluedevil
 kscreenlocker
@@ -51,9 +57,12 @@ noto-fonts
 noto-fonts-emoji
 ttf-dejavu
 
-# Mobile apps (official KDE Plasma Mobile Kirigami suite + core tools)
+# Mobile & Desktop apps (official KDE Plasma Mobile + Plasma Desktop DeX suite)
 qmlkonsole
+konsole
 dolphin
+kate
+gwenview
 firefox
 kclock
 kalk
@@ -68,6 +77,7 @@ marknote
 elisa
 ark
 discover
+packagekit-qt6
 plasma-systemmonitor
 
 # Audio / Power / Network / Bluetooth / Sensors / Camera

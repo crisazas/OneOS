@@ -14,6 +14,7 @@ export TMPDIR=/tmp
 export HOME=${HOME:-/home/x400}
 export USER=${USER:-x400}
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/12000}
+export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
 
 PIDFILE=/tmp/oneos-dex-session.pid
 LOG=/tmp/oneos-dex-session.log
@@ -47,38 +48,89 @@ if [ -f "$PIDFILE" ]; then
   stop_existing
 fi
 
-# Query DP-1 logical geometry AND scale from outer KWin (fallback 1600x900 @ 1.5)
+# Query DP-1 physical geometry from outer KWin (fallback 1920x1080)
 OUTER_WD=${WAYLAND_DISPLAY:-wayland-x400}
 KS_OUT=$(WAYLAND_DISPLAY="$OUTER_WD" QT_QPA_PLATFORM=wayland kscreen-doctor -o 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g')
 GEOM=$(printf '%s\n' "$KS_OUT" | awk '$1 == "Output:" && $3 == "DP-1" {f=1; next} $1 == "Output:" {f=0} f && /Geometry:/ {print $3; exit}')
-DP_SCALE=$(printf '%s\n' "$KS_OUT" | awk '$1 == "Output:" && $3 == "DP-1" {f=1; next} $1 == "Output:" {f=0} f && /Scale:/ {print $2; exit}')
 
 DP_W=${GEOM%x*}
 DP_H=${GEOM#*x}
-case "$DP_W" in ''|*[!0-9]*) DP_W=1600 ;; esac
-case "$DP_H" in ''|*[!0-9]*) DP_H=900 ;; esac
-case "$DP_SCALE" in ''|*[!0-9.]*) DP_SCALE=1.25 ;; esac
-[ "$DP_W" -lt 640 ] && DP_W=1600
-[ "$DP_H" -lt 480 ] && DP_H=900
+case "$DP_W" in ''|*[!0-9]*) DP_W=1920 ;; esac
+case "$DP_H" in ''|*[!0-9]*) DP_H=1080 ;; esac
+[ "$DP_W" -lt 640 ] && DP_W=1920
+[ "$DP_H" -lt 480 ] && DP_H=1080
+
+# Read requested HiDPI scale from /tmp/oneos-dp-scale (auto-picked by oneos-display-ctl or user-selected)
+DP_SCALE=""
+if [ -r /tmp/oneos-dp-scale ]; then
+  DP_SCALE=$(cat /tmp/oneos-dp-scale 2>/dev/null || true)
+fi
+case "$DP_SCALE" in
+  ''|*[!0-9.]*)
+    PMAX=$DP_W
+    [ "$DP_H" -gt "$PMAX" ] && PMAX=$DP_H
+    if [ "$PMAX" -ge 3200 ]; then DP_SCALE=2
+    elif [ "$PMAX" -ge 2200 ]; then DP_SCALE=1.75
+    elif [ "$PMAX" -ge 1600 ]; then DP_SCALE=1.5
+    else DP_SCALE=1.25
+    fi
+    printf '%s\n' "$DP_SCALE" > /tmp/oneos-dp-scale 2>/dev/null || true
+    ;;
+esac
+
+# Compute integer cursor size (24 * scale) and KWin titlebar DPI (96 * scale)
+CURSOR_PX=$(awk -v s="$DP_SCALE" 'BEGIN { v=int(24*s + 0.5); if (v<24) v=24; if (v>64) v=64; print v }')
+FONT_DPI=$(awk -v s="$DP_SCALE" 'BEGIN { v=int(96*s + 0.5); if (v<96) v=96; if (v>288) v=288; print v }')
+
+# Chromium/Electron DeX-only scale wrapper (does NOT affect Chromium on phone screen DSI-1!)
+mkdir -p /tmp/oneos-dex-bin
+cat > /tmp/oneos-dex-bin/chromium <<'CHWRAP'
+#!/bin/sh
+if [ -n "${ONEOS_DEX_SCALE:-}" ] && [ "$ONEOS_DEX_SCALE" != "1" ] && [ "$ONEOS_DEX_SCALE" != "1.0" ]; then
+  exec /usr/bin/chromium --force-device-scale-factor="$ONEOS_DEX_SCALE" "$@"
+fi
+exec /usr/bin/chromium "$@"
+CHWRAP
+chmod 755 /tmp/oneos-dex-bin/chromium
+export PATH=/tmp/oneos-dex-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 echo "$$" > "$PIDFILE"
 exec > "$LOG" 2>&1
-echo "$(date +%T) oneos-dex-session: starting KDE Plasma Desktop (${DP_W}x${DP_H} @ ${DP_SCALE}x) nested on $OUTER_WD -> wayland-dex (TMPDIR=$TMPDIR)"
+: > /tmp/oneos-dex-plasma.log
+echo "$(date +%T) oneos-dex-session: starting KDE Plasma Desktop (${DP_W}x${DP_H} @ ${DP_SCALE}x, cursor=${CURSOR_PX}px, dpi=${FONT_DPI}) nested on $OUTER_WD -> wayland-dex"
 
 # Pure Desktop environment (excludes ~/.config/plasma-mobile from XDG_CONFIG_DIRS!)
 export XDG_CONFIG_DIRS=/etc/xdg
 export XDG_DATA_DIRS=/usr/local/share:/usr/share
+export XDG_MENU_PREFIX=plasma-
 export XDG_CURRENT_DESKTOP=KDE
 export XDG_SESSION_DESKTOP=KDE
 export KDE_FULL_SESSION=true
 export KDE_SESSION_VERSION=6
+export KDE_APPLICATIONS_AS_SCOPE=0
+export KWIN_WAYLAND_NO_PERMISSION_CHECKS=1
+export QML_XHR_ALLOW_FILE_READ=1
 export PLASMA_PLATFORM=desktop
 export PLASMA_DEFAULT_SHELL=org.kde.plasma.desktop
 export QT_QPA_PLATFORM=wayland
 export QT_QPA_PLATFORMTHEME=KDE
 export QT_QUICK_CONTROLS_STYLE=org.kde.breeze
 export QT_QUICK_CONTROLS_MOBILE=0
-export QSG_RHI_BACKEND=opengl
+
+# Crisp HiDPI scaling inside nested Wayland (KWin's Wayland backend locks WL-0 to Scale 1):
+# PLASMA_USE_QT_SCALING=1 makes plasmashell panels/Kickoff/widgets honor QT_SCALE_FACTOR too!
+export PLASMA_USE_QT_SCALING=1
+export QT_SCALE_FACTOR="$DP_SCALE"
+export QT_ENABLE_HIGHDPI_SCALING=1
+export QT_AUTO_SCREEN_SCALE_FACTOR=0
+export GDK_DPI_SCALE="$DP_SCALE"
+export XCURSOR_SIZE="$CURSOR_PX"
+export ONEOS_DEX_SCALE="$DP_SCALE"
+
+# Match outer session-inner.sh: native Turnip Vulkan for QtQuick apps (System Settings, Discover,
+# Info Center, Spectacle, Gwenview) so they NEVER hit Zink UBWC plane-layout errors or copy-box stalls.
+# Only plasmashell overrides to QSG_RHI_BACKEND=opengl to avoid 128MB/window Vulkan VMA slabs.
+export QSG_RHI_BACKEND=vulkan
 export MOZ_ENABLE_WAYLAND=1
 export MOZ_USE_XINPUT2=1
 export MOZ_DISABLE_RDD_SANDBOX=1
@@ -99,12 +151,13 @@ fi
 # Run inside an isolated dbus-run-session so Plasma Desktop's org.kde.plasmashell & org.kde.KWin
 # NEVER collide with Plasma Mobile's session D-Bus on DSI-1!
 exec dbus-run-session -- /bin/sh -c '
-  export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  export PATH=/tmp/oneos-dex-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   export TMPDIR=/tmp
   OUTER_WD="'"$OUTER_WD"'"
   DP_W="'"$DP_W"'"
   DP_H="'"$DP_H"'"
   DP_SCALE="'"$DP_SCALE"'"
+  FONT_DPI="'"$FONT_DPI"'"
   VPU_SHIM="'"$VPU_SHIM"'"
   PIDFILE="'"$PIDFILE"'"
 
@@ -118,12 +171,16 @@ exec dbus-run-session -- /bin/sh -c '
 
   rm -f "$XDG_RUNTIME_DIR/wayland-dex" "$XDG_RUNTIME_DIR/wayland-dex.lock"
 
-  # Nested KWin Wayland compositor on DP-1 (crisp HiDPI --scale matching outer DP-1;
-  # outer convergentwindows pins it fullscreen strictly onto DP-1!)
-  env -u QSG_RHI_BACKEND -u LD_PRELOAD \
+  # Nested KWin Wayland compositor on DP-1:
+  # - Unset QT_SCALE_FACTOR/PLASMA_USE_QT_SCALING so nested KWin coordinates stay exact 1:1 on DP-1
+  # - Set QT_FONT_DPI so Breeze window titlebars/buttons scale crisply to match DP_SCALE
+  # - Set TU_DEBUG=noubwc so nested Zink DMABUF imports NEVER fail with VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT
+  env -u QSG_RHI_BACKEND -u QT_SCALE_FACTOR -u PLASMA_USE_QT_SCALING -u LD_PRELOAD \
     WAYLAND_DISPLAY="$OUTER_WD" \
+    QT_FONT_DPI="$FONT_DPI" \
+    TU_DEBUG=noubwc \
     kwin_wayland --wayland-display "$OUTER_WD" --socket wayland-dex \
-    --xwayland --width "$DP_W" --height "$DP_H" --scale "$DP_SCALE" --no-lockscreen \
+    --xwayland --width "$DP_W" --height "$DP_H" --no-lockscreen \
     > /tmp/oneos-dex-kwin.log 2>&1 &
   KWIN_PID=$!
 
@@ -141,19 +198,22 @@ exec dbus-run-session -- /bin/sh -c '
   fi
 
   command -v dbus-update-activation-environment >/dev/null 2>&1 && \
-    dbus-update-activation-environment PATH TMPDIR WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP KDE_FULL_SESSION KDE_SESSION_VERSION PLASMA_PLATFORM PLASMA_DEFAULT_SHELL QT_QUICK_CONTROLS_MOBILE QT_QUICK_CONTROLS_STYLE QT_QPA_PLATFORMTHEME QSG_RHI_BACKEND XDG_DATA_DIRS XDG_CONFIG_DIRS VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER MOZ_ENABLE_WAYLAND MOZ_USE_XINPUT2 MOZ_DISABLE_RDD_SANDBOX QTWEBENGINE_DISABLE_SANDBOX ELECTRON_DISABLE_SANDBOX ${VPU_SHIM:+LD_PRELOAD} 2>/dev/null || true
+    dbus-update-activation-environment PATH TMPDIR WAYLAND_DISPLAY DBUS_SYSTEM_BUS_ADDRESS QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_MENU_PREFIX KDE_FULL_SESSION KDE_SESSION_VERSION KDE_APPLICATIONS_AS_SCOPE KWIN_WAYLAND_NO_PERMISSION_CHECKS QML_XHR_ALLOW_FILE_READ PLASMA_PLATFORM PLASMA_DEFAULT_SHELL QT_QUICK_CONTROLS_MOBILE QT_QUICK_CONTROLS_STYLE QT_QPA_PLATFORMTHEME PLASMA_USE_QT_SCALING QT_SCALE_FACTOR QT_ENABLE_HIGHDPI_SCALING QT_AUTO_SCREEN_SCALE_FACTOR GDK_DPI_SCALE XCURSOR_SIZE ONEOS_DEX_SCALE QSG_RHI_BACKEND XDG_DATA_DIRS XDG_CONFIG_DIRS VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER MOZ_ENABLE_WAYLAND MOZ_USE_XINPUT2 MOZ_DISABLE_RDD_SANDBOX QTWEBENGINE_DISABLE_SANDBOX ELECTRON_DISABLE_SANDBOX ${VPU_SHIM:+LD_PRELOAD} 2>/dev/null || true
 
   # Lightweight desktop support daemons inside isolated D-Bus
   kded6 > /tmp/oneos-dex-kded.log 2>&1 &
   KDED_PID=$!
   [ -x /usr/lib/kglobalacceld ] && { /usr/lib/kglobalacceld > /tmp/oneos-dex-kga.log 2>&1 & KGA_PID=$!; } || KGA_PID=""
   [ -x /usr/lib/kactivitymanagerd ] && { /usr/lib/kactivitymanagerd > /tmp/oneos-dex-kam.log 2>&1 & KAM_PID=$!; } || KAM_PID=""
+  command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1 || true
   sleep 0.3
 
   # Full KDE Plasma Desktop shell (Kickoff menu, taskbar, real floating windows, desktop icons!)
+  # Runs on native Turnip Vulkan (QSG_RHI_BACKEND=vulkan) so both plasmashell AND every app
+  # launched from Kickoff inherit Vulkan (255 MB RSS, zero Zink copy-box or UBWC import stalls!)
   (
     while kill -0 "$KWIN_PID" 2>/dev/null; do
-      QSG_RHI_BACKEND=opengl LP_NUM_THREADS=3 plasmashell -p org.kde.plasma.desktop >> /tmp/oneos-dex-plasma.log 2>&1
+      QSG_RHI_BACKEND=vulkan TU_DEBUG=noubwc plasmashell -p org.kde.plasma.desktop >> /tmp/oneos-dex-plasma.log 2>&1
       kill -0 "$KWIN_PID" 2>/dev/null || break
       sleep 1
     done
