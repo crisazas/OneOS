@@ -645,6 +645,13 @@ class RtpSession:
                 continue
             pcm = bytes(acc[:320])
             del acc[:320]
+            # Honor CallAudio MuteMic (/tmp/x400-mic-mute)
+            try:
+                with open("/tmp/x400-mic-mute") as mf:
+                    if mf.read(2).strip() == "1":
+                        pcm = _SILENCE_320
+            except Exception:
+                pass
             self._send_tx_frame(pcm, first)
             first = False
 
@@ -744,16 +751,45 @@ class ActiveCall:
         self.offer_codec = ("AMR", 96, True, 101)
 
 
+def _set_audio_route(route: str, only_if_media: bool = False):
+    p = "/tmp/x400-audio-route"
+    try:
+        if only_if_media and os.path.exists(p):
+            cur = open(p).read().strip()
+            if cur in ("earpiece", "speaker"):
+                return
+        with open(p, "w") as f:
+            f.write(route + "\n")
+    except Exception:
+        pass
+
+
+def _encode_bcd_addr(num: str) -> bytes:
+    """Encode E.164 / national phone number as 3GPP TS 24.011 RP-Address (len, TOA, semi-octets)."""
+    intl = num.startswith("+")
+    digits = re.sub(r"[^0-9]", "", num)
+    if not digits:
+        return b"\x00"
+    out = bytearray([0x91 if intl else 0x81])
+    for i in range(0, len(digits), 2):
+        lo = int(digits[i])
+        hi = int(digits[i + 1]) if i + 1 < len(digits) else 0x0F
+        out.append((hi << 4) | lo)
+    return bytes([len(out)]) + bytes(out)
+
+
 class VolteDaemon:
-    def __init__(self, ril_sock: str, sock_path: str, slot: int = 0):
+    def __init__(self, ril_sock: str, sock_path: str, slot: int = 0, broadcaster=None):
         self.ril_sock = ril_sock
         self.sock_path = sock_path
         self.slot = slot
+        self._broadcaster = broadcaster
         self.stop_ev = threading.Event()
         self.lock = threading.Lock()
         self.clients = []
 
-        # IMS / SIP state
+        # IMS / SIP state (per-slot isolated routing table, ports, and XFRM reqids)
+        self.rt_table = 1055 + slot
         self.registered = False
         self.ifname = ""
         self.local_ip = ""
@@ -763,6 +799,7 @@ class VolteDaemon:
         self.imei = ""
         self.imei_urn = ""
         self.op_code = "334020"
+        self.smsc = ""
         self.impi = ""
         self.impu = ""
         self.p_assoc_uri = ""
@@ -770,8 +807,8 @@ class VolteDaemon:
         self.service_route = ""
         self.sec_client = ""
         self.sec_verify = ""
-        self.port_c = 6100
-        self.port_s = 6102
+        self.port_c = 6100 + slot * 100
+        self.port_s = 6102 + slot * 100
         self.s_port_c = 9950
         self.s_port_s = 9900
         self.reg_call_id = ""
@@ -780,6 +817,12 @@ class VolteDaemon:
         self.reg_expires = 3600
         self.next_rereg = 0.0
         self.last_auth_hdr = ""
+        self.xfrm_entries = []  # (src, dst, spi, sel, dir) owned by this slot
+
+        # Pending IMS SMS transactions: call_id -> (Event, dict result), rp_mr -> (Event, dict result)
+        self.sms_mr = random.randint(1, 200)
+        self.sms_wait = {}
+        self.sms_rp_wait = {}
 
         self.sock_c = None
         self.sock_s = None
@@ -813,6 +856,9 @@ class VolteDaemon:
         return {}
 
     def broadcast(self, obj: dict):
+        if self._broadcaster:
+            self._broadcaster(obj)
+            return
         line = (json.dumps(obj, separators=(",", ":")) + "\n").encode()
         dead = []
         with self.lock:
@@ -879,11 +925,17 @@ class VolteDaemon:
         mtu = int(ims.get("mtu_v6", 1280) or 1280)
         run_cmd(f"ip link set {self.ifname} up mtu {mtu}")
         run_cmd(f"ip -6 addr replace {addr_cidr} dev {self.ifname} nodad")
-        run_cmd(f"ip -6 rule del from {self.local_ip}/128 table 1055 2>/dev/null || true")
-        run_cmd(f"ip -6 rule add from {self.local_ip}/128 pref 500 table 1055")
-        run_cmd(f"ip -6 route replace default dev {self.ifname} table 1055")
+        run_cmd(f"ip -6 rule del from {self.local_ip}/128 table {self.rt_table} 2>/dev/null || true")
+        run_cmd(f"ip -6 rule add from {self.local_ip}/128 pref {500 + self.slot} table {self.rt_table}")
+        run_cmd(f"ip -6 route replace default dev {self.ifname} table {self.rt_table}")
         run_cmd(f"ip -6 route replace {self.pcscf}/128 dev {self.ifname} table main")
         return True
+
+    def _clear_xfrm(self):
+        for src, dst, spi, sel, d in self.xfrm_entries:
+            run_cmd(f"ip xfrm state delete src {src} dst {dst} proto esp spi {spi} 2>/dev/null || true")
+            run_cmd(f"ip xfrm policy delete src {src}/128 dst {dst}/128 {sel} dir {d} 2>/dev/null || true")
+        self.xfrm_entries.clear()
 
     def _install_xfrm(self, spi_c: int, spi_s: int, ss: dict, ck: bytes, ik: bytes):
         self.s_port_c = int(ss["port-c"])
@@ -904,17 +956,20 @@ class VolteDaemon:
         else:
             enc_arg = "enc 'ecb(cipher_null)' ''"
 
-        run_cmd("ip xfrm state flush")
-        run_cmd("ip xfrm policy flush")
+        self._clear_xfrm()
+        rb = 10 + self.slot * 10
         sas = [
-            (self.local_ip, self.pcscf, s_spi_s, f"sport {self.port_c} dport {self.s_port_s}", 10, "out"),
-            (self.local_ip, self.pcscf, s_spi_c, f"sport {self.port_s} dport {self.s_port_c}", 13, "out"),
-            (self.pcscf, self.local_ip, spi_c, f"dport {self.port_c}", 11, "in"),
-            (self.pcscf, self.local_ip, spi_s, f"dport {self.port_s}", 12, "in"),
+            (self.local_ip, self.pcscf, s_spi_s, f"sport {self.port_c} dport {self.s_port_s}", rb + 0, "out"),
+            (self.local_ip, self.pcscf, s_spi_c, f"sport {self.port_s} dport {self.s_port_c}", rb + 3, "out"),
+            (self.pcscf, self.local_ip, spi_c, f"dport {self.port_c}", rb + 1, "in"),
+            (self.pcscf, self.local_ip, spi_s, f"dport {self.port_s}", rb + 2, "in"),
         ]
         for src, dst, spi, sel, reqid, d in sas:
+            run_cmd(f"ip xfrm state delete src {src} dst {dst} proto esp spi {spi} 2>/dev/null || true")
+            run_cmd(f"ip xfrm policy delete src {src}/128 dst {dst}/128 {sel} dir {d} 2>/dev/null || true")
             run_cmd(f"ip xfrm state add src {src} dst {dst} proto esp spi {spi} reqid {reqid} mode transport {auth_arg} {enc_arg} sel src {src}/128 dst {dst}/128 {sel}")
             run_cmd(f"ip xfrm policy add src {src}/128 dst {dst}/128 {sel} dir {d} tmpl src {src} dst {dst} proto esp reqid {reqid} mode transport")
+            self.xfrm_entries.append((src, dst, spi, sel, d))
 
     def _build_register(self, via_port: int, cseq: int, auth_hdr: str, sec_verify: str = "", expires: int = 600000) -> str:
         branch = f"z9hG4bK{random.randint(10000000, 99999999)}"
@@ -926,7 +981,7 @@ class VolteDaemon:
             f"To: <{self.impu}>",
             f"Call-ID: {self.reg_call_id}",
             f"CSeq: {cseq} REGISTER",
-            f'Contact: <sip:{self.imsi}@[{self.local_ip}]:{self.port_s};transport=udp>;+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel";audio;+sip.instance="<{self.imei_urn}>"',
+            f'Contact: <sip:{self.imsi}@[{self.local_ip}]:{self.port_s};transport=udp>;+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel";+g.3gpp.smsip;audio;+sip.instance="<{self.imei_urn}>"',
             f"Expires: {expires}",
             f"Authorization: {auth_hdr}",
             f"Security-Client: {self.sec_client}",
@@ -975,8 +1030,7 @@ class VolteDaemon:
             return False
 
         self._close_sip_sockets()
-        run_cmd("ip xfrm state flush")
-        run_cmd("ip xfrm policy flush")
+        self._clear_xfrm()
 
         spi_c = random.randint(0x20000, 0x90000)
         spi_s = spi_c + 1
@@ -1161,6 +1215,125 @@ class VolteDaemon:
         if self.sock_s:
             self.sock_s.sendto(msg.encode(), dst)
 
+    def _send_sip_bytes(self, data: bytes):
+        if self.sock_c:
+            self.sock_c.sendto(data, (self.pcscf, self.s_port_s))
+
+    def _get_smsc(self) -> str:
+        if self.smsc:
+            return self.smsc
+        res = self.ril_cmd(f"GET_SMSC {self.slot}", timeout=4.0)
+        raw = res.get("smsc", "") or ""
+        m = re.search(r"(\+?[0-9]{5,20})", raw)
+        if m:
+            num = m.group(1)
+            # GSM 27.007 / Android RIL returns '"5294100001410",145' where 145 (0x91) = international (+)
+            if ",145" in raw and not num.startswith("+"):
+                num = "+" + num
+            self.smsc = num
+            vlog(f"slot{self.slot+1} SIM SMSC={self.smsc}")
+            return self.smsc
+        if self.op_code == "334020":
+            self.smsc = "+5294100001410"
+            return self.smsc
+        return ""
+
+    def send_sms_ims(self, pdu_hex: str):
+        """Send 3GPP TS 24.341 MO SMS over IMS (SIP MESSAGE application/vnd.3gpp.sms)."""
+        if not self.registered or not self.sock_c:
+            return False, -1, "not_registered"
+        try:
+            tpdu = bytes.fromhex(pdu_hex.strip())
+        except Exception:
+            return False, -1, "bad_pdu"
+        if not tpdu:
+            return False, -1, "empty_pdu"
+
+        smsc = self._get_smsc()
+        self.sms_mr = (self.sms_mr + 1) & 0xFF
+        mr = self.sms_mr
+        rp_da = _encode_bcd_addr(smsc) if smsc else b"\x00"
+        # 3GPP TS 24.011 RP-DATA (MS -> Network): 0x00, RP-MR, RP-OA(0), RP-DA, RP-UD len, TPDU
+        rp_data = bytes([0x00, mr, 0x00]) + rp_da + bytes([len(tpdu)]) + tpdu
+
+        cid = f"sms-{random.randint(100000, 9999999)}@{self.local_ip}"
+        ltag = f"os{random.randint(10000, 99999)}"
+        branch = f"z9hG4bK{random.randint(10000000, 99999999)}"
+        psi = f"sip:{smsc}@{self.domain};user=phone" if smsc else f"sip:{self.domain}"
+        from_uri = self.p_assoc_uri or self.impu
+        routes = [f"<sip:[{self.pcscf}]:{self.s_port_s};lr>"]
+        if self.service_route:
+            routes.append(self.service_route)
+
+        hdr_lines = [
+            f"MESSAGE {psi} SIP/2.0",
+            f"Via: SIP/2.0/UDP [{self.local_ip}]:{self.port_c};branch={branch};rport",
+            "Max-Forwards: 70",
+            f"Route: {', '.join(routes)}",
+            f"From: <{from_uri}>;tag={ltag}",
+            f"To: <{psi}>",
+            f"Call-ID: {cid}",
+            "CSeq: 1 MESSAGE",
+            f"P-Preferred-Identity: <{from_uri}>",
+            f"P-Access-Network-Info: 3GPP-E-UTRAN-FDD;utran-cell-id-3gpp={self.op_code}00010000001",
+            "Request-Disposition: no-fork",
+            "Accept-Contact: *;+g.3gpp.smsip;explicit;require",
+            f"Security-Verify: {self.sec_verify}",
+            "User-Agent: OneOS-VoLTE/1.0",
+            "Content-Type: application/vnd.3gpp.sms",
+            "Content-Transfer-Encoding: binary",
+            f"Content-Length: {len(rp_data)}",
+            "", "",
+        ]
+        ev = threading.Event()
+        st = {"code": 0}
+        rp_ev = threading.Event()
+        rp_st = {"ok": None, "cause": 0}
+        self.sms_wait[cid] = (ev, st)
+        self.sms_rp_wait[mr] = (rp_ev, rp_st)
+        vlog(f"slot{self.slot+1} IMS SMS MESSAGE -> {psi} (mr={mr} tpdu={len(tpdu)}B rp={len(rp_data)}B hex={rp_data.hex()})")
+        self._send_sip_bytes("\r\n".join(hdr_lines).encode("utf-8") + rp_data)
+        ev.wait(timeout=8.0)
+        self.sms_wait.pop(cid, None)
+        code = st.get("code", 0)
+        if code in (200, 202):
+            vlog(f"slot{self.slot+1} IMS SMS SIP {code} (mr={mr}), waiting for RP-ACK...")
+            rp_ev.wait(timeout=6.0)
+            self.sms_rp_wait.pop(mr, None)
+            if rp_st["ok"] is False:
+                return False, -1, f"rp_err_{rp_st['cause']}"
+            return True, mr, "ok"
+        self.sms_rp_wait.pop(mr, None)
+        vlog(f"slot{self.slot+1} IMS SMS failed (SIP {code})")
+        return False, -1, f"sip_{code}"
+
+    def _send_rp_ack(self, to_uri: str, mr: int):
+        cid = f"smsack-{random.randint(100000, 9999999)}@{self.local_ip}"
+        ltag = f"oa{random.randint(10000, 99999)}"
+        branch = f"z9hG4bK{random.randint(10000000, 99999999)}"
+        from_uri = self.p_assoc_uri or self.impu
+        routes = [f"<sip:[{self.pcscf}]:{self.s_port_s};lr>"]
+        if self.service_route:
+            routes.append(self.service_route)
+        rp_ack = bytes([0x02, mr & 0xFF])
+        hdr_lines = [
+            f"MESSAGE {to_uri} SIP/2.0",
+            f"Via: SIP/2.0/UDP [{self.local_ip}]:{self.port_c};branch={branch};rport",
+            "Max-Forwards: 70",
+            f"Route: {', '.join(routes)}",
+            f"From: <{from_uri}>;tag={ltag}",
+            f"To: <{to_uri}>",
+            f"Call-ID: {cid}",
+            "CSeq: 1 MESSAGE",
+            f"P-Preferred-Identity: <{from_uri}>",
+            f"Security-Verify: {self.sec_verify}",
+            "Content-Type: application/vnd.3gpp.sms",
+            "Content-Transfer-Encoding: binary",
+            f"Content-Length: {len(rp_ack)}",
+            "", "",
+        ]
+        self._send_sip_bytes("\r\n".join(hdr_lines).encode("utf-8") + rp_ack)
+
     def dial(self, number: str) -> bool:
         if not self.registered or not self.sock_c:
             return False
@@ -1210,7 +1383,8 @@ class VolteDaemon:
             sdp,
         ]
         c.inv_branch = branch
-        vlog(f"VoLTE INVITE -> {c.remote_uri} (rtp_port={rtp_port})")
+        _set_audio_route("earpiece", only_if_media=True)
+        vlog(f"slot{self.slot+1} VoLTE INVITE -> {c.remote_uri} (rtp_port={rtp_port})")
         self._send_sip("\r\n".join(lines))
         self.push_calls_event()
         return True
@@ -1240,6 +1414,7 @@ class VolteDaemon:
         ]
         self._send_sip_reply("\r\n".join(lines), (self.pcscf, self.s_port_c))
         c.state = 0  # ACTIVE
+        _set_audio_route("earpiece", only_if_media=True)
         if c.rtp:
             c.rtp.start(send_tx=True)
         vlog(f"VoLTE answered incoming call from {c.number}")
@@ -1320,6 +1495,12 @@ class VolteDaemon:
                 except Exception:
                     pass
                 c.rtp_sock = None
+        _set_audio_route("media", only_if_media=False)
+        try:
+            with open("/tmp/x400-mic-mute", "w") as mf:
+                mf.write("0\n")
+        except Exception:
+            pass
         self.push_calls_event()
 
     def _send_ack(self, c: ActiveCall, cseq_num: int):
@@ -1382,8 +1563,16 @@ class VolteDaemon:
             c.rtp.update(rip, rport, cname, pt, oa, dtmf_pt)
         c.rtp.start(send_tx=send_tx)
 
-    def _handle_sip_packet(self, raw: str, addr):
-        first, hdrs, body = parse_sip(raw)
+    def _handle_sip_packet(self, raw_bytes: bytes, addr):
+        sep = raw_bytes.find(b"\r\n\r\n")
+        if sep >= 0:
+            hdr_txt = raw_bytes[:sep].decode("utf-8", errors="ignore")
+            raw_body = raw_bytes[sep + 4 :]
+        else:
+            hdr_txt = raw_bytes.decode("utf-8", errors="ignore")
+            raw_body = b""
+        first, hdrs, _ = parse_sip(hdr_txt + "\r\n\r\n")
+        body = raw_body.decode("utf-8", errors="ignore")
         if not first:
             return
 
@@ -1396,6 +1585,12 @@ class VolteDaemon:
             cseq_num = int(cseq_parts[0]) if cseq_parts and cseq_parts[0].isdigit() else 1
             method = cseq_parts[1].upper() if len(cseq_parts) > 1 else ""
             call_id = hdrs.get("call-id", [""])[0]
+
+            if method == "MESSAGE" and call_id in self.sms_wait:
+                ev, st = self.sms_wait[call_id]
+                st["code"] = code
+                ev.set()
+                return
 
             if method == "REGISTER" and code == 200:
                 exp_m = re.search(r"expires=(\d+)", " ".join(hdrs.get("contact", [])), re.IGNORECASE)
@@ -1540,6 +1735,49 @@ class VolteDaemon:
             self._teardown_call()
             return
 
+        if method == "MESSAGE":
+            lines = ["SIP/2.0 200 OK"] + [f"Via: {v}" for v in vias] + [
+                f"From: {from_h}",
+                f"To: {to_h}" + ("" if ";tag=" in to_h.lower() else f";tag=m{random.randint(1000,9999)}"),
+                f"Call-ID: {call_id}", f"CSeq: {cseq_h}", "Content-Length: 0", "", "",
+            ]
+            self._send_sip_reply("\r\n".join(lines), reply_dst)
+            ctype = " ".join(hdrs.get("content-type", [])).lower()
+            if "vnd.3gpp.sms" in ctype and len(raw_body) >= 2:
+                rp_mti = raw_body[0] & 0x07
+                rp_mr = raw_body[1]
+                if rp_mti == 1 and len(raw_body) >= 5:
+                    # 3GPP TS 24.011 RP-DATA (Network -> MS): inbound SMS over IMS!
+                    off = 2
+                    oa_len = raw_body[off]; off += 1 + oa_len
+                    if off < len(raw_body):
+                        da_len = raw_body[off]; off += 1 + da_len
+                    if off < len(raw_body):
+                        ud_len = raw_body[off]; off += 1
+                        tpdu = raw_body[off : off + ud_len]
+                        if tpdu:
+                            vlog(f"slot{self.slot+1} inbound IMS SMS (mr={rp_mr} tpdu={len(tpdu)}B)")
+                            ack_uri = extract_uri(hdrs.get("p-asserted-identity", [from_h])[0]) or extract_uri(from_h)
+                            if ack_uri:
+                                self._send_rp_ack(ack_uri, rp_mr)
+                            # Prepend 00 (0-len SMSC) to match RIL DELIVER PDU format for oneos-mm
+                            self.broadcast({"event": "sms", "slot": self.slot, "pdu": "00" + tpdu.hex().upper()})
+                elif rp_mti in (2, 3):
+                    vlog(f"slot{self.slot+1} IMS SMS RP-ACK (mr={rp_mr} raw={raw_body.hex()})")
+                    w = self.sms_rp_wait.get(rp_mr)
+                    if w:
+                        w[1]["ok"] = True
+                        w[0].set()
+                elif rp_mti in (4, 5):
+                    cause = raw_body[3] if len(raw_body) > 3 else 0
+                    vlog(f"slot{self.slot+1} IMS SMS RP-ERROR (mr={rp_mr} cause={cause} raw={raw_body.hex()})")
+                    w = self.sms_rp_wait.get(rp_mr)
+                    if w:
+                        w[1]["ok"] = False
+                        w[1]["cause"] = cause
+                        w[0].set()
+            return
+
         if method == "ACK":
             return
 
@@ -1575,6 +1813,12 @@ class VolteDaemon:
             if self.call and self.call.rtp:
                 self.call.rtp.send_dtmf(parts[2])
             return '{"ok":true}'
+        if cmd == "SEND_SMS" and len(parts) >= 3:
+            slot = int(parts[1])
+            if slot != self.slot or not self.registered:
+                return '{"ok":false,"error":"not_registered"}'
+            ok, ref, err = self.send_sms_ims(parts[2])
+            return json.dumps({"ok": ok, "ref": ref, "error": err}, separators=(",", ":"))
         if cmd == "CALL_LIST":
             calls = []
             if self.call:
@@ -1639,15 +1883,18 @@ class VolteDaemon:
         if os.path.exists(self.sock_path):
             os.unlink(self.sock_path)
 
-    def run(self):
-        threading.Thread(target=self._server_loop, daemon=True).start()
+    def run_slot_loop(self):
         retry_at = 0.0
+        fail_streak = 0
         while not self.stop_ev.is_set():
             now = time.time()
             if not self.registered and now >= retry_at:
                 if not self.register_ims():
-                    retry_at = time.time() + 15.0
+                    fail_streak += 1
+                    backoff = 120.0 if fail_streak >= 2 else 15.0
+                    retry_at = time.time() + backoff
                 else:
+                    fail_streak = 0
                     retry_at = 0.0
             elif self.registered and now >= self.next_rereg:
                 self.reg_cseq += 1
@@ -1663,34 +1910,164 @@ class VolteDaemon:
                 rd, _, _ = select.select(socks, [], [], 0.5)
                 for r in rd:
                     data, addr = r.recvfrom(8192)
-                    self._handle_sip_packet(data.decode("utf-8", errors="ignore"), addr)
+                    self._handle_sip_packet(data, addr)
             except Exception as e:
                 if not self.stop_ev.is_set():
-                    vlog(f"SIP loop err: {e}")
+                    vlog(f"slot{self.slot+1} SIP loop err: {e}")
                     time.sleep(0.5)
 
-        vlog("shutting down cleanly")
+        vlog(f"slot{self.slot+1} shutting down cleanly")
         if self.call:
             self.hangup()
         self._close_sip_sockets()
-        run_cmd("ip xfrm state flush")
-        run_cmd("ip xfrm policy flush")
+        self._clear_xfrm()
         if self.local_ip:
-            run_cmd(f"ip -6 rule del from {self.local_ip}/128 table 1055 2>/dev/null || true")
+            run_cmd(f"ip -6 rule del from {self.local_ip}/128 table {self.rt_table} 2>/dev/null || true")
         self.ril_cmd(f"IMS_DOWN {self.slot}", timeout=3.0)
+
+    def run(self):
+        threading.Thread(target=self._server_loop, daemon=True).start()
+        self.run_slot_loop()
+
+
+class MultiSlotVolteServer:
+    def __init__(self, ril_sock: str, sock_path: str, slots):
+        self.sock_path = sock_path
+        self.stop_ev = threading.Event()
+        self.lock = threading.Lock()
+        self.clients = []
+        self.daemons = {}
+        for sl in slots:
+            d = VolteDaemon(ril_sock, sock_path, sl, broadcaster=self.broadcast)
+            d.stop_ev = self.stop_ev
+            self.daemons[sl] = d
+
+    def broadcast(self, obj: dict):
+        line = (json.dumps(obj, separators=(",", ":")) + "\n").encode()
+        dead = []
+        with self.lock:
+            for c in self.clients:
+                try:
+                    c.sendall(line)
+                except Exception:
+                    dead.append(c)
+            for c in dead:
+                if c in self.clients:
+                    self.clients.remove(c)
+
+    def _pick_daemon(self, parts):
+        if len(parts) >= 2 and parts[1].isdigit():
+            sl = int(parts[1])
+            if sl in self.daemons:
+                return self.daemons[sl]
+        for d in self.daemons.values():
+            if d.call:
+                return d
+        for d in self.daemons.values():
+            if d.registered:
+                return d
+        return next(iter(self.daemons.values()))
+
+    def handle_cmd(self, txt: str) -> str:
+        parts = txt.strip().split()
+        if not parts:
+            return '{"ok":false}'
+        cmd = parts[0]
+        if cmd == "STATUS" and len(parts) == 1:
+            slots_info = []
+            for sl, d in sorted(self.daemons.items()):
+                slots_info.append({
+                    "slot": sl, "registered": d.registered, "number": d.own_number,
+                    "domain": d.domain, "pcscf": d.pcscf, "ifname": d.ifname,
+                })
+            return json.dumps({"ok": True, "slots": slots_info}, separators=(",", ":"))
+        return self._pick_daemon(parts).handle_client_cmd(txt)
+
+    def _client_worker(self, conn: socket.socket):
+        with self.lock:
+            self.clients.append(conn)
+        for sl, d in sorted(self.daemons.items()):
+            try:
+                st = json.dumps({"event": "volte_state", "slot": sl,
+                                 "registered": d.registered, "number": d.own_number}, separators=(",", ":")) + "\n"
+                conn.sendall(st.encode())
+            except Exception:
+                pass
+        buf = b""
+        try:
+            while not self.stop_ev.is_set():
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    ln, buf = buf.split(b"\n", 1)
+                    txt = ln.decode("utf-8", errors="ignore").strip()
+                    if not txt:
+                        continue
+                    rep = self.handle_cmd(txt) + "\n"
+                    conn.sendall(rep.encode())
+        except Exception:
+            pass
+        finally:
+            with self.lock:
+                if conn in self.clients:
+                    self.clients.remove(conn)
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def run(self):
+        if os.path.exists(self.sock_path):
+            os.unlink(self.sock_path)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(self.sock_path)
+        os.chmod(self.sock_path, 0o660)
+        srv.listen(8)
+        srv.settimeout(0.5)
+        vlog(f"listening on {self.sock_path} (slots={sorted(self.daemons.keys())})")
+
+        threads = []
+        for sl, d in sorted(self.daemons.items()):
+            t = threading.Thread(target=d.run_slot_loop, name=f"volte-slot{sl}", daemon=True)
+            t.start()
+            threads.append(t)
+
+        while not self.stop_ev.is_set():
+            try:
+                conn, _ = srv.accept()
+                threading.Thread(target=self._client_worker, args=(conn,), daemon=True).start()
+            except socket.timeout:
+                continue
+            except Exception:
+                break
+        srv.close()
+        if os.path.exists(self.sock_path):
+            os.unlink(self.sock_path)
+        for t in threads:
+            t.join(timeout=4.0)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ril-socket", default="/run/x400-radio/ril.sock")
     ap.add_argument("--socket", default="/run/x400-radio/volte.sock")
-    ap.add_argument("--slot", type=int, default=0)
+    ap.add_argument("--slot", type=int, default=None)
+    ap.add_argument("--slots", default="0,1")
     args = ap.parse_args()
 
-    d = VolteDaemon(args.ril_socket, args.socket, args.slot)
-    signal.signal(signal.SIGTERM, lambda *_: d.stop_ev.set())
-    signal.signal(signal.SIGINT, lambda *_: d.stop_ev.set())
-    d.run()
+    if args.slot is not None:
+        slots = [args.slot]
+    else:
+        slots = [int(x.strip()) for x in args.slots.split(",") if x.strip().isdigit()]
+    if not slots:
+        slots = [0]
+
+    srv = MultiSlotVolteServer(args.ril_socket, args.socket, slots)
+    signal.signal(signal.SIGTERM, lambda *_: srv.stop_ev.set())
+    signal.signal(signal.SIGINT, lambda *_: srv.stop_ev.set())
+    srv.run()
     return 0
 
 

@@ -8,11 +8,16 @@ indoors), and prints a single JSON line:
 
 import json
 import math
+import os
 import statistics
 import struct
 import subprocess
 import sys
+import time
 import urllib.request
+
+CACHE_PATH = "/run/x400-hw/last-wps.json"
+CACHE_MAX_AGE = 600.0
 
 
 def varint(n: int) -> bytes:
@@ -70,12 +75,13 @@ def parse_pb(buf: bytes):
     return fields
 
 
-def scan_wifi_aps():
+def scan_wifi_aps(rescan: bool = False):
     try:
         out = subprocess.check_output(
-            ["nmcli", "-t", "-f", "BSSID,SIGNAL", "dev", "wifi", "list", "--rescan", "no"],
+            ["nmcli", "-t", "-f", "BSSID,SIGNAL", "dev", "wifi", "list",
+             "--rescan", "yes" if rescan else "no"],
             stderr=subprocess.DEVNULL,
-            timeout=2,
+            timeout=8 if rescan else 2,
         ).decode("utf-8", errors="ignore")
     except Exception:
         return {}
@@ -197,14 +203,52 @@ def query_ip_fallback():
     return None
 
 
+def save_cache(res: dict):
+    try:
+        d = dict(res)
+        d["_ts"] = time.time()
+        tmp = CACHE_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(d, f)
+        os.replace(tmp, CACHE_PATH)
+    except Exception:
+        pass
+
+
+def load_cache():
+    try:
+        with open(CACHE_PATH) as f:
+            d = json.load(f)
+        ts = float(d.pop("_ts", 0))
+        if d.get("ok") and (time.time() - ts) <= CACHE_MAX_AGE:
+            return d
+    except Exception:
+        pass
+    return None
+
+
 def main():
     try:
-        res = query_apple_wps(scan_wifi_aps())
+        aps = scan_wifi_aps(rescan=False)
+        res = query_apple_wps(aps) if len(aps) >= 3 else None
+        if not res:
+            # Fresh boot or stale cache: trigger active Wi-Fi scan for full BSSID set
+            aps2 = scan_wifi_aps(rescan=True)
+            if aps2:
+                res = query_apple_wps(aps2)
+        if not res and aps:
+            res = query_apple_wps(aps)
         if res:
+            save_cache(res)
             print(json.dumps(res, separators=(",", ":")))
             return 0
     except Exception:
         pass
+    # Prefer recent cached Wi-Fi WPS fix over coarse 3km IP geolocation
+    cached = load_cache()
+    if cached:
+        print(json.dumps(cached, separators=(",", ":")))
+        return 0
     try:
         res = query_ip_fallback()
         if res:

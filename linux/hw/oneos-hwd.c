@@ -342,7 +342,67 @@ static void try_network_location_fallback(void) {
     }
 }
 
+static void write_small_file(const char *path, const char *val) {
+    char tmp[160];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    (void)write(fd, val, strlen(val));
+    close(fd);
+    chmod(tmp, 0644);
+    rename(tmp, path);
+}
+
+static bool g_earpiece_active = false;
+static bool g_prox_near = false;
+static bool g_prox_blanked = false;
+
+static void sync_call_proximity(void) {
+    char b[32] = "";
+    int fd = open("/tmp/x400-audio-route", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, b, sizeof(b) - 1);
+        close(fd);
+        if (n > 0) b[n] = '\0';
+    }
+    bool ear = (strstr(b, "earpiece") != NULL);
+    char rep[128];
+    if (ear != g_earpiece_active) {
+        g_earpiece_active = ear;
+        hw_cmd(ear ? "PROX_ENABLE 1" : "PROX_ENABLE 0", rep, sizeof(rep), 1000);
+        if (!ear) {
+            g_prox_near = false;
+            write_small_file("/run/x400-hw/prox_near", "0\n");
+            if (g_prox_blanked) {
+                hw_cmd("SCREEN_BLANK 0", rep, sizeof(rep), 1000);
+                g_prox_blanked = false;
+            }
+        }
+        hwlog("earpiece call mode=%d (proximity %s)", ear ? 1 : 0, ear ? "armed" : "off");
+    }
+    if (g_earpiece_active && g_prox_near != g_prox_blanked) {
+        hw_cmd(g_prox_near ? "SCREEN_BLANK 1" : "SCREEN_BLANK 0", rep, sizeof(rep), 1000);
+        g_prox_blanked = g_prox_near;
+    }
+}
+
 static void handle_hw_event(const char *line) {
+    if (strstr(line, "\"event\":\"light\"")) {
+        double lux = 0.0;
+        if (json_dbl(line, "lux", &lux)) {
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%.1f\n", lux);
+            write_small_file("/run/x400-hw/light_lux", buf);
+        }
+        return;
+    }
+    if (strstr(line, "\"event\":\"prox\"")) {
+        bool near = (strstr(line, "\"near\":true") != NULL);
+        g_prox_near = near;
+        write_small_file("/run/x400-hw/prox_near", near ? "1\n" : "0\n");
+        sync_call_proximity();
+        return;
+    }
     if (!g_bus || !strstr(line, "\"event\":\"gnss\"")) return;
     double lat = 0, lon = 0, alt = -1.7976931348623157e+308, acc = 10.0, spd = -1.0, brg = -1.0;
     int64_t ts_ms = 0;
@@ -556,11 +616,12 @@ static int run_system_daemon(void) {
             pfs[npfs].revents = 0;
             npfs++;
         }
-        if (poll(pfs, (nfds_t)npfs, 1000) < 0 && errno != EINTR) break;
+        if (poll(pfs, (nfds_t)npfs, 250) < 0 && errno != EINTR) break;
         if (npfs > 1 && (pfs[1].revents & (POLLIN | POLLHUP | POLLERR))) {
             char line[1024];
             while (hw_read_line(line, sizeof(line), 0)) handle_hw_event(line);
         }
+        sync_call_proximity();
         if (g_gnss_running) {
             time_t now = time(NULL);
             bool fresh_gnss = g_loc.valid && g_loc.is_gnss && (now - g_last_gnss_fix_ts) < 12;
@@ -664,6 +725,105 @@ static const sd_bus_vtable g_fb_haptic_vtable[] = {
     SD_BUS_VTABLE_END
 };
 
+// ---- org.mobian_project.CallAudio (GNOME Calls earpiece/speaker/mute routing) ----
+
+static uint32_t g_ca_mode = 0;     // 0=DEFAULT, 1=CALL
+static uint32_t g_ca_speaker = 0;  // 0=OFF (earpiece), 1=ON (speakerphone)
+static uint32_t g_ca_mic = 1;      // 0=OFF (muted), 1=ON (unmuted)
+
+static void ca_apply_route(void) {
+    const char *r = (g_ca_mode == 1) ? (g_ca_speaker ? "speaker\n" : "earpiece\n") : "media\n";
+    int fd = open("/tmp/x400-audio-route", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (fd >= 0) {
+        (void)write(fd, r, strlen(r));
+        close(fd);
+    }
+    int mf = open("/tmp/x400-mic-mute", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (mf >= 0) {
+        const char *mv = g_ca_mic ? "0\n" : "1\n";
+        (void)write(mf, mv, strlen(mv));
+        close(mf);
+    }
+    hwlog("CallAudio: mode=%u speaker=%u mic=%u -> route=%s",
+          g_ca_mode, g_ca_speaker, g_ca_mic, g_ca_mode ? (g_ca_speaker ? "speaker" : "earpiece") : "media");
+}
+
+static int ca_select_mode(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    uint32_t m = 0;
+    if (sd_bus_message_read(msg, "u", &m) < 0) return -EINVAL;
+    g_ca_mode = (m != 0) ? 1 : 0;
+    if (g_ca_mode == 0) {
+        g_ca_speaker = 0;
+        g_ca_mic = 1;
+    }
+    ca_apply_route();
+    sd_bus_emit_properties_changed(g_bus, "/org/mobian_project/CallAudio",
+                                   "org.mobian_project.CallAudio",
+                                   "AudioMode", "SpeakerState", "MicState", NULL);
+    return sd_bus_reply_method_return(msg, "b", 1);
+}
+
+static int ca_enable_speaker(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    int en = 0;
+    if (sd_bus_message_read(msg, "b", &en) < 0) return -EINVAL;
+    g_ca_speaker = en ? 1 : 0;
+    ca_apply_route();
+    sd_bus_emit_properties_changed(g_bus, "/org/mobian_project/CallAudio",
+                                   "org.mobian_project.CallAudio", "SpeakerState", NULL);
+    return sd_bus_reply_method_return(msg, "b", 1);
+}
+
+static int ca_mute_mic(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    int mute = 0;
+    if (sd_bus_message_read(msg, "b", &mute) < 0) return -EINVAL;
+    g_ca_mic = mute ? 0 : 1;
+    ca_apply_route();
+    sd_bus_emit_properties_changed(g_bus, "/org/mobian_project/CallAudio",
+                                   "org.mobian_project.CallAudio", "MicState", NULL);
+    return sd_bus_reply_method_return(msg, "b", 1);
+}
+
+static int ca_get_mode(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    return sd_bus_reply_method_return(msg, "u", g_ca_mode);
+}
+
+static int ca_get_speaker(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    return sd_bus_reply_method_return(msg, "u", g_ca_speaker);
+}
+
+static int ca_get_mic(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    return sd_bus_reply_method_return(msg, "u", g_ca_mic);
+}
+
+static int ca_prop_get(sd_bus *bus, const char *path, const char *iface, const char *prop,
+                       sd_bus_message *reply, void *ud, sd_bus_error *err) {
+    (void)bus; (void)path; (void)iface; (void)ud; (void)err;
+    if (strcmp(prop, "AudioMode") == 0)    return sd_bus_message_append(reply, "u", g_ca_mode);
+    if (strcmp(prop, "SpeakerState") == 0) return sd_bus_message_append(reply, "u", g_ca_speaker);
+    if (strcmp(prop, "MicState") == 0)     return sd_bus_message_append(reply, "u", g_ca_mic);
+    return -ENOENT;
+}
+
+static const sd_bus_vtable g_ca_vtable[] = {
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_METHOD("SelectMode",      "u", "b", ca_select_mode,    SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("EnableSpeaker",   "b", "b", ca_enable_speaker, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("MuteMic",         "b", "b", ca_mute_mic,       SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("GetAudioMode",    "",  "u", ca_get_mode,       SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("GetSpeakerState", "",  "u", ca_get_speaker,    SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("GetMicState",     "",  "u", ca_get_mic,        SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_PROPERTY("AudioMode",    "u", ca_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("SpeakerState", "u", ca_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("MicState",     "u", ca_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_VTABLE_END
+};
+
 static int run_haptics_daemon(void) {
     for (int i = 0; i < 40 && !g_stop; i++) {
         if (hw_connect()) break;
@@ -674,15 +834,18 @@ static int run_haptics_daemon(void) {
         hwlog("FATAL: sd_bus_open_user: %s", strerror(-r));
         return 1;
     }
-    sd_bus_slot *s1 = NULL, *s2 = NULL;
+    sd_bus_slot *s1 = NULL, *s2 = NULL, *s3 = NULL;
     sd_bus_add_object_vtable(g_bus, &s1, "/org/sigxcpu/Feedback", "org.sigxcpu.Feedback", g_fb_vtable, NULL);
     sd_bus_add_object_vtable(g_bus, &s2, "/org/sigxcpu/Feedback", "org.sigxcpu.Feedback.Haptic", g_fb_haptic_vtable, NULL);
+    sd_bus_add_object_vtable(g_bus, &s3, "/org/mobian_project/CallAudio", "org.mobian_project.CallAudio", g_ca_vtable, NULL);
     r = sd_bus_request_name(g_bus, "org.sigxcpu.Feedback", SD_BUS_NAME_REPLACE_EXISTING | SD_BUS_NAME_ALLOW_REPLACEMENT);
     if (r < 0) {
         hwlog("FATAL: request_name org.sigxcpu.Feedback: %s", strerror(-r));
         return 1;
     }
-    hwlog("serving org.sigxcpu.Feedback (+Haptic) on session D-Bus");
+    int r2 = sd_bus_request_name(g_bus, "org.mobian_project.CallAudio", SD_BUS_NAME_REPLACE_EXISTING | SD_BUS_NAME_ALLOW_REPLACEMENT);
+    if (r2 < 0) hwlog("warn: request_name org.mobian_project.CallAudio: %s", strerror(-r2));
+    hwlog("serving org.sigxcpu.Feedback (+Haptic) + org.mobian_project.CallAudio on session D-Bus");
     while (!g_stop) {
         while ((r = sd_bus_process(g_bus, NULL)) > 0) {}
         if (r < 0) break;
@@ -691,6 +854,7 @@ static int run_haptics_daemon(void) {
     hw_close();
     if (s1) sd_bus_slot_unref(s1);
     if (s2) sd_bus_slot_unref(s2);
+    if (s3) sd_bus_slot_unref(s3);
     sd_bus_flush_close_unref(g_bus);
     return 0;
 }

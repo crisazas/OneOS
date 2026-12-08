@@ -37,7 +37,33 @@
 static FILE *dlogf;
 static double max_amp = 1.0;
 static int low_latency = 0;
+static char route_file[256] = "/data/local/tmp/oneos/rootfs/tmp/x400-audio-route";
 static pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t route_mu = PTHREAD_MUTEX_INITIALIZER;
+
+enum { ROUTE_MEDIA = 0, ROUTE_EARPIECE = 1, ROUTE_SPEAKER = 2 };
+static volatile int g_active_route = -1;
+
+static int read_desired_route(void)
+{
+	char b[32];
+	int fd = open(route_file, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return ROUTE_MEDIA;
+	ssize_t n = read(fd, b, sizeof b - 1);
+	close(fd);
+	if (n <= 0) return ROUTE_MEDIA;
+	b[n] = '\0';
+	if (strstr(b, "earpiece")) return ROUTE_EARPIECE;
+	if (strstr(b, "speaker")) return ROUTE_SPEAKER;
+	return ROUTE_MEDIA;
+}
+
+static const char *route_name(int r)
+{
+	if (r == ROUTE_EARPIECE) return "earpiece";
+	if (r == ROUTE_SPEAKER) return "speaker";
+	return "media";
+}
 
 static void dlog(const char *fmt, ...)
 {
@@ -61,23 +87,55 @@ static void dlog(const char *fmt, ...)
  * re-applies through x400-setvol. */
 static int stream_index = 5;
 
-static void policy_volume(void)
+static void policy_volume_and_route(int route)
 {
 	static void *h;
 	static int (*init)(int, int, int);
 	static int (*set)(int, int, int, unsigned);
+	static int (*set_phone)(int, unsigned);
+	static int (*set_force)(int, int);
+	pthread_mutex_lock(&route_mu);
 	if (!h) {
 		h = dlopen("libaudiobase.so", RTLD_NOW);
 		if (h) {
 			init = dlsym(h, "_ZN7android11AudioSystem16initStreamVolumeE19audio_stream_type_tii");
 			set = dlsym(h, "_ZN7android11AudioSystem20setStreamVolumeIndexE19audio_stream_type_tib15audio_devices_t");
+			set_phone = dlsym(h, "_ZN7android11AudioSystem13setPhoneStateE12audio_mode_tj");
+			set_force = dlsym(h, "_ZN7android11AudioSystem11setForceUseE24audio_policy_force_use_t25audio_policy_forced_cfg_t");
 		}
 		if (!init || !set) dlog("policy volume: libaudiobase symbols not found");
 	}
 	if (init && set) {
 		int a = init(3, 0, 15), b = set(3, stream_index, 0, 0x2);
-		dlog("policy volume: STREAM_MUSIC 0..15 index %d on speaker (%d, %d)", stream_index, a, b);
+		set(3, stream_index, 0, 0x1);
+		/* Also initialize STREAM_VOICE_CALL (0) on BOTH earpiece (0x1) and speaker (0x2) */
+		init(0, 0, 15);
+		int c = set(0, 15, 0, 0x1);
+		int d = set(0, 15, 0, 0x2);
+		dlog("policy volume: MUSIC=%d (%d,%d) VOICE_CALL=15 earpiece/speaker (%d,%d)", stream_index, a, b, c, d);
 	}
+	if (set_phone && set_force) {
+		if (route == ROUTE_EARPIECE) {
+			int p = set_phone(3 /*AUDIO_MODE_IN_COMMUNICATION*/, 0);
+			int f = set_force(0 /*FOR_COMMUNICATION*/, 0 /*FORCE_NONE -> earpiece*/);
+			dlog("route -> earpiece (setPhoneState=%d setForceUse=%d)", p, f);
+		} else if (route == ROUTE_SPEAKER) {
+			int p = set_phone(3 /*AUDIO_MODE_IN_COMMUNICATION*/, 0);
+			int f = set_force(0 /*FOR_COMMUNICATION*/, 1 /*FORCE_SPEAKER*/);
+			dlog("route -> speaker (setPhoneState=%d setForceUse=%d)", p, f);
+		} else {
+			int f = set_force(0 /*FOR_COMMUNICATION*/, 0 /*FORCE_NONE*/);
+			int p = set_phone(0 /*AUDIO_MODE_NORMAL*/, 0);
+			dlog("route -> media (setPhoneState=%d setForceUse=%d)", p, f);
+		}
+	}
+	g_active_route = route;
+	pthread_mutex_unlock(&route_mu);
+}
+
+static void policy_volume(void)
+{
+	policy_volume_and_route(read_desired_route());
 }
 
 static int listen_unix(const char *path)
@@ -94,11 +152,12 @@ static int listen_unix(const char *path)
 	return s;
 }
 
-static AAudioStream *open_stream(int dir, int ch)
+static AAudioStream *open_stream(int dir, int ch, int route)
 {
 	AAudioStreamBuilder *b;
 	AAudioStream *s = NULL;
-	int perf = (dir == AAUDIO_DIRECTION_OUTPUT && low_latency)
+	int in_call = (route == ROUTE_EARPIECE || route == ROUTE_SPEAKER);
+	int perf = (dir == AAUDIO_DIRECTION_OUTPUT && low_latency && !in_call)
 		? AAUDIO_PERFORMANCE_MODE_LOW_LATENCY
 		: AAUDIO_PERFORMANCE_MODE_NONE;
 	for (int attempt = 0; attempt < 2; attempt++) {
@@ -112,13 +171,13 @@ static AAudioStream *open_stream(int dir, int ch)
 		if (perf == AAUDIO_PERFORMANCE_MODE_NONE)
 			AAudioStreamBuilder_setBufferCapacityInFrames(b, 9600);
 		if (dir == AAUDIO_DIRECTION_INPUT)
-			AAudioStreamBuilder_setInputPreset(b, AAUDIO_INPUT_PRESET_CAMCORDER);
+			AAudioStreamBuilder_setInputPreset(b, in_call ? AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION : AAUDIO_INPUT_PRESET_CAMCORDER);
 		else
-			AAudioStreamBuilder_setUsage(b, AAUDIO_USAGE_MEDIA);
+			AAudioStreamBuilder_setUsage(b, in_call ? AAUDIO_USAGE_VOICE_COMMUNICATION : AAUDIO_USAGE_MEDIA);
 		aaudio_result_t r = AAudioStreamBuilder_openStream(b, &s);
 		AAudioStreamBuilder_delete(b);
 		if (r == AAUDIO_OK) break;
-		dlog("AAudio open %s (perf=%d): %s", dir == AAUDIO_DIRECTION_INPUT ? "input" : "output", perf, AAudio_convertResultToText(r));
+		dlog("AAudio open %s (route=%s perf=%d): %s", dir == AAUDIO_DIRECTION_INPUT ? "input" : "output", route_name(route), perf, AAudio_convertResultToText(r));
 		if (perf == AAUDIO_PERFORMANCE_MODE_NONE) return NULL;
 		perf = AAUDIO_PERFORMANCE_MODE_NONE;
 	}
@@ -172,51 +231,102 @@ static void meter_log(struct meter *m, int force)
 	m->t0 = t;
 }
 
-/* guest -> speaker */
+/* guest -> speaker / earpiece */
 static void serve_out(int c)
 {
 	int bufsize = low_latency ? 32768 : 131072;
 	setsockopt(c, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof bufsize);
-	policy_volume();
-	AAudioStream *s = open_stream(AAUDIO_DIRECTION_OUTPUT, 2);
+	int cur_route = read_desired_route();
+	policy_volume_and_route(cur_route);
+	AAudioStream *s = open_stream(AAUDIO_DIRECTION_OUTPUT, 2, cur_route);
 	if (!s) return;
-	dlog("out: client connected, stream open (rate %d ch %d buf %d/%d burst %d)",
+	dlog("out: client connected, stream open (route=%s dev=%d rate %d ch %d buf %d/%d burst %d)",
+	     route_name(cur_route), AAudioStream_getDeviceId(s),
 	     AAudioStream_getSampleRate(s), AAudioStream_getChannelCount(s),
 	     AAudioStream_getBufferSizeInFrames(s), AAudioStream_getBufferCapacityInFrames(s),
 	     AAudioStream_getFramesPerBurst(s));
 	struct meter m = { "out", 0, 0, 0, 0, mono() };
 	int16_t buf[FRAMES * 2];
 	size_t have = 0;
+	int tick = 0;
 	for (;;) {
 		ssize_t n = read(c, (char *)buf + have, sizeof buf - have);
 		if (n <= 0) break;
 		have += n;
 		if (have < sizeof buf) continue;
+		if (++tick >= 8) {
+			tick = 0;
+			int want = read_desired_route();
+			if (want != cur_route) {
+				dlog("out: live route switch %s -> %s", route_name(cur_route), route_name(want));
+				AAudioStream_requestStop(s);
+				AAudioStream_close(s);
+				cur_route = want;
+				policy_volume_and_route(cur_route);
+				s = open_stream(AAUDIO_DIRECTION_OUTPUT, 2, cur_route);
+				if (!s) return;
+				dlog("out: reopened (route=%s dev=%d)", route_name(cur_route), AAudioStream_getDeviceId(s));
+			}
+		}
 		int lim = (int)(max_amp * 32767);
 		for (int i = 0; i < FRAMES * 2; i++) buf[i] = buf[i] > lim ? lim : buf[i] < -lim ? -lim : buf[i];
 		meter_add(&m, buf, FRAMES * 2);
 		aaudio_result_t r = AAudioStream_write(s, buf, FRAMES, 1000000000LL);
-		if (r < 0) { dlog("out: write: %s", AAudio_convertResultToText(r)); break; }
+		if (r < 0) {
+			dlog("out: write: %s (reopening stream)", AAudio_convertResultToText(r));
+			AAudioStream_requestStop(s);
+			AAudioStream_close(s);
+			cur_route = read_desired_route();
+			policy_volume_and_route(cur_route);
+			s = open_stream(AAUDIO_DIRECTION_OUTPUT, 2, cur_route);
+			if (!s) break;
+		}
 		have = 0;
 		meter_log(&m, 0);
 	}
 	meter_log(&m, 1);
-	AAudioStream_requestStop(s);
-	AAudioStream_close(s);
+	if (s) {
+		AAudioStream_requestStop(s);
+		AAudioStream_close(s);
+	}
 	dlog("out: client gone, stream closed");
 }
 
 /* microphone -> guest */
 static void serve_in(int c)
 {
-	AAudioStream *s = open_stream(AAUDIO_DIRECTION_INPUT, 1);
+	int cur_route = read_desired_route();
+	AAudioStream *s = open_stream(AAUDIO_DIRECTION_INPUT, 1, cur_route);
 	if (!s) return;
-	dlog("in: client connected, stream open (rate %d ch %d)", AAudioStream_getSampleRate(s), AAudioStream_getChannelCount(s));
+	dlog("in: client connected, stream open (route=%s dev=%d rate %d ch %d)",
+	     route_name(cur_route), AAudioStream_getDeviceId(s),
+	     AAudioStream_getSampleRate(s), AAudioStream_getChannelCount(s));
 	struct meter m = { "in", 0, 0, 0, 0, mono() };
 	int16_t mn[FRAMES], st[FRAMES * 2];
+	int tick = 0;
 	for (;;) {
+		if (++tick >= 10) {
+			tick = 0;
+			int want = read_desired_route();
+			if ((want == ROUTE_MEDIA) != (cur_route == ROUTE_MEDIA)) {
+				dlog("in: live route switch %s -> %s", route_name(cur_route), route_name(want));
+				AAudioStream_requestStop(s);
+				AAudioStream_close(s);
+				cur_route = want;
+				s = open_stream(AAUDIO_DIRECTION_INPUT, 1, cur_route);
+				if (!s) return;
+			}
+		}
 		aaudio_result_t r = AAudioStream_read(s, mn, FRAMES, 1000000000LL);
-		if (r < 0) { dlog("in: read: %s", AAudio_convertResultToText(r)); break; }
+		if (r < 0) {
+			dlog("in: read: %s (reopening stream)", AAudio_convertResultToText(r));
+			AAudioStream_requestStop(s);
+			AAudioStream_close(s);
+			cur_route = read_desired_route();
+			s = open_stream(AAUDIO_DIRECTION_INPUT, 1, cur_route);
+			if (!s) break;
+			continue;
+		}
 		if (r == 0) continue;
 		for (int i = 0; i < r; i++) st[2 * i] = st[2 * i + 1] = mn[i];
 		meter_add(&m, st, r * 2);
@@ -224,8 +334,10 @@ static void serve_in(int c)
 		meter_log(&m, 0);
 	}
 	meter_log(&m, 1);
-	AAudioStream_requestStop(s);
-	AAudioStream_close(s);
+	if (s) {
+		AAudioStream_requestStop(s);
+		AAudioStream_close(s);
+	}
 	dlog("in: client gone, stream closed");
 }
 
@@ -257,6 +369,11 @@ int main(int argc, char **argv)
 	char po[256], pi[256];
 	snprintf(po, sizeof po, "%s/x400-audio-out.sock", dir);
 	snprintf(pi, sizeof pi, "%s/x400-audio-in.sock", dir);
+	snprintf(route_file, sizeof route_file, "%s/x400-audio-route", dir);
+	{
+		int rf = open(route_file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+		if (rf >= 0) { (void)write(rf, "media\n", 6); close(rf); chmod(route_file, 0666); }
+	}
 	static int a_out[2], a_in[2];
 	a_out[0] = listen_unix(po); a_out[1] = 1;
 	a_in[0] = listen_unix(pi); a_in[1] = 0;

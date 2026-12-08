@@ -859,7 +859,7 @@ static bool volte_read_line(char *out, size_t out_sz, int timeout_ms) {
 
 static bool volte_request(const char *cmd, char *reply, size_t reply_sz, int timeout_ms) {
     if (!volte_connect()) return false;
-    char line[512];
+    char line[1024];
     int n = snprintf(line, sizeof(line), "%s\n", cmd);
     if (n <= 0 || (size_t)n >= sizeof(line)) return false;
     size_t sent = 0;
@@ -1694,8 +1694,8 @@ static int msg_create(sd_bus_message *msg, void *ud, sd_bus_error *err) {
         sd_bus_error_set(err, "org.freedesktop.ModemManager1.Error.Core.Failed", "SMS store full");
         return -ENOSPC;
     }
-    sd_bus_emit_signal(g_bus, m->modem_path, MM_IFACE_MSG, "Added", "ob", s->path, 0);
     sd_bus_emit_properties_changed(g_bus, m->modem_path, MM_IFACE_MSG, "Messages", NULL);
+    sd_bus_emit_signal(g_bus, m->modem_path, MM_IFACE_MSG, "Added", "ob", s->path, 0);
     return sd_bus_reply_method_return(msg, "o", s->path);
 }
 
@@ -1923,30 +1923,47 @@ static int sms_send(sd_bus_message *msg, void *ud, sd_bus_error *err) {
     SmsObj *s = ud;
     char hex_pdu[640];
     if (!encode_sms_submit_pdu(s->number, s->text, hex_pdu, sizeof(hex_pdu))) {
+        mmlog("SMS encode failed for number='%s'", s->number);
         sd_bus_error_set(err, "org.freedesktop.ModemManager1.Error.Core.InvalidArgs", "Invalid SMS number/text");
         return -EINVAL;
     }
-    char cmd[768];
+    char cmd[768], resp[512];
     int tx_slot = read_sim_pref("sms_slot", s->slot);
     if (tx_slot < 0 || tx_slot >= NUM_SLOTS || !g_slots[tx_slot].sim_present) tx_slot = s->slot;
-    snprintf(cmd, sizeof(cmd), "SEND_SMS %d - %s", tx_slot, hex_pdu);
-    char resp[512];
-    if (!ril_request(cmd, resp, sizeof(resp), 20000)) {
-        sd_bus_error_set(err, "org.freedesktop.ModemManager1.Error.Core.Failed", "RIL SMS timeout");
-        return -EIO;
-    }
+
     bool ok = false;
     int ref = 0;
-    json_get_bool(resp, "ok", &ok);
-    json_get_int(resp, "ref", &ref);
+    const char *via = "RIL";
+
+    // Prefer 3GPP TS 24.341 SMS-over-IMS when VoLTE/IMS is registered on tx_slot
+    if (g_slots[tx_slot].volte_reg && g_volte_fd >= 0) {
+        snprintf(cmd, sizeof(cmd), "SEND_SMS %d %s", tx_slot, hex_pdu);
+        if (volte_request(cmd, resp, sizeof(resp), 15000)) {
+            json_get_bool(resp, "ok", &ok);
+            json_get_int(resp, "ref", &ref);
+            if (ok) via = "IMS";
+            else mmlog("slot%d IMS SMS failed (%s), falling back to RIL", tx_slot + 1, resp);
+        }
+    }
     if (!ok) {
+        snprintf(cmd, sizeof(cmd), "SEND_SMS %d - %s", tx_slot, hex_pdu);
+        if (!ril_request(cmd, resp, sizeof(resp), 20000)) {
+            mmlog("slot%d RIL SMS timeout for '%s'", tx_slot + 1, s->number);
+            sd_bus_error_set(err, "org.freedesktop.ModemManager1.Error.Core.Failed", "RIL SMS timeout");
+            return -EIO;
+        }
+        json_get_bool(resp, "ok", &ok);
+        json_get_int(resp, "ref", &ref);
+    }
+    if (!ok) {
+        mmlog("slot%d sendSms failed for '%s': %s", tx_slot + 1, s->number, resp);
         sd_bus_error_set(err, "org.freedesktop.ModemManager1.Error.Core.Failed", "sendSms failed");
         return -EIO;
     }
     s->state = MM_SMS_STATE_SENT;
     s->msg_ref = (uint32_t)(ref >= 0 ? ref : 0);
     sd_bus_emit_properties_changed(g_bus, s->path, MM_IFACE_SMS, "State", "MessageReference", NULL);
-    mmlog("slot%d sent SMS to %s (ref=%u)", tx_slot + 1, s->number, s->msg_ref);
+    mmlog("slot%d sent SMS to %s via %s (ref=%u)", tx_slot + 1, s->number, via, s->msg_ref);
     return sd_bus_reply_method_return(msg, "");
 }
 

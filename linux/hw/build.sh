@@ -25,5 +25,5 @@ CXX="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clan
 
 "$CXX" -O2 -std=c++17 -Wall -Wextra -fPIE -pie -static-libstdc++ -Wl,-s \
     "$SRC/oneos_hw.cpp" \
-    -o "$OUT/oneos_hw" -lbinder_ndk -llog -ldl
+    -o "$OUT/oneos_hw" -lbinder_ndk -landroid -llog -ldl
 ls -la "$OUT/oneos_hw"

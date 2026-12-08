@@ -32,6 +32,12 @@ wait_policy() {
 
 ensure_audioserver() {
     [ -f "$FLAG" ] && { rm -f "$FLAG"; say "removed guest_audio.flag"; }
+    # Keep Samsung AIDL audio vendor extension enabled so AudioPolicyManager loads Earpiece + all mics
+    if [ "$(getprop ro.audio.ihaladaptervendorextension_enabled)" = false ]; then
+        for rp in /data/adb/ksu/bin/resetprop /data/adb/ap/bin/resetprop /data/adb/magisk/resetprop; do
+            [ -x "$rp" ] && { "$rp" ro.audio.ihaladaptervendorextension_enabled true 2>/dev/null; break; }
+        done
+    fi
     if [ "$(getprop init.svc.audioserver)" != running ]; then
         setprop ctl.start audioserver
         wait_policy

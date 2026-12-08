@@ -134,9 +134,9 @@ if old in s:
       sleep 0.8
       log "cellular: oneos-mm $(cat "$RUN/mm.pid") on $RUN/ril.sock"
       if [ -x "$G/oneos-volted" ] && command -v python3 >/dev/null 2>&1; then
-        python3 "$G/oneos-volted" --ril-socket "$RUN/ril.sock" --socket "$RUN/volte.sock" --slot 0 </dev/null >> /tmp/oneos-volted.log 2>&1 &
+        python3 "$G/oneos-volted" --ril-socket "$RUN/ril.sock" --socket "$RUN/volte.sock" --slots 0,1 </dev/null >> /tmp/oneos-volted.log 2>&1 &
         echo $! > "$RUN/volted.pid"
-        log "cellular: oneos-volted $(cat "$RUN/volted.pid") started (VoLTE IMS)"
+        log "cellular: oneos-volted $(cat "$RUN/volted.pid") started (Dual-SIM VoLTE + IMS SMS)"
       fi
     else
       log "cellular: ril.sock or oneos-mm missing"

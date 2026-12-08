@@ -16,6 +16,8 @@
 #include <android/binder_parcel.h>
 #include <android/binder_status.h>
 #include <android/log.h>
+#include <android/looper.h>
+#include <android/sensor.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -74,6 +76,8 @@ static constexpr uint32_t    kGnssCbSv   = 3;
 
 static constexpr const char *kTorchBright = "/sys/class/leds/led:torch_0/brightness";
 static constexpr const char *kTorchSwitch = "/sys/class/leds/led:switch_0/brightness";
+static constexpr const char *kPanelBright = "/sys/class/backlight/panel0-backlight/brightness";
+static constexpr const char *kTouchEnable = "/sys/class/sec/tsp/enabled";
 
 using fn_checkService = AIBinder *(*)(const char *);
 using fn_markVintf    = void (*)(AIBinder *);
@@ -93,6 +97,11 @@ static AIBinder *g_gnss_cb = nullptr;
 static bool g_gnss_active = false;
 static bool g_torch_on = false;
 static std::atomic<int> g_gnss_sats{0};
+static std::atomic<bool> g_prox_want{false};
+static std::atomic<bool> g_prox_near{false};
+static std::atomic<float> g_light_lux{-1.0f};
+static bool g_screen_blanked = false;
+static int g_saved_brightness = 1800;
 
 static std::mutex g_clients_mtx;
 static std::vector<int> g_client_fds;
@@ -518,7 +527,132 @@ static std::string handle_cmd(const std::string &line) {
         return std::string("{\"ok\":true,\"active\":") + (g_gnss_active ? "true" : "false") +
                ",\"sats\":" + std::to_string(g_gnss_sats.load()) + "}";
     }
+    if (cmd == "PROX_ENABLE") {
+        int en = 0;
+        ss >> en;
+        g_prox_want.store(en != 0);
+        if (!en) g_prox_near.store(false);
+        logi("PROX_ENABLE %d", en != 0 ? 1 : 0);
+        return std::string("{\"ok\":true,\"prox_enabled\":") + (en ? "true" : "false") + "}";
+    }
+    if (cmd == "SCREEN_BLANK") {
+        int blank = 0;
+        ss >> blank;
+        std::lock_guard<std::mutex> lk(g_hw_mtx);
+        if (blank && !g_screen_blanked) {
+            FILE *bf = fopen(kPanelBright, "r");
+            if (bf) {
+                int cur = 0;
+                if (fscanf(bf, "%d", &cur) == 1 && cur > 0) g_saved_brightness = cur;
+                fclose(bf);
+            }
+            write_sysfs(kPanelBright, "0");
+            write_sysfs(kTouchEnable, "2,0");
+            g_screen_blanked = true;
+            logi("SCREEN_BLANK 1 (saved brightness=%d)", g_saved_brightness);
+        } else if (!blank && g_screen_blanked) {
+            write_sysfs(kTouchEnable, "2,1");
+            int restore = g_saved_brightness > 50 ? g_saved_brightness : 1800;
+            write_sysfs(kPanelBright, std::to_string(restore).c_str());
+            g_screen_blanked = false;
+            logi("SCREEN_BLANK 0 (restored brightness=%d)", restore);
+        }
+        return std::string("{\"ok\":true,\"blanked\":") + (g_screen_blanked ? "true" : "false") + "}";
+    }
+    if (cmd == "SENSOR_STATUS") {
+        char out[160];
+        snprintf(out, sizeof(out), "{\"ok\":true,\"prox_near\":%s,\"light_lux\":%.1f}",
+                 g_prox_near.load() ? "true" : "false", static_cast<double>(g_light_lux.load()));
+        return out;
+    }
     return "{\"ok\":false,\"error\":\"unknown_cmd\"}";
+}
+
+static void sensor_worker() {
+    ALooper *looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
+    if (!looper) {
+        logi("sensors: ALooper_prepare failed");
+        return;
+    }
+    ASensorManager *sm = ASensorManager_getInstanceForPackage("oneos.hw");
+    if (!sm) {
+        logi("sensors: ASensorManager unavailable");
+        return;
+    }
+    const ASensor *s_light = ASensorManager_getDefaultSensor(sm, ASENSOR_TYPE_LIGHT);
+    const ASensor *s_prox  = ASensorManager_getDefaultSensor(sm, ASENSOR_TYPE_PROXIMITY);
+    if (!s_light && !s_prox) {
+        logi("sensors: neither light nor proximity sensor found");
+        return;
+    }
+    ASensorEventQueue *q = ASensorManager_createEventQueue(sm, looper, 1, nullptr, nullptr);
+    if (!q) {
+        logi("sensors: createEventQueue failed");
+        return;
+    }
+    if (s_light) {
+        ASensorEventQueue_enableSensor(q, s_light);
+        ASensorEventQueue_setEventRate(q, s_light, 500000); // 2 Hz max
+        logi("sensors: enabled light sensor '%s'", ASensor_getName(s_light));
+    }
+    bool prox_on = false;
+    float last_lux = -100.0f;
+    int last_near = -1;
+    while (!g_stop.load()) {
+        bool want_prox = g_prox_want.load();
+        if (s_prox && want_prox != prox_on) {
+            if (want_prox) {
+                ASensorEventQueue_enableSensor(q, s_prox);
+                ASensorEventQueue_setEventRate(q, s_prox, 100000);
+                last_near = -1;
+                logi("sensors: proximity enabled '%s'", ASensor_getName(s_prox));
+            } else {
+                ASensorEventQueue_disableSensor(q, s_prox);
+                g_prox_near.store(false);
+                if (last_near != 0) {
+                    last_near = 0;
+                    broadcast_event("{\"event\":\"prox\",\"near\":false,\"cm\":5.0}");
+                }
+                logi("sensors: proximity disabled");
+            }
+            prox_on = want_prox;
+        }
+        int ident = ALooper_pollOnce(200, nullptr, nullptr, nullptr);
+        if (ident == 1) {
+            ASensorEvent evs[16];
+            ssize_t n;
+            while ((n = ASensorEventQueue_getEvents(q, evs, 16)) > 0) {
+                for (ssize_t i = 0; i < n; i++) {
+                    if (evs[i].type == ASENSOR_TYPE_LIGHT) {
+                        float lux = evs[i].light;
+                        if (lux < 0.0f) lux = 0.0f;
+                        g_light_lux.store(lux);
+                        if (last_lux < 0.0f || fabsf(lux - last_lux) >= std::max(1.5f, last_lux * 0.12f)) {
+                            last_lux = lux;
+                            char jb[96];
+                            snprintf(jb, sizeof(jb), "{\"event\":\"light\",\"lux\":%.1f}", static_cast<double>(lux));
+                            broadcast_event(jb);
+                        }
+                    } else if (evs[i].type == ASENSOR_TYPE_PROXIMITY) {
+                        float cm = evs[i].distance;
+                        int near = (cm >= 0.0f && cm < 5.0f) ? 1 : 0;
+                        g_prox_near.store(near != 0);
+                        if (near != last_near) {
+                            last_near = near;
+                            char jb[96];
+                            snprintf(jb, sizeof(jb), "{\"event\":\"prox\",\"near\":%s,\"cm\":%.2f}",
+                                     near ? "true" : "false", static_cast<double>(cm));
+                            broadcast_event(jb);
+                            logi("sensors: proximity %s (cm=%.2f)", near ? "NEAR" : "FAR", static_cast<double>(cm));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (s_light) ASensorEventQueue_disableSensor(q, s_light);
+    if (s_prox && prox_on) ASensorEventQueue_disableSensor(q, s_prox);
+    ASensorManager_destroyEventQueue(sm, q);
 }
 
 static void client_worker(int fd) {
@@ -622,6 +756,8 @@ int main(int argc, char **argv) {
     ::chmod(sock_path.c_str(), 0666);
     logi("listening on %s", sock_path.c_str());
 
+    std::thread sensor_thr(sensor_worker);
+
     while (!g_stop.load()) {
         struct pollfd pfd { ls, POLLIN, 0 };
         int pr = ::poll(&pfd, 1, 500);
@@ -631,6 +767,12 @@ int main(int argc, char **argv) {
     }
 
     logi("shutting down cleanly");
+    if (sensor_thr.joinable()) sensor_thr.join();
+    if (g_screen_blanked) {
+        write_sysfs(kTouchEnable, "2,1");
+        write_sysfs(kPanelBright, std::to_string(g_saved_brightness > 50 ? g_saved_brightness : 1800).c_str());
+        g_screen_blanked = false;
+    }
     set_torch(false);
     vib_off();
     gnss_stop();

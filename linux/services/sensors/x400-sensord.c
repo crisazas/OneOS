@@ -102,9 +102,19 @@ static int read_accel(double g[3])
 static int read_lux(double *lux)
 {
   char b[128], p[256]; double v;
-  if (light_file) snprintf(p, sizeof p, "%s", light_file); else snprintf(p, sizeof p, "%s/light_sensor/lux", sysfs);
+  if (light_file) snprintf(p, sizeof p, "%s", light_file);
+  else if (access("/run/x400-hw/light_lux", R_OK) == 0) snprintf(p, sizeof p, "/run/x400-hw/light_lux");
+  else snprintf(p, sizeof p, "%s/light_sensor/lux", sysfs);
   if (read_text(p, b, sizeof b) < 0 || sscanf(b, "%lf", &v) != 1) return -1;
   *lux = v;
+  return 0;
+}
+
+static int read_prox(int *near)
+{
+  char b[32]; int v = 0;
+  if (read_text("/run/x400-hw/prox_near", b, sizeof b) < 0 || sscanf(b, "%d", &v) != 1) return -1;
+  *near = v ? 1 : 0;
   return 0;
 }
 
@@ -146,10 +156,12 @@ static void apply_rotation(int o)
 }
 
 static DBusConnection *conn;
-static char accel_claimers[8][64], light_claimers[8][64];
+static char accel_claimers[8][64], light_claimers[8][64], prox_claimers[8][64];
 static int cur_orient = O_NORMAL;
 static double cur_lux = 0;
 static int have_light = 0;
+static int have_prox = 0;
+static int cur_prox_near = 0;
 
 static int claim_count(char c[8][64]) { int n = 0; for (int i = 0; i < 8; i++) if (c[i][0]) n++; return n; }
 static void claim_add(char c[8][64], const char *s) { for (int i = 0; i < 8; i++) if (!strcmp(c[i], s)) return; for (int i = 0; i < 8; i++) if (!c[i][0]) { snprintf(c[i], 64, "%s", s); return; } }
@@ -182,7 +194,10 @@ static void append_value(DBusMessageIter *it, int idx)
   DBusMessageIter v;
   const char *n = props[idx].name;
   if (props[idx].type == T_BOOL) {
-    dbus_bool_t b = !strcmp(n, "HasAccelerometer") ? 1 : !strcmp(n, "HasAmbientLight") ? have_light : 0;
+    dbus_bool_t b = !strcmp(n, "HasAccelerometer") ? 1 :
+                    !strcmp(n, "HasAmbientLight") ? have_light :
+                    !strcmp(n, "HasProximity") ? have_prox :
+                    !strcmp(n, "ProximityNear") ? cur_prox_near : 0;
     dbus_message_iter_open_container(it, DBUS_TYPE_VARIANT, "b", &v); dbus_message_iter_append_basic(&v, DBUS_TYPE_BOOLEAN, &b);
   } else if (props[idx].type == T_STR) {
     const char *s = !strcmp(n, "AccelerometerOrientation") ? orient_name[cur_orient] : "lux";
@@ -215,9 +230,17 @@ static void update_sensors(void)
 {
   static int accel_on, light_on, stable_n, cand = O_UNDEF;
   int want_accel = claim_count(accel_claimers) > 0 || do_rotate || print_only;
-  int want_light = claim_count(light_claimers) > 0 || print_only;
+  if (!have_light && access("/run/x400-hw/light_lux", R_OK) == 0) {
+    have_light = 1;
+    if (conn) emit_changed(2);
+  }
+  if (!have_prox && access("/run/x400-hw/prox_near", R_OK) == 0) {
+    have_prox = 1;
+    if (conn) emit_changed(5);
+  }
+  int want_light = claim_count(light_claimers) > 0 || print_only || (access("/run/x400-hw/light_lux", R_OK) == 0);
   if (want_accel != accel_on) { if (!accel_file) sensor_enable(1, want_accel); accel_on = want_accel; if (verbose) fprintf(stderr, "accelerometer %s\n", want_accel ? "on" : "off"); }
-  if (want_light != light_on) { if (!light_file) sensor_enable(5, want_light); light_on = want_light; }
+  if (want_light != light_on) { if (!light_file && access("/run/x400-hw/light_lux", R_OK) != 0) sensor_enable(5, want_light); light_on = want_light; }
   if (accel_on) {
     double g[3];
     if (read_accel(g) == 0) {
@@ -237,6 +260,10 @@ static void update_sensors(void)
     double l;
     if (read_lux(&l) == 0 && fabs(l - cur_lux) >= 1) { cur_lux = l; if (conn) emit_changed(4); }
   }
+  if (have_prox) {
+    int pnear = 0;
+    if (read_prox(&pnear) == 0 && pnear != cur_prox_near) { cur_prox_near = pnear; if (conn) emit_changed(6); }
+  }
 }
 
 static void reply_error(DBusMessage *m, const char *err, const char *txt)
@@ -250,7 +277,7 @@ static DBusHandlerResult filter(DBusConnection *c, DBusMessage *m, void *u)
   const char *iface = dbus_message_get_interface(m), *member = dbus_message_get_member(m), *sender = dbus_message_get_sender(m);
   if (dbus_message_is_signal(m, DBUS_INTERFACE_DBUS, "NameOwnerChanged")) {
     const char *n, *o, *nw;
-    if (dbus_message_get_args(m, NULL, DBUS_TYPE_STRING, &n, DBUS_TYPE_STRING, &o, DBUS_TYPE_STRING, &nw, DBUS_TYPE_INVALID) && !*nw) { claim_del(accel_claimers, n); claim_del(light_claimers, n); }
+    if (dbus_message_get_args(m, NULL, DBUS_TYPE_STRING, &n, DBUS_TYPE_STRING, &o, DBUS_TYPE_STRING, &nw, DBUS_TYPE_INVALID) && !*nw) { claim_del(accel_claimers, n); claim_del(light_claimers, n); claim_del(prox_claimers, n); }
     return DBUS_HANDLER_RESULT_HANDLED;
   }
   if (dbus_message_get_type(m) != DBUS_MESSAGE_TYPE_METHOD_CALL || !dbus_message_has_path(m, PATH)) return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
@@ -280,7 +307,9 @@ static DBusHandlerResult filter(DBusConnection *c, DBusMessage *m, void *u)
     else if (!strcmp(member, "ReleaseAccelerometer")) claim_del(accel_claimers, sender);
     else if (!strcmp(member, "ClaimLight")) claim_add(light_claimers, sender);
     else if (!strcmp(member, "ReleaseLight")) claim_del(light_claimers, sender);
-    r = dbus_message_new_method_return(m);   // Proximity/Compass claims are accepted and ignored: HasProximity/HasCompass are false
+    else if (!strcmp(member, "ClaimProximity")) claim_add(prox_claimers, sender);
+    else if (!strcmp(member, "ReleaseProximity")) claim_del(prox_claimers, sender);
+    r = dbus_message_new_method_return(m);
     update_sensors();
   }
   if (!r) return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;

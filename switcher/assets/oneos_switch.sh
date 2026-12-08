@@ -1929,7 +1929,9 @@ if [ "${ONEOS_GUEST_AUDIO:-1}" = "1" ]; then
     # extension is not there a few seconds after the HAL restart, false for
     # the session (put back on the return with the other overrides).
     AVX=ro.audio.ihaladaptervendorextension_enabled
-    if [ "$(getprop $AVX)" = true ] && [ -n "$RP" ]; then
+    # Linux guests restart host audioserver (which serves IHalAdapterVendorExtension/default),
+    # so keep it enabled for Linux guests to load the full AIDL HAL (Earpiece, Speaker, mics).
+    if [ "$(getprop $AVX)" = true ] && [ -n "$RP" ] && [ ! -f "$STAGE/linux/distro.env" ] && [ ! -f "$STAGE/x400/distro.env" ]; then
         n=0
         while [ $n -lt 10 ] && ! timeout 5 service check android.media.audio.IHalAdapterVendorExtension/default 2>/dev/null | grep -q ": found"; do n=$((n + 1)); sleep 0.5; done
         if ! timeout 5 service check android.media.audio.IHalAdapterVendorExtension/default 2>/dev/null | grep -q ": found"; then

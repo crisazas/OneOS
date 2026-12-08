@@ -106,8 +106,11 @@ struct RadioAbi {
     static constexpr const char *kMsgIndDesc    = "android.hardware.radio.messaging.IRadioMessagingIndication";
     static constexpr const char *kMsgHash       = "30b0bc0e84679bc3b5ccb3a52da34c47cda6b7eb";
     static constexpr uint32_t kMsgSetResp       = 20;
+    static constexpr uint32_t kMsgGetSmsc       = 8;
     static constexpr uint32_t kMsgSendSms       = 14;
     static constexpr uint32_t kMsgAckSms        = 3;
+    static constexpr uint32_t kMsgRespGetSmsc   = 9;
+    static constexpr uint32_t kMsgRespSendImsSms= 13;
     static constexpr uint32_t kMsgRespSendSms   = 15;
     static constexpr uint32_t kMsgIndNewSms     = 4;
 
@@ -358,6 +361,9 @@ struct SlotState {
     int32_t last_sms_error = -1;
     int32_t last_sms_ref = -1;
     bool    last_sms_done = false;
+    std::string smsc;
+    int32_t last_smsc_serial = 0;
+    bool    last_smsc_done = false;
 
     std::vector<VoiceCallInfo> calls;
     int32_t last_voice_serial = 0;
@@ -858,7 +864,7 @@ static binder_status_t on_msg_tx(AIBinder *b, transaction_code_t code, const APa
 
     RadioRespInfo ri;
     if (!read_resp_info(in, ri)) return STATUS_OK;
-    if (code == RadioAbi::kMsgRespSendSms) {
+    if (code == RadioAbi::kMsgRespSendSms || code == RadioAbi::kMsgRespSendImsSms) {
         int32_t msgRef = -1, errCode = -1;
         if (ri.error == 0) {
             ParcelableGuard g(in, true);
@@ -876,8 +882,19 @@ static binder_status_t on_msg_tx(AIBinder *b, transaction_code_t code, const APa
             s->last_sms_done = true;
             s->cv.notify_all();
         }
-        logi("slot%d sendSmsResponse serial=%d err=%d ref=%d errCode=%d",
-             s->slot + 1, ri.serial, ri.error, msgRef, errCode);
+        logi("slot%d sendSmsResponse(code=%u) serial=%d err=%d ref=%d errCode=%d",
+             s->slot + 1, (unsigned)code, ri.serial, ri.error, msgRef, errCode);
+    } else if (code == RadioAbi::kMsgRespGetSmsc) {
+        std::string smsc;
+        if (ri.error == 0) read_string(in, smsc);
+        std::lock_guard<std::mutex> lk(s->mtx);
+        if (!smsc.empty()) s->smsc = smsc;
+        if (ri.serial == s->last_smsc_serial) {
+            s->last_smsc_done = true;
+            s->cv.notify_all();
+        }
+        logi("slot%d getSmscAddressResponse serial=%d err=%d smsc='%s'",
+             s->slot + 1, ri.serial, ri.error, smsc.c_str());
     }
     return STATUS_OK;
 }
@@ -1116,6 +1133,7 @@ static void refresh_slot(SlotState &s, int wait_ms = 600) {
     call_oneway_serial(s.net_svc,   RadioAbi::kNetGetDataReg);
     call_oneway_serial(s.net_svc,   RadioAbi::kNetGetVoiceReg);
     call_oneway_serial(s.data_svc,  RadioAbi::kDataGetList);
+    call_oneway_serial(s.msg_svc,   RadioAbi::kMsgGetSmsc);
     if (wait_ms > 0) {
         std::unique_lock<std::mutex> lk(s.mtx);
         s.cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [&] {
@@ -1269,6 +1287,29 @@ static int32_t do_data_down(SlotState &s, int32_t cid) {
     if (!s.cv.wait_for(lk, std::chrono::seconds(10), [&] { return s.last_data_done; }))
         return -110;
     return s.last_data_error;
+}
+
+static std::string do_get_smsc(SlotState &s) {
+    if (!s.msg_svc) return "";
+    {
+        std::lock_guard<std::mutex> lk(s.mtx);
+        if (!s.smsc.empty()) return s.smsc;
+    }
+    int32_t ser = g_serial.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lk(s.mtx);
+        s.last_smsc_serial = ser;
+        s.last_smsc_done = false;
+    }
+    AParcel *in = nullptr, *out = nullptr;
+    if (AIBinder_prepareTransaction(s.msg_svc, &in) == STATUS_OK) {
+        AParcel_writeInt32(in, ser);
+        AIBinder_transact(s.msg_svc, RadioAbi::kMsgGetSmsc, &in, &out, FLAG_ONEWAY);
+        if (out) AParcel_delete(out);
+    }
+    std::unique_lock<std::mutex> lk(s.mtx);
+    s.cv.wait_for(lk, std::chrono::seconds(3), [&] { return s.last_smsc_done; });
+    return s.smsc;
 }
 
 static int32_t do_send_sms(SlotState &s, const std::string &smsc_pdu, const std::string &pdu_hex, int32_t &ref_out) {
@@ -1514,7 +1555,8 @@ static std::string ims_to_json(SlotState &s) {
       << ",\"imei\":\"" << json_escape(s.imei) << "\""
       << ",\"op_code\":\"" << json_escape(s.op_numeric) << "\""
       << ",\"isim_aid\":\"" << json_escape(s.isim_aid) << "\""
-      << ",\"usim_aid\":\"" << json_escape(s.aid) << "\"}";
+      << ",\"usim_aid\":\"" << json_escape(s.aid) << "\""
+      << ",\"smsc\":\"" << json_escape(s.smsc) << "\"}";
     return o.str();
 }
 
@@ -1550,6 +1592,13 @@ static std::string handle_cmd(const std::string &line) {
             return "{\"ok\":false,\"error\":\"bad_slot\"}";
         int32_t err = do_data_down(g_slots[slot], cid);
         return std::string("{\"ok\":") + (err == 0 ? "true" : "false") + ",\"error\":" + std::to_string(err) + "}";
+    }
+    if (cmd == "GET_SMSC") {
+        int slot = 0;
+        iss >> slot;
+        if (slot < 0 || slot >= kNumSlots) return "{\"ok\":false,\"smsc\":\"\"}";
+        std::string smsc = do_get_smsc(g_slots[slot]);
+        return "{\"ok\":true,\"smsc\":\"" + json_escape(smsc) + "\"}";
     }
     if (cmd == "SEND_SMS") {
         int slot = 0;
