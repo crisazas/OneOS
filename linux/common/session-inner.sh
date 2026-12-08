@@ -768,10 +768,8 @@ if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
     [ -d /etc/udev/rules.d ] && mount --bind /run/oneos-empty-udev /etc/udev/rules.d 2>/dev/null || true
     cat > /run/udev/rules.d/10-oneos-seat.rules <<'UDEVR'
 SUBSYSTEM=="drm", ENV{ID_SEAT}="seat0"
-SUBSYSTEM=="input", ENV{ID_SEAT}="seat0", ENV{ID_INPUT}="1"
-SUBSYSTEM=="input", ATTRS{name}=="sec_touchscreen", ENV{ID_INPUT_TOUCHSCREEN}="1"
-SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="", ATTRS{capabilities/rel}!="", ENV{ID_INPUT_MOUSE}="1"
-SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="", ATTRS{capabilities/ev}=="*120013*", ENV{ID_INPUT_KEYBOARD}="1"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_SEAT}="seat0", IMPORT{builtin}="input_id"
+SUBSYSTEM=="input", ATTRS{name}=="sec_touchscreen", ENV{ID_SEAT}="seat0", ENV{ID_INPUT}="1", ENV{ID_INPUT_TOUCHSCREEN}="1"
 UDEVR
     /usr/lib/systemd/systemd-udevd --daemon > /tmp/udevd.log 2>&1 || true
     udevadm trigger --action=add --subsystem-match=drm --subsystem-match=input 2>/dev/null || true
@@ -783,7 +781,24 @@ UDEVR
     SHIM="${SHIM:+$SHIM:}/tmp/drm_filter_virtual.so"
     KWIN="env LD_PRELOAD=$SHIM kwin_wayland"
   fi
-  as_user sh -c "${MOBILE_UNSET}exec $KWIN --drm --no-lockscreen --xwayland --socket wayland-x400 > /tmp/kwin.log 2>&1" &
+  # Start oneos-hwd --system early (before KWin) so org.freedesktop.login1 + net.reactivated.Fprint
+  # are already on system D-Bus when kwin_wayland and kscreenlocker initialize.
+  if [ -x /tmp/x400/sensors/oneos-hwd ] && [ -S /run/dbus/system_bus_socket ]; then
+    n=0; while [ $n -lt 20 ] && [ ! -S /run/x400-hw/hw.sock ]; do sleep 0.1; n=$((n + 1)); done
+    if [ -S /run/x400-hw/hw.sock ]; then
+      /tmp/x400/sensors/oneos-hwd --system --socket /run/x400-hw/hw.sock </dev/null > /tmp/oneos-hwd-sys.log 2>&1 &
+      sleep 0.3
+    fi
+  fi
+  KWIN_LOCK_FLAG="--no-lockscreen"
+  if [ "${ONEOS_LOCKSCREEN:-0}" = 1 ] && [ -x /usr/lib/kscreenlocker_greet ]; then
+    KWIN_LOCK_FLAG=""
+    if [ ! -f "$UH/.config/kscreenlockerrc" ]; then
+      printf '[Daemon]\nAutolock=true\nLockOnResume=true\nTimeout=5\n' > "$UH/.config/kscreenlockerrc"
+      [ "$U" != root ] && chown "$UIDN:$UIDN" "$UH/.config/kscreenlockerrc" 2>/dev/null || true
+    fi
+  fi
+  as_user sh -c "${MOBILE_UNSET}exec $KWIN --drm $KWIN_LOCK_FLAG --xwayland --socket wayland-x400 > /tmp/kwin.log 2>&1" &
 else
   as_user sh -c "${MOBILE_UNSET}exec $KWIN --virtual --no-lockscreen --width $DISP_W --height $DISP_H --socket wayland-x400 > /tmp/kwin.log 2>&1" &
 fi

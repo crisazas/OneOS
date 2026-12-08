@@ -7,12 +7,14 @@
 // Build: cross-compiled by linux/common/build-guest-bins.sh with -lsystemd.
 
 #define _GNU_SOURCE
+#include <crypt.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
+#include <shadow.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -207,6 +209,9 @@ static int hw_toggle_power_sleep(sd_bus_message *msg, void *ud, sd_bus_error *er
         g_power_blanked = false;
         g_prox_blanked = false;
     } else {
+        // Lock Plasma Mobile session before blanking OLED (when kscreenlocker is active)
+        if (g_bus)
+            sd_bus_emit_signal(g_bus, "/org/freedesktop/login1/session/c1", "org.freedesktop.login1.Session", "Lock", "");
         g_power_blanked = true;
     }
     apply_screen_blank_state();
@@ -288,6 +293,26 @@ static int hw_set_nfc(sd_bus_message *msg, void *ud, sd_bus_error *err) {
     return sd_bus_reply_method_return(msg, "b", g_nfc_on ? 1 : 0);
 }
 
+static int hw_verify_password(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    const char *user = NULL, *pass = NULL;
+    int r = sd_bus_message_read(msg, "ss", &user, &pass);
+    if (r < 0 || !user || !pass) return sd_bus_reply_method_return(msg, "b", 0);
+    struct spwd *sp = getspnam(user);
+    if (!sp || !sp->sp_pwdp || sp->sp_pwdp[0] == '!' || sp->sp_pwdp[0] == '*')
+        return sd_bus_reply_method_return(msg, "b", 0);
+    struct crypt_data cd;
+    memset(&cd, 0, sizeof(cd));
+    char *hashed = crypt_r(pass, sp->sp_pwdp, &cd);
+    int match = 0;
+    if (hashed && strlen(hashed) == strlen(sp->sp_pwdp)) {
+        unsigned char diff = 0;
+        for (size_t i = 0; hashed[i]; i++) diff |= (unsigned char)(hashed[i] ^ sp->sp_pwdp[i]);
+        match = (diff == 0) ? 1 : 0;
+    }
+    return sd_bus_reply_method_return(msg, "b", match);
+}
+
 static int hw_prop_get(sd_bus *bus, const char *path, const char *iface, const char *prop,
                        sd_bus_message *reply, void *ud, sd_bus_error *err) {
     (void)bus; (void)path; (void)iface; (void)ud; (void)err;
@@ -309,6 +334,7 @@ static const sd_bus_vtable g_hw_vtable[] = {
     SD_BUS_METHOD("WakeScreen",           "",  "b", hw_wake_screen,           SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_METHOD("ToggleAutoBrightness", "",  "b", hw_toggle_autobrightness, SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_METHOD("SetAutoBrightness",    "b", "b", hw_set_autobrightness,    SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("VerifyPassword",       "ss","b", hw_verify_password,       SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_PROPERTY("TorchEnabled",          "b", hw_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
     SD_BUS_PROPERTY("NfcEnabled",            "b", hw_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
     SD_BUS_PROPERTY("ScreenOff",             "b", hw_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
@@ -652,7 +678,8 @@ static void check_dp_hotplug(void) {
         g_dp_connected = conn;
         hwlog("USB-C DisplayPort DP-1 -> %s", conn ? "CONNECTED" : "DISCONNECTED");
         if (conn) {
-            run_kscreen_timeout("output.DP-1.enable", "output.DP-1.position.1080,0", NULL, 2000);
+            // DSI-1 is 1080x2340 at scale 3x -> 360x780 logical; place DP-1 flush at x=360 (no gap!)
+            run_kscreen_timeout("output.DP-1.enable", "output.DP-1.position.360,0", NULL, 2000);
         }
     }
 }

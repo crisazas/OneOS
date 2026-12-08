@@ -6,8 +6,8 @@ H=/home/$U
 touch /etc/.x400-writable 2> /dev/null && rm -f /etc/.x400-writable || { echo "user: the root is read-only, no user made"; exit 1; }
 command -v setpriv > /dev/null || { echo "user: no setpriv"; exit 1; }
 
-# Android kernel group semantics: 3003 = inet (network sockets), 1023 = media_rw (/mnt/oneui)
-for g in "x400 12000" "inet 3003" "media_rw 1023"; do
+# Android kernel group semantics: 3003 = inet (network sockets), 1023 = media_rw (/mnt/oneui), 1004 = input (/dev/input/event*)
+for g in "x400 12000" "inet 3003" "media_rw 1023" "ainput 1004"; do
     set -- $g; getent group "$2" > /dev/null || groupadd -g "$2" "$1"
 done
 
@@ -21,7 +21,9 @@ for g in audio video render plugdev netdev bluetooth; do
 done
 
 if ! id "$U" > /dev/null 2>&1; then
-    useradd -m -u 12000 -g 12000 -s /bin/bash -G "$SUPP,3003,1023" "$U" || { echo "user: useradd failed"; exit 1; }
+    useradd -m -u 12000 -g 12000 -s /bin/bash -G "$SUPP,3003,1023,1004" "$U" || { echo "user: useradd failed"; exit 1; }
+else
+    usermod -aG 1004 "$U" 2>/dev/null || true
 fi
 
 # Arch pacman >= 7.0 downloads as user `alpm`: add it to Android's inet group (3003) so pacman can open sockets

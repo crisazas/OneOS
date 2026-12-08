@@ -298,6 +298,7 @@ for gn in audio camera input radio sensors shortcuts user; do
         sensors)
             [ -f "$BINS/x400-sensord" ] && cp -f "$BINS/x400-sensord" "$gt/"
             [ -f "$BINS/oneos-hwd" ] && cp -f "$BINS/oneos-hwd" "$gt/"
+            [ -f "$BINS/pam_oneos.so" ] && cp -f "$BINS/pam_oneos.so" "$gt/"
             if [ -f "$gt/host.sh" ] && [ -f "$ROOT/linux/hw/build.sh" ]; then
                 if [ ! -f "$ROOT/out/hw/oneos_hw" ] || \
                    [ "$ROOT/linux/hw/oneos_hw.cpp" -nt "$ROOT/out/hw/oneos_hw" ]; then

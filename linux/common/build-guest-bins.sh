@@ -103,7 +103,12 @@ if [ -f "$ROOT/linux/cellular/oneos-mm.c" ] && [ -f "$R/usr/include/systemd/sd-b
 fi
 if [ -f "$ROOT/linux/hw/oneos-hwd.c" ] && [ -f "$R/usr/include/systemd/sd-bus.h" ]; then
     echo "== [$DISTRO] building oneos-hwd (Hardware + GeoClue2 + login1 + fprintd bridge)"
-    $CC $COMMON_CF "$ROOT/linux/hw/oneos-hwd.c" -o "$OUT/oneos-hwd" $COMMON_LD -lsystemd -lm -lpthread
+    $CC $COMMON_CF "$ROOT/linux/hw/oneos-hwd.c" -o "$OUT/oneos-hwd" $COMMON_LD -lsystemd -lm -lpthread -lcrypt
+fi
+if [ -f "$ROOT/linux/hw/pam_oneos.c" ] && [ -f "$R/usr/include/security/pam_modules.h" ] && [ -f "$R/usr/include/systemd/sd-bus.h" ]; then
+    echo "== [$DISTRO] building pam_oneos.so (Knox-KDP-safe PAM auth module)"
+    $CC -O2 -Wall -shared -fPIC --sysroot="$R" -I"$R/usr/include" $INC_ARCH \
+        "$ROOT/linux/hw/pam_oneos.c" -o "$OUT/pam_oneos.so" $COMMON_LD -lpam -lsystemd
 fi
 
 echo "== [$DISTRO] building distro-agnostic x400_kwin_input.so, x400_wlr_rgba.so, drm_filter_virtual.so, and libv4l2_msm_vidc.so"

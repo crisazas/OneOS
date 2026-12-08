@@ -54,19 +54,40 @@ if [ -f "$G/oneos-wps-locate" ]; then
   install -m 755 "$G/oneos-wps-locate" /usr/local/bin/oneos-wps-locate 2>/dev/null || true
 fi
 
-# Start guest hardware daemon (org.oneos.Hardware + org.freedesktop.GeoClue2 on system bus,
-# org.sigxcpu.Feedback + Haptic on user session bus) when host oneos_hw socket is present.
+# Install Knox-KDP-safe PAM module (pam_oneos.so) and /etc/pam.d/kde for Plasma Mobile lockscreen
+if [ -f "$G/pam_oneos.so" ] && [ -d /usr/lib/security ]; then
+  install -m 755 "$G/pam_oneos.so" /usr/lib/security/pam_oneos.so 2>/dev/null || true
+  [ -f /usr/bin/unix_chkpwd ] && chmod 0755 /usr/bin/unix_chkpwd 2>/dev/null || true
+  if [ -d /etc/pam.d ]; then
+    cat > /etc/pam.d/kde <<'PAMEOF'
+#%PAM-1.0
+auth       sufficient   pam_oneos.so
+auth       required     pam_deny.so
+account    required     pam_permit.so
+password   required     pam_deny.so
+session    required     pam_permit.so
+PAMEOF
+    chmod 644 /etc/pam.d/kde 2>/dev/null || true
+  fi
+fi
+
+# Start guest hardware daemon (org.oneos.Hardware + GeoClue2 + login1 + Fprint on system bus,
+# org.sigxcpu.Feedback + CallAudio on user session bus) when host oneos_hw socket is present.
 if [ -x "$G/oneos-hwd" ]; then
   n=0; while [ $n -lt 30 ] && [ ! -S /run/x400-hw/hw.sock ]; do n=$((n + 1)); sleep 0.1; done
   if [ -S /run/x400-hw/hw.sock ]; then
-    "$G/oneos-hwd" --system --socket /run/x400-hw/hw.sock </dev/null > /tmp/oneos-hwd-sys.log 2>&1 &
+    if ! ps -ef 2>/dev/null | grep -v grep | grep -q 'oneos-hwd --system'; then
+      "$G/oneos-hwd" --system --socket /run/x400-hw/hw.sock </dev/null > /tmp/oneos-hwd-sys.log 2>&1 &
+    fi
     U=${X400_USER:-x400}
     if [ "$U" != root ] && id -u "$U" >/dev/null 2>&1; then
       UIDN=$(id -u "$U")
       SBUS="unix:path=/run/user/$UIDN/bus"
-      setpriv --reuid="$U" --regid="$U" --init-groups env \
-        XDG_RUNTIME_DIR="/run/user/$UIDN" DBUS_SESSION_BUS_ADDRESS="$SBUS" \
-        "$G/oneos-hwd" --haptics --socket /run/x400-hw/hw.sock </dev/null > /tmp/oneos-hwd-haptics.log 2>&1 &
+      if ! ps -ef 2>/dev/null | grep -v grep | grep -q 'oneos-hwd --haptics'; then
+        setpriv --reuid="$U" --regid="$U" --init-groups env \
+          XDG_RUNTIME_DIR="/run/user/$UIDN" DBUS_SESSION_BUS_ADDRESS="$SBUS" \
+          "$G/oneos-hwd" --haptics --socket /run/x400-hw/hw.sock </dev/null > /tmp/oneos-hwd-haptics.log 2>&1 &
+      fi
     fi
   fi
 fi

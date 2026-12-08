@@ -91,5 +91,6 @@ dnsmasq
 iw
 bluez
 bluez-utils
+fprintd
 iio-sensor-proxy
 python
