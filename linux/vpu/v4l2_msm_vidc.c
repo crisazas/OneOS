@@ -1190,7 +1190,18 @@ int ioctl(int fd, unsigned long req, ...) {
 
     if (req == VIDIOC_DECODER_CMD && arg) {
         struct v4l2_decoder_cmd *cmd = (struct v4l2_decoder_cmd *)arg;
+        if (cmd->cmd == V4L2_DEC_CMD_STOP) {
+            pthread_mutex_lock(&g_mu);
+            v = find_fd_locked(fd);
+            int out_on = (v && v->q[0].streaming);
+            pthread_mutex_unlock(&g_mu);
+            if (!out_on) {
+                VLOG("DEC_CMD_STOP ignored (OUT not streaming)");
+                return 0;
+            }
+        }
         int r = real_ioctl(fd, req, arg);
+        VLOG("DEC_CMD cmd=%u -> r=%d (err=%d)", cmd->cmd, r, r < 0 ? errno : 0);
         if (r == 0) {
             pthread_mutex_lock(&g_mu);
             v = find_fd_locked(fd);

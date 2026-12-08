@@ -250,6 +250,36 @@ if [ -f /tmp/x400/sensors/system-bus.conf ] && [ ! -S /run/dbus/system_bus_socke
 fi
 [ -S /run/dbus/system_bus_socket ] && export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
 
+# Prevent libpipewire-module-rt from calling setrlimit(RLIMIT_RTTIME, 0, 0) when
+# xdg-desktop-portal Realtime reports RTTimeUSecMax=0 without rtkit-daemon (which causes
+# Android GKI kernels to SIGKILL PipeWire clients like plasma-camera via posix_cpu_timers_work).
+for _pw_dir in client.conf.d client-rt.conf.d pipewire.conf.d pipewire-pulse.conf.d minimal.conf.d filter-chain.conf.d; do
+  if [ -w /etc/pipewire ] 2>/dev/null || [ -w "/etc/pipewire/$_pw_dir" ] 2>/dev/null; then
+    mkdir -p "/etc/pipewire/$_pw_dir" 2>/dev/null || true
+    if [ ! -f "/etc/pipewire/$_pw_dir/99-oneos-no-rt-rlimit.conf" ] && [ -w "/etc/pipewire/$_pw_dir" ] 2>/dev/null; then
+      printf '%s\n' \
+        '# OneOS Linux: disable module.rt so xdg-desktop-portal RTTimeUSecMax=0 never sets RLIMIT_RTTIME=0' \
+        'context.properties = {' \
+        '    module.rt = false' \
+        '}' > "/etc/pipewire/$_pw_dir/99-oneos-no-rt-rlimit.conf"
+      chmod 644 "/etc/pipewire/$_pw_dir/99-oneos-no-rt-rlimit.conf" 2>/dev/null || true
+    fi
+  fi
+done
+if [ -n "${UH:-}" ] && [ -d "$UH" ]; then
+  for _pw_dir in client.conf.d client-rt.conf.d pipewire.conf.d pipewire-pulse.conf.d; do
+    mkdir -p "$UH/.config/pipewire/$_pw_dir" 2>/dev/null || true
+    if [ ! -f "$UH/.config/pipewire/$_pw_dir/99-oneos-no-rt-rlimit.conf" ]; then
+      printf '%s\n' \
+        '# OneOS Linux: disable module.rt so xdg-desktop-portal RTTimeUSecMax=0 never sets RLIMIT_RTTIME=0' \
+        'context.properties = {' \
+        '    module.rt = false' \
+        '}' > "$UH/.config/pipewire/$_pw_dir/99-oneos-no-rt-rlimit.conf" 2>/dev/null || true
+    fi
+  done
+  [ "$U" != root ] && chown -R "$UIDN:$UIDN" "$UH/.config/pipewire" 2>/dev/null || true
+fi
+
 # Real systemd --user inside delegated cgroup v2 namespace (enables COSMIC, portals, PipeWire/WirePlumber units)
 SD_USER=0
 if [ "${ONEOS_SYSTEMD_USER:-1}" != 0 ] && [ "$U" != root ] && [ -x /usr/lib/systemd/systemd ] && [ -f /sys/fs/cgroup/cgroup.procs ]; then

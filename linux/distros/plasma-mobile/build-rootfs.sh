@@ -135,6 +135,18 @@ if [ -d "$R/usr/lib/firefox" ] && [ -n "${MCF_URL:-}" ]; then
         'pref("gfx.webrender.all", true);' | sudo tee "$R/usr/lib/firefox/defaults/pref/oneos-video.js" >/dev/null
 fi
 
+# Disable PipeWire module.rt so xdg-desktop-portal RTTimeUSecMax=0 never sets RLIMIT_RTTIME=0
+# (which causes Android GKI kernels to SIGKILL PipeWire clients like plasma-camera via posix_cpu_timers_work).
+for _pw_dir in client.conf.d client-rt.conf.d pipewire.conf.d pipewire-pulse.conf.d minimal.conf.d filter-chain.conf.d; do
+    sudo mkdir -p "$R/etc/pipewire/$_pw_dir"
+    printf '%s\n' \
+        '# OneOS Linux: disable module.rt so xdg-desktop-portal RTTimeUSecMax=0 never sets RLIMIT_RTTIME=0' \
+        'context.properties = {' \
+        '    module.rt = false' \
+        '}' | sudo tee "$R/etc/pipewire/$_pw_dir/99-oneos-no-rt-rlimit.conf" >/dev/null
+    sudo chmod 644 "$R/etc/pipewire/$_pw_dir/99-oneos-no-rt-rlimit.conf"
+done
+
 # Apply versioned Plasma Mobile QML fixes (Qt 6.12 mobiletaskswitcher annotations,
 # QuickSettings minimized-row startup race, KScreenOSDProvider) with explicit context verification.
 sudo sh "$ROOT/linux/session/apply-qml-patches.sh" --root "$R" --sensors-dir ""

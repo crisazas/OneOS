@@ -343,7 +343,7 @@ index e35b161..269d156 100644
  
  /**
 diff --git a/libavcodec/v4l2_context.c b/libavcodec/v4l2_context.c
-index be1df37..0fcb031 100644
+index be1df37..091f680 100644
 --- a/libavcodec/v4l2_context.c
 +++ b/libavcodec/v4l2_context.c
 @@ -210,8 +210,6 @@ static int v4l2_handle_event(V4L2Context *ctx)
@@ -355,9 +355,13 @@ index be1df37..0fcb031 100644
      if (s->avctx)
          ret = ff_set_dimensions(s->avctx, s->capture.width, s->capture.height);
      if (ret < 0)
-@@ -279,10 +277,12 @@ static V4L2Buffer* v4l2_dequeue_v4l2buf(V4L2Context *ctx, int timeout)
+@@ -278,11 +276,16 @@ static V4L2Buffer* v4l2_dequeue_v4l2buf(V4L2Context *ctx, int timeout)
+     };
      int i, ret;
  
++    if (ctx->done)
++        return NULL;
++
      if (!V4L2_TYPE_IS_OUTPUT(ctx->type) && ctx->buffers) {
 +        pthread_mutex_lock(&ctx->lock);
          for (i = 0; i < ctx->num_buffers; i++) {
@@ -368,7 +372,7 @@ index be1df37..0fcb031 100644
          if (i == ctx->num_buffers)
              av_log(logger(ctx), AV_LOG_WARNING, "All capture buffers returned to "
                                                  "userspace. Increase num_capture_buffers "
-@@ -292,6 +292,8 @@ static V4L2Buffer* v4l2_dequeue_v4l2buf(V4L2Context *ctx, int timeout)
+@@ -292,6 +295,8 @@ static V4L2Buffer* v4l2_dequeue_v4l2buf(V4L2Context *ctx, int timeout)
  
      /* if we are draining and there are no more capture buffers queued in the driver we are done */
      if (!V4L2_TYPE_IS_OUTPUT(ctx->type) && ctx_to_m2mctx(ctx)->draining) {
@@ -377,7 +381,7 @@ index be1df37..0fcb031 100644
          for (i = 0; i < ctx->num_buffers; i++) {
              /* capture buffer initialization happens during decode hence
               * detection happens at runtime
-@@ -299,9 +301,14 @@ static V4L2Buffer* v4l2_dequeue_v4l2buf(V4L2Context *ctx, int timeout)
+@@ -299,9 +304,14 @@ static V4L2Buffer* v4l2_dequeue_v4l2buf(V4L2Context *ctx, int timeout)
              if (!ctx->buffers)
                  break;
  
@@ -394,7 +398,7 @@ index be1df37..0fcb031 100644
          ctx->done = 1;
          return NULL;
      }
-@@ -338,8 +345,10 @@ start:
+@@ -338,8 +348,10 @@ start:
                      av_log(logger(ctx), AV_LOG_WARNING, "%s POLLERR\n", ctx->name);
              }
          }
@@ -406,7 +410,7 @@ index be1df37..0fcb031 100644
  
          return NULL;
      }
-@@ -392,30 +401,59 @@ dequeue:
+@@ -392,30 +404,65 @@ dequeue:
                  if (errno != EPIPE)
                      av_log(logger(ctx), AV_LOG_DEBUG, "%s VIDIOC_DQBUF, errno (%s)\n",
                          ctx->name, av_err2str(AVERROR(errno)));
@@ -427,6 +431,10 @@ index be1df37..0fcb031 100644
 -            }
 +            if (ctx_to_m2mctx(ctx)->draining) {
 +                if (bytesused == 0) {
++                    pthread_mutex_lock(&ctx->lock);
++                    if (ctx->buffers && buf.index < ctx->num_buffers)
++                        ctx->buffers[buf.index].status = V4L2BUF_AVAILABLE;
++                    pthread_mutex_unlock(&ctx->lock);
 +                    ctx->done = 1;
 +                    return NULL;
 +                }
@@ -435,7 +443,7 @@ index be1df37..0fcb031 100644
 -                ctx->done = 1;
 +                if (buf.flags & V4L2_BUF_FLAG_LAST)
 +                    ctx->done = 1;
-+#endif
+ #endif
 +            } else if (bytesused == 0) {
 +                /* Per V4L2 stateful decoder spec, a zero-byte CAPTURE buffer
 +                 * outside drain carries no displayable frame (e.g. invisible
@@ -450,12 +458,14 @@ index be1df37..0fcb031 100644
 +                    avbuf->buf.m.planes = avbuf->planes;
 +                }
 +#ifdef V4L2_BUF_FLAG_LAST
-+                if (!(buf.flags & V4L2_BUF_FLAG_LAST) && ctx->streamon)
-+                    ff_v4l2_buffer_enqueue(avbuf);
-+#else
++                if (buf.flags & V4L2_BUF_FLAG_LAST) {
++                    pthread_mutex_unlock(&ctx->lock);
++                    ctx->done = 1;
++                    return NULL;
++                }
++#endif
 +                if (ctx->streamon)
 +                    ff_v4l2_buffer_enqueue(avbuf);
- #endif
 +                pthread_mutex_unlock(&ctx->lock);
 +                goto start;
 +            }
@@ -473,7 +483,7 @@ index be1df37..0fcb031 100644
          return avbuf;
      }
  
-@@ -455,6 +493,10 @@ static int v4l2_release_buffers(V4L2Context* ctx)
+@@ -455,6 +502,10 @@ static int v4l2_release_buffers(V4L2Context* ctx)
  
          for (j = 0; j < buffer->num_planes; j++) {
              struct V4L2Plane_info *p = &buffer->plane_info[j];
@@ -484,7 +494,29 @@ index be1df37..0fcb031 100644
              if (p->mm_addr && p->length)
                  if (munmap(p->mm_addr, p->length) < 0)
                      av_log(logger(ctx), AV_LOG_ERROR, "%s unmap plane (%s))\n", ctx->name, av_err2str(AVERROR(errno)));
-@@ -710,6 +752,68 @@ void ff_v4l2_context_release(V4L2Context* ctx)
+@@ -606,9 +657,20 @@ int ff_v4l2_context_enqueue_packet(V4L2Context* ctx, const AVPacket* pkt)
+     int ret;
+ 
+     if (!pkt->size) {
++        if (!ctx->streamon || !s->capture.streamon) {
++            s->draining = 1;
++            ctx->done = 1;
++            s->capture.done = 1;
++            return 0;
++        }
+         ret = v4l2_stop_decode(ctx);
+-        if (ret)
++        if (ret) {
+             av_log(logger(ctx), AV_LOG_ERROR, "%s stop_decode\n", ctx->name);
++            s->draining = 1;
++            ctx->done = 1;
++            s->capture.done = 1;
++            return 0;
++        }
+         s->draining = 1;
+         return 0;
+     }
+@@ -710,6 +772,68 @@ void ff_v4l2_context_release(V4L2Context* ctx)
      av_freep(&ctx->buffers);
  }
  
@@ -553,7 +585,7 @@ index be1df37..0fcb031 100644
  int ff_v4l2_context_init(V4L2Context* ctx)
  {
      V4L2m2mContext *s = ctx_to_m2mctx(ctx);
-@@ -743,7 +847,10 @@ int ff_v4l2_context_init(V4L2Context* ctx)
+@@ -743,7 +867,10 @@ int ff_v4l2_context_init(V4L2Context* ctx)
      }
  
      for (i = 0; i < req.count; i++) {
@@ -727,7 +759,7 @@ index 4ba33dc..12e58a6 100644
  typedef struct V4L2m2mContext {
      char devname[PATH_MAX];
 diff --git a/libavcodec/v4l2_m2m_dec.c b/libavcodec/v4l2_m2m_dec.c
-index ba1fe76..394d469 100644
+index ba1fe76..a563cfd 100644
 --- a/libavcodec/v4l2_m2m_dec.c
 +++ b/libavcodec/v4l2_m2m_dec.c
 @@ -29,11 +29,17 @@
@@ -805,7 +837,7 @@ index ba1fe76..394d469 100644
          }
      }
  
-@@ -140,39 +162,47 @@ static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+@@ -140,39 +162,50 @@ static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
      V4L2Context *const output = &s->output;
      int ret;
  
@@ -830,9 +862,7 @@ index ba1fe76..394d469 100644
  
 -    if (s->draining)
 -        goto dequeue;
-+        if (s->draining)
-+            return ff_v4l2_context_dequeue_frame(capture, frame, -1);
- 
+-
 -    ret = ff_v4l2_context_enqueue_packet(output, &s->buf_pkt);
 -    if (ret < 0 && ret != AVERROR(EAGAIN))
 -        goto fail;
@@ -840,7 +870,12 @@ index ba1fe76..394d469 100644
 -    /* if EAGAIN don't unref packet and try to enqueue in the next iteration */
 -    if (ret != AVERROR(EAGAIN))
 -        av_packet_unref(&s->buf_pkt);
--
++        if (s->draining) {
++            if (capture->done)
++                return AVERROR_EOF;
++            return ff_v4l2_context_dequeue_frame(capture, frame, -1);
++        }
+ 
 -    if (!s->draining) {
 -        ret = v4l2_try_start(avctx);
 -        if (ret) {
@@ -879,7 +914,7 @@ index ba1fe76..394d469 100644
  fail:
      av_packet_unref(&s->buf_pkt);
      return ret;
-@@ -203,7 +233,7 @@ static av_cold int v4l2_decode_init(AVCodecContext *avctx)
+@@ -203,7 +236,7 @@ static av_cold int v4l2_decode_init(AVCodecContext *avctx)
      output->av_pix_fmt  = AV_PIX_FMT_NONE;
  
      capture->av_codec_id = AV_CODEC_ID_RAWVIDEO;
@@ -888,7 +923,7 @@ index ba1fe76..394d469 100644
  
      s->avctx = avctx;
      ret = ff_v4l2_m2m_codec_init(priv);
-@@ -215,6 +245,47 @@ static av_cold int v4l2_decode_init(AVCodecContext *avctx)
+@@ -215,6 +248,47 @@ static av_cold int v4l2_decode_init(AVCodecContext *avctx)
      return v4l2_prepare_decoder(s);
  }
  
@@ -936,7 +971,7 @@ index ba1fe76..394d469 100644
  static av_cold int v4l2_decode_close(AVCodecContext *avctx)
  {
      return ff_v4l2_m2m_codec_end(avctx->priv_data);
-@@ -226,7 +297,7 @@ static av_cold int v4l2_decode_close(AVCodecContext *avctx)
+@@ -226,7 +300,7 @@ static av_cold int v4l2_decode_close(AVCodecContext *avctx)
  static const AVOption options[] = {
      V4L_M2M_DEFAULT_OPTS,
      { "num_capture_buffers", "Number of buffers in the capture context",
@@ -945,7 +980,7 @@ index ba1fe76..394d469 100644
      { NULL},
  };
  
-@@ -249,14 +320,17 @@ static const AVOption options[] = {
+@@ -249,14 +323,17 @@ static const AVOption options[] = {
          .p.priv_class   = &v4l2_m2m_ ## NAME ## _dec_class, \
          .init           = v4l2_decode_init, \
          FF_CODEC_RECEIVE_FRAME_CB(v4l2_receive_frame), \
