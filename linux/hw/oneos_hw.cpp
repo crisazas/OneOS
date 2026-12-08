@@ -114,6 +114,7 @@ static bool g_gnss_active = false;
 static bool g_torch_on = false;
 static std::atomic<int> g_gnss_sats{0};
 static std::atomic<bool> g_prox_want{false};
+static std::atomic<bool> g_light_want{false};
 static std::atomic<bool> g_prox_near{false};
 static std::atomic<float> g_light_lux{-1.0f};
 static bool g_screen_blanked = false;
@@ -1123,6 +1124,13 @@ static std::string handle_cmd(const std::string &line) {
         logi("PROX_ENABLE %d", en != 0 ? 1 : 0);
         return std::string("{\"ok\":true,\"prox_enabled\":") + (en ? "true" : "false") + "}";
     }
+    if (cmd == "LIGHT_ENABLE") {
+        int en = 0;
+        ss >> en;
+        g_light_want.store(en != 0);
+        logi("LIGHT_ENABLE %d", en != 0 ? 1 : 0);
+        return std::string("{\"ok\":true,\"light_enabled\":") + (en ? "true" : "false") + "}";
+    }
     if (cmd == "TOUCH_GRAB") {
         int grab = 0;
         ss >> grab;
@@ -1207,15 +1215,25 @@ static void sensor_worker() {
         logi("sensors: createEventQueue failed");
         return;
     }
-    if (s_light) {
-        ASensorEventQueue_enableSensor(q, s_light);
-        ASensorEventQueue_setEventRate(q, s_light, 500000); // 2 Hz max
-        logi("sensors: enabled light sensor '%s'", ASensor_getName(s_light));
-    }
+    bool light_on = false;
     bool prox_on = false;
     float last_lux = -100.0f;
     int last_near = -1;
+    int err_streak = 0;
     while (!g_stop.load()) {
+        bool want_light = g_light_want.load();
+        if (s_light && want_light != light_on) {
+            if (want_light) {
+                ASensorEventQueue_enableSensor(q, s_light);
+                ASensorEventQueue_setEventRate(q, s_light, 500000); // 2 Hz max
+                last_lux = -100.0f;
+                logi("sensors: light enabled '%s'", ASensor_getName(s_light));
+            } else {
+                ASensorEventQueue_disableSensor(q, s_light);
+                logi("sensors: light disabled (idle 0%% CPU)");
+            }
+            light_on = want_light;
+        }
         bool want_prox = g_prox_want.load();
         if (s_prox && want_prox != prox_on) {
             if (want_prox) {
@@ -1234,11 +1252,19 @@ static void sensor_worker() {
             }
             prox_on = want_prox;
         }
-        int ident = ALooper_pollOnce(200, nullptr, nullptr, nullptr);
+        // When neither auto-brightness nor call-proximity is active, sleep cleanly at 0.0% CPU!
+        if (!light_on && !prox_on) {
+            usleep(200000);
+            continue;
+        }
+        int ident = ALooper_pollOnce(250, nullptr, nullptr, nullptr);
         if (ident == 1) {
             ASensorEvent evs[16];
-            ssize_t n;
+            ssize_t n = 0;
+            bool got_any = false;
             while ((n = ASensorEventQueue_getEvents(q, evs, 16)) > 0) {
+                got_any = true;
+                err_streak = 0;
                 for (ssize_t i = 0; i < n; i++) {
                     if (evs[i].type == ASENSOR_TYPE_LIGHT) {
                         float lux = evs[i].light;
@@ -1265,9 +1291,25 @@ static void sensor_worker() {
                     }
                 }
             }
+            // Anti-spin guard: if bit-tube returned EOF/error or 0 events immediately, back off cleanly!
+            if (n < 0 || !got_any) {
+                err_streak++;
+                usleep(250000);
+                if (err_streak == 8) {
+                    logi("sensors: event queue EOF/error (%zd), backing off to prevent CPU spin", n);
+                    ASensorManager_destroyEventQueue(sm, q);
+                    q = ASensorManager_createEventQueue(sm, looper, 1, nullptr, nullptr);
+                    light_on = false;
+                    prox_on = false;
+                    err_streak = 0;
+                    if (!q) { usleep(1000000); return; }
+                }
+            }
+        } else if (ident == ALOOPER_POLL_ERROR) {
+            usleep(300000);
         }
     }
-    if (s_light) ASensorEventQueue_disableSensor(q, s_light);
+    if (s_light && light_on) ASensorEventQueue_disableSensor(q, s_light);
     if (s_prox && prox_on) ASensorEventQueue_disableSensor(q, s_prox);
     ASensorManager_destroyEventQueue(sm, q);
 }

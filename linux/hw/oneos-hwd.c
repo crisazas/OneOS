@@ -297,6 +297,8 @@ static int hw_toggle_autobrightness(sd_bus_message *msg, void *ud, sd_bus_error 
     g_ab_manual_override = false;
     g_ab_last_written = -1;
     ab_save_config(g_ab_enabled);
+    char rep[128];
+    hw_cmd(g_ab_enabled ? "LIGHT_ENABLE 1" : "LIGHT_ENABLE 0", rep, sizeof(rep), 1000);
     if (g_ab_enabled && g_ab_last_lux >= 0.0) ab_on_lux(g_ab_last_lux, true);
     hwlog("auto-brightness %s", g_ab_enabled ? "ON" : "OFF");
     sd_bus_emit_properties_changed(g_bus, "/org/oneos/Hardware", "org.oneos.Hardware", "AutoBrightnessEnabled", NULL);
@@ -312,6 +314,8 @@ static int hw_set_autobrightness(sd_bus_message *msg, void *ud, sd_bus_error *er
     g_ab_manual_override = false;
     g_ab_last_written = -1;
     ab_save_config(g_ab_enabled);
+    char rep[128];
+    hw_cmd(g_ab_enabled ? "LIGHT_ENABLE 1" : "LIGHT_ENABLE 0", rep, sizeof(rep), 1000);
     if (g_ab_enabled && g_ab_last_lux >= 0.0) ab_on_lux(g_ab_last_lux, true);
     hwlog("auto-brightness %s", g_ab_enabled ? "ON" : "OFF");
     sd_bus_emit_properties_changed(g_bus, "/org/oneos/Hardware", "org.oneos.Hardware", "AutoBrightnessEnabled", NULL);
@@ -1810,7 +1814,31 @@ static bool uinput_ensure_open(void) {
         return false;
     }
     g_uinput_fd = fd;
-    hwlog("dex-pad: virtual mouse 'OneOS DeX Touchpad' created via /dev/uinput");
+    // Eliminate the Android ueventd 0600 -> 0660 permission race so KWin ALWAYS opens our virtual pointer!
+    for (int tries = 0; tries < 12; tries++) {
+        usleep(30000);
+        bool found = false;
+        for (int i = 0; i < 32; i++) {
+            char sp[96], nm[128] = "";
+            snprintf(sp, sizeof(sp), "/sys/class/input/event%d/device/name", i);
+            int nfd = open(sp, O_RDONLY | O_CLOEXEC);
+            if (nfd < 0) continue;
+            ssize_t nr = read(nfd, nm, sizeof(nm) - 1);
+            close(nfd);
+            if (nr > 0 && strstr(nm, "OneOS DeX Touchpad")) {
+                char dp[64], up[96];
+                snprintf(dp, sizeof(dp), "/dev/input/event%d", i);
+                snprintf(up, sizeof(up), "/sys/class/input/event%d/uevent", i);
+                chmod(dp, 0666);
+                usleep(20000);
+                write_small_file(up, "add\n");
+                hwlog("dex-pad: virtual mouse 'OneOS DeX Touchpad' ready at %s (0666 + uevent add)", dp);
+                found = true;
+                break;
+            }
+        }
+        if (found) break;
+    }
     return true;
 }
 
@@ -2306,6 +2334,10 @@ static void *dex_pad_thread(void *arg) {
         return NULL;
     }
     hwlog("dex-pad: WebSocket touchpad bridge listening on ws://127.0.0.1:47471");
+    // Pre-create OneOS DeX Touchpad right at startup (0666 + uevent add) so KWin ALWAYS has it open!
+    pthread_mutex_lock(&g_uinput_mu);
+    uinput_ensure_open();
+    pthread_mutex_unlock(&g_uinput_mu);
     while (!g_stop) {
         struct pollfd pf = { .fd = ls, .events = POLLIN };
         if (poll(&pf, 1, 500) <= 0) continue;
@@ -2382,8 +2414,9 @@ static int run_system_daemon(void) {
     wakelock_sync();
     {
         char rep[256];
+        hw_cmd(g_ab_enabled ? "LIGHT_ENABLE 1" : "LIGHT_ENABLE 0", rep, sizeof(rep), 1000);
         double init_lux = -1.0;
-        if (hw_cmd("SENSOR_STATUS", rep, sizeof(rep), 1000) && json_dbl(rep, "light_lux", &init_lux) && init_lux >= 0.0) {
+        if (g_ab_enabled && hw_cmd("SENSOR_STATUS", rep, sizeof(rep), 1000) && json_dbl(rep, "light_lux", &init_lux) && init_lux >= 0.0) {
             char lb[32];
             snprintf(lb, sizeof(lb), "%.1f\n", init_lux);
             write_small_file("/run/x400-hw/light_lux", lb);
