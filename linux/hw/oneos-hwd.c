@@ -207,8 +207,10 @@ typedef struct {
 
 typedef struct {
     bool valid;
+    bool is_gnss;
     uint32_t seq;
     char path[96];
+    char desc[64];
     double lat, lon, alt, acc, speed, heading;
     uint64_t ts_sec, ts_usec;
     sd_bus_slot *slot;
@@ -218,6 +220,8 @@ static GeoClient g_gc[MAX_CLIENTS];
 static uint32_t g_next_gc = 1;
 static GeoLoc g_loc;
 static bool g_gnss_running = false;
+static time_t g_gnss_start_ts = 0;
+static bool g_net_fallback_tried = false;
 
 static int gc_active_count(void) {
     int n = 0;
@@ -232,11 +236,14 @@ static void gc_sync_gnss(void) {
     if (want) {
         if (hw_cmd("GNSS_START", rep, sizeof(rep), 3000) && strstr(rep, "\"ok\":true")) {
             g_gnss_running = true;
+            g_gnss_start_ts = time(NULL);
+            g_net_fallback_tried = false;
             hwlog("GNSS started for GeoClue2 client(s)");
         }
     } else {
         hw_cmd("GNSS_STOP", rep, sizeof(rep), 2000);
         g_gnss_running = false;
+        g_gnss_start_ts = 0;
         hwlog("GNSS stopped (no active GeoClue2 clients)");
     }
     if (g_bus)
@@ -254,7 +261,7 @@ static int loc_prop_get(sd_bus *bus, const char *path, const char *iface, const 
     if (strcmp(prop, "Altitude") == 0)    return sd_bus_message_append(reply, "d", l->alt);
     if (strcmp(prop, "Speed") == 0)       return sd_bus_message_append(reply, "d", l->speed);
     if (strcmp(prop, "Heading") == 0)     return sd_bus_message_append(reply, "d", l->heading);
-    if (strcmp(prop, "Description") == 0) return sd_bus_message_append(reply, "s", "Hardware GNSS");
+    if (strcmp(prop, "Description") == 0) return sd_bus_message_append(reply, "s", l->desc[0] ? l->desc : "Hardware GNSS");
     if (strcmp(prop, "Timestamp") == 0)   return sd_bus_message_append(reply, "(tt)", l->ts_sec, l->ts_usec);
     return -ENOENT;
 }
@@ -272,23 +279,16 @@ static const sd_bus_vtable g_loc_vtable[] = {
     SD_BUS_VTABLE_END
 };
 
-static void handle_hw_event(const char *line) {
-    if (!g_bus || !strstr(line, "\"event\":\"gnss\"")) return;
-    double lat = 0, lon = 0, alt = -1.7976931348623157e+308, acc = 10.0, spd = -1.0, brg = -1.0;
-    int64_t ts_ms = 0;
-    if (!json_dbl(line, "lat", &lat) || !json_dbl(line, "lon", &lon)) return;
-    json_dbl(line, "alt", &alt);
-    json_dbl(line, "acc", &acc);
-    json_dbl(line, "speed", &spd);
-    json_dbl(line, "bearing", &brg);
-    json_i64(line, "ts", &ts_ms);
-
+static void publish_location(double lat, double lon, double alt, double acc,
+                             double spd, double brg, int64_t ts_ms, bool is_gnss, const char *desc) {
+    if (!g_bus) return;
     char old_path[96];
     snprintf(old_path, sizeof(old_path), "%s", g_loc.valid ? g_loc.path : "/");
 
     if (g_loc.slot) { sd_bus_slot_unref(g_loc.slot); g_loc.slot = NULL; }
     g_loc.seq++;
     snprintf(g_loc.path, sizeof(g_loc.path), "/org/freedesktop/GeoClue2/Location/%u", g_loc.seq);
+    snprintf(g_loc.desc, sizeof(g_loc.desc), "%.63s", desc ? desc : "Hardware GNSS");
     g_loc.lat = lat; g_loc.lon = lon; g_loc.alt = alt;
     g_loc.acc = acc > 0 ? acc : 10.0;
     g_loc.speed = spd; g_loc.heading = brg;
@@ -300,6 +300,7 @@ static void handle_hw_event(const char *line) {
         g_loc.ts_usec = 0;
     }
     g_loc.valid = true;
+    g_loc.is_gnss = is_gnss;
     sd_bus_add_object_vtable(g_bus, &g_loc.slot, g_loc.path,
                              "org.freedesktop.GeoClue2.Location", g_loc_vtable, &g_loc);
 
@@ -313,16 +314,50 @@ static void handle_hw_event(const char *line) {
     }
 }
 
+static void try_network_location_fallback(void) {
+    if (g_loc.valid && g_loc.is_gnss) return;
+    FILE *fp = popen("curl -fsS --max-time 4 http://ip-api.com/json/?fields=status,lat,lon,city 2>/dev/null", "r");
+    if (!fp) return;
+    char buf[512];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    pclose(fp);
+    buf[n] = '\0';
+    double lat = 0, lon = 0;
+    if (strstr(buf, "\"success\"") && json_dbl(buf, "lat", &lat) && json_dbl(buf, "lon", &lon)) {
+        hwlog("coarse network fallback fix: lat=%.4f lon=%.4f (awaiting GNSS lock)", lat, lon);
+        publish_location(lat, lon, -1.7976931348623157e+308, 3000.0, -1.0, -1.0, 0, false, "Network (awaiting GNSS)");
+    }
+}
+
+static void handle_hw_event(const char *line) {
+    if (!g_bus || !strstr(line, "\"event\":\"gnss\"")) return;
+    double lat = 0, lon = 0, alt = -1.7976931348623157e+308, acc = 10.0, spd = -1.0, brg = -1.0;
+    int64_t ts_ms = 0;
+    if (!json_dbl(line, "lat", &lat) || !json_dbl(line, "lon", &lon)) return;
+    json_dbl(line, "alt", &alt);
+    json_dbl(line, "acc", &acc);
+    json_dbl(line, "speed", &spd);
+    json_dbl(line, "bearing", &brg);
+    json_i64(line, "ts", &ts_ms);
+    publish_location(lat, lon, alt, acc, spd, brg, ts_ms, true, "Hardware GNSS");
+}
+
 static int gc_start(sd_bus_message *msg, void *ud, sd_bus_error *err) {
     (void)err;
     GeoClient *c = ud;
     c->active = true;
     gc_sync_gnss();
+    if (g_gnss_running && !g_loc.valid) {
+        g_gnss_start_ts = time(NULL);
+        g_net_fallback_tried = false;
+    }
     sd_bus_emit_properties_changed(g_bus, c->path, "org.freedesktop.GeoClue2.Client", "Active", NULL);
     if (g_loc.valid) {
         snprintf(c->loc_path, sizeof(c->loc_path), "%s", g_loc.path);
         sd_bus_emit_signal(g_bus, c->path, "org.freedesktop.GeoClue2.Client",
                            "LocationUpdated", "oo", "/", g_loc.path);
+        sd_bus_emit_properties_changed(g_bus, c->path, "org.freedesktop.GeoClue2.Client",
+                                       "Location", NULL);
     }
     return sd_bus_reply_method_return(msg, "");
 }
@@ -427,11 +462,19 @@ static int gm_prop_get(sd_bus *bus, const char *path, const char *iface, const c
     return -ENOENT;
 }
 
+static int gm_add_agent(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    const char *id = NULL;
+    sd_bus_message_read(msg, "s", &id);
+    return sd_bus_reply_method_return(msg, "");
+}
+
 static const sd_bus_vtable g_gm_vtable[] = {
     SD_BUS_VTABLE_START(0),
     SD_BUS_METHOD("GetClient",    "",  "o", gm_get_client,    SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_METHOD("CreateClient", "",  "o", gm_get_client,    SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_METHOD("DeleteClient", "o", "",  gm_delete_client, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("AddAgent",     "s", "",  gm_add_agent,     SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_PROPERTY("InUse",                  "b", gm_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
     SD_BUS_PROPERTY("AvailableAccuracyLevel", "u", gm_prop_get, 0, SD_BUS_VTABLE_PROPERTY_CONST),
     SD_BUS_VTABLE_END
@@ -504,6 +547,11 @@ static int run_system_daemon(void) {
         if (npfs > 1 && (pfs[1].revents & (POLLIN | POLLHUP | POLLERR))) {
             char line[1024];
             while (hw_read_line(line, sizeof(line), 0)) handle_hw_event(line);
+        }
+        if (g_gnss_running && !g_net_fallback_tried && !g_loc.is_gnss &&
+            g_gnss_start_ts > 0 && (time(NULL) - g_gnss_start_ts) >= 2) {
+            g_net_fallback_tried = true;
+            try_network_location_fallback();
         }
     }
 

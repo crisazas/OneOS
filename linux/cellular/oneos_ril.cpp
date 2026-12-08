@@ -108,6 +108,24 @@ struct RadioAbi {
     static constexpr uint32_t kMsgAckSms        = 3;
     static constexpr uint32_t kMsgRespSendSms   = 15;
     static constexpr uint32_t kMsgIndNewSms     = 4;
+
+    static constexpr const char *kVoiceDesc     = "android.hardware.radio.voice.IRadioVoice";
+    static constexpr const char *kVoiceRespDesc = "android.hardware.radio.voice.IRadioVoiceResponse";
+    static constexpr const char *kVoiceIndDesc  = "android.hardware.radio.voice.IRadioVoiceIndication";
+    static constexpr const char *kVoiceHash     = "78fb79bcb32590a868b3eb7affb39ab90e4ca782";
+    static constexpr uint32_t kVoiceSetResp     = 34;
+    static constexpr uint32_t kVoiceAccept      = 1;
+    static constexpr uint32_t kVoiceDial        = 4;
+    static constexpr uint32_t kVoiceGetCalls    = 12;
+    static constexpr uint32_t kVoiceHangup      = 18;
+    static constexpr uint32_t kVoiceReject      = 22;
+    static constexpr uint32_t kVoiceDtmf        = 26;
+    static constexpr uint32_t kVoiceRespAccept  = 1;
+    static constexpr uint32_t kVoiceRespDial    = 5;
+    static constexpr uint32_t kVoiceRespCalls   = 13;
+    static constexpr uint32_t kVoiceRespHangup  = 19;
+    static constexpr uint32_t kVoiceIndRing     = 1;
+    static constexpr uint32_t kVoiceIndState    = 2;
 };
 
 using fn_checkService = AIBinder *(*)(const char *);
@@ -269,6 +287,13 @@ struct DataCallInfo {
     int32_t mtu_v6 = 1500;
 };
 
+struct VoiceCallInfo {
+    int32_t index = 0;
+    int32_t state = 0; // 0=ACTIVE,1=HOLDING,2=DIALING,3=ALERTING,4=INCOMING,5=WAITING
+    bool is_mt = false;
+    std::string number;
+};
+
 struct SlotState {
     int slot = 0; // 0=slot1 (SIM), 1=slot2 (eSIM)
 
@@ -277,12 +302,14 @@ struct SlotState {
     AIBinder *net_svc   = nullptr;
     AIBinder *data_svc  = nullptr;
     AIBinder *msg_svc   = nullptr;
+    AIBinder *voice_svc = nullptr;
 
     AIBinder *modem_resp = nullptr, *modem_ind = nullptr;
     AIBinder *sim_resp   = nullptr, *sim_ind   = nullptr;
     AIBinder *net_resp   = nullptr, *net_ind   = nullptr;
     AIBinder *data_resp  = nullptr, *data_ind  = nullptr;
     AIBinder *msg_resp   = nullptr, *msg_ind   = nullptr;
+    AIBinder *voice_resp = nullptr, *voice_ind = nullptr;
 
     std::mutex mtx;
     std::condition_variable cv;
@@ -317,6 +344,11 @@ struct SlotState {
     int32_t last_sms_error = -1;
     int32_t last_sms_ref = -1;
     bool    last_sms_done = false;
+
+    std::vector<VoiceCallInfo> calls;
+    int32_t last_voice_serial = 0;
+    int32_t last_voice_error = -1;
+    bool    last_voice_done = false;
 
     std::atomic<int> info_updates{0};
 };
@@ -792,6 +824,91 @@ static binder_status_t on_msg_tx(AIBinder *b, transaction_code_t code, const APa
     return STATUS_OK;
 }
 
+static int32_t call_oneway_serial(AIBinder *svc, uint32_t tx);
+
+static std::string calls_to_json(const std::vector<VoiceCallInfo> &calls) {
+    std::ostringstream o;
+    o << "[";
+    for (size_t i = 0; i < calls.size(); i++) {
+        if (i) o << ",";
+        o << "{\"index\":" << calls[i].index
+          << ",\"state\":" << calls[i].state
+          << ",\"mt\":" << (calls[i].is_mt ? "true" : "false")
+          << ",\"number\":\"" << json_escape(calls[i].number) << "\"}";
+    }
+    o << "]";
+    return o.str();
+}
+
+static binder_status_t on_voice_tx(AIBinder *b, transaction_code_t code, const AParcel *in, AParcel *out) {
+    auto *ctx = static_cast<CbCtx *>(AIBinder_getUserData(b));
+    if (handle_meta_tx(code, out, ctx->hash)) return STATUS_OK;
+    SlotState *s = ctx->s;
+
+    if (ctx->is_ind) {
+        if (code == RadioAbi::kVoiceIndState || code == RadioAbi::kVoiceIndRing) {
+            logi("slot%d voice indication code=%u -> querying getCurrentCalls", s->slot + 1, code);
+            call_oneway_serial(s->voice_svc, RadioAbi::kVoiceGetCalls);
+        }
+        return STATUS_OK;
+    }
+
+    RadioRespInfo ri;
+    if (!read_resp_info(in, ri)) return STATUS_OK;
+
+    if (code == RadioAbi::kVoiceRespCalls) {
+        std::vector<VoiceCallInfo> list;
+        if (ri.error == 0) {
+            int32_t n = 0;
+            if (AParcel_readInt32(in, &n) == STATUS_OK && n > 0 && n <= 16) {
+                for (int32_t i = 0; i < n; i++) {
+                    ParcelableGuard cg(in, true);
+                    if (!cg.valid) continue;
+                    VoiceCallInfo vc;
+                    int32_t toa = 0;
+                    bool mpty = false, is_voice = true, is_vp = false;
+                    int8_t als = 0;
+                    AParcel_readInt32(in, &vc.state);
+                    AParcel_readInt32(in, &vc.index);
+                    AParcel_readInt32(in, &toa);
+                    AParcel_readBool(in, &mpty);
+                    AParcel_readBool(in, &vc.is_mt);
+                    AParcel_readByte(in, &als);
+                    AParcel_readBool(in, &is_voice);
+                    AParcel_readBool(in, &is_vp);
+                    read_string(in, vc.number);
+                    list.push_back(std::move(vc));
+                }
+            }
+        }
+        std::string cj;
+        {
+            std::lock_guard<std::mutex> lk(s->mtx);
+            s->calls = list;
+            cj = calls_to_json(s->calls);
+            if (ri.serial == s->last_voice_serial) {
+                s->last_voice_error = ri.error;
+                s->last_voice_done = true;
+                s->cv.notify_all();
+            }
+        }
+        broadcast_event("{\"event\":\"calls\",\"slot\":" + std::to_string(s->slot) + ",\"calls\":" + cj + "}");
+    } else if (code == RadioAbi::kVoiceRespDial || code == RadioAbi::kVoiceRespHangup ||
+               code == RadioAbi::kVoiceRespAccept) {
+        logi("slot%d voice resp code=%u serial=%d err=%d", s->slot + 1, code, ri.serial, ri.error);
+        {
+            std::lock_guard<std::mutex> lk(s->mtx);
+            if (ri.serial == s->last_voice_serial) {
+                s->last_voice_error = ri.error;
+                s->last_voice_done = true;
+                s->cv.notify_all();
+            }
+        }
+        call_oneway_serial(s->voice_svc, RadioAbi::kVoiceGetCalls);
+    }
+    return STATUS_OK;
+}
+
 // ---- Outgoing AIDL helpers ----
 static AIBinder_Class *get_or_define_class(const char *desc, AIBinder_Class_onTransact fn) {
     static std::mutex m;
@@ -890,6 +1007,7 @@ static bool connect_slot(SlotState &s, int idx) {
     s.net_svc   = get_svc(RadioAbi::kNetDesc);
     s.data_svc  = get_svc(RadioAbi::kDataDesc);
     s.msg_svc   = get_svc(RadioAbi::kMsgDesc);
+    s.voice_svc = get_svc(RadioAbi::kVoiceDesc);
 
     if (s.modem_svc) {
         s.modem_resp = make_cb(RadioAbi::kModemRespDesc, RadioAbi::kModemHash, &s, false, on_modem_tx);
@@ -920,6 +1038,12 @@ static bool connect_slot(SlotState &s, int idx) {
         s.msg_ind  = make_cb(RadioAbi::kMsgIndDesc,  RadioAbi::kMsgHash, &s, true,  on_msg_tx);
         bool ok = call_set_response_functions(s.msg_svc, RadioAbi::kMsgSetResp, s.msg_resp, s.msg_ind);
         logi("slot%d IRadioMessaging::setResponseFunctions = %d", idx + 1, ok ? 1 : 0);
+    }
+    if (s.voice_svc) {
+        s.voice_resp = make_cb(RadioAbi::kVoiceRespDesc, RadioAbi::kVoiceHash, &s, false, on_voice_tx);
+        s.voice_ind  = make_cb(RadioAbi::kVoiceIndDesc,  RadioAbi::kVoiceHash, &s, true,  on_voice_tx);
+        bool ok = call_set_response_functions(s.voice_svc, RadioAbi::kVoiceSetResp, s.voice_resp, s.voice_ind);
+        logi("slot%d IRadioVoice::setResponseFunctions = %d", idx + 1, ok ? 1 : 0);
     }
     return s.data_svc != nullptr;
 }
@@ -1161,6 +1285,112 @@ static std::string slot_to_json(SlotState &s) {
     return o.str();
 }
 
+static int32_t do_voice_dial(SlotState &s, const std::string &number) {
+    if (!s.voice_svc || number.empty()) return -1;
+    int32_t ser = g_serial.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lk(s.mtx);
+        s.last_voice_serial = ser;
+        s.last_voice_error = -1;
+        s.last_voice_done = false;
+    }
+    AParcel *in = nullptr, *out = nullptr;
+    if (AIBinder_prepareTransaction(s.voice_svc, &in) != STATUS_OK) return -1;
+    AParcel_writeInt32(in, ser);
+    // Dial parcelable (non-null): address (string), clir (int32), uusInfo (UusInfo[] empty)
+    AParcel_writeInt32(in, 1);
+    int32_t ds = AParcel_getDataPosition(in);
+    AParcel_writeInt32(in, 0);
+    write_string(in, number);
+    AParcel_writeInt32(in, 0); // CLIR_DEFAULT
+    AParcel_writeInt32(in, 0); // empty UusInfo[]
+    int32_t de = AParcel_getDataPosition(in);
+    AParcel_setDataPosition(in, ds);
+    AParcel_writeInt32(in, de - ds);
+    AParcel_setDataPosition(in, de);
+
+    binder_status_t st = AIBinder_transact(s.voice_svc, RadioAbi::kVoiceDial, &in, &out, FLAG_ONEWAY);
+    if (out) AParcel_delete(out);
+    if (st != STATUS_OK) return -2;
+
+    std::unique_lock<std::mutex> lk(s.mtx);
+    if (!s.cv.wait_for(lk, std::chrono::seconds(10), [&] { return s.last_voice_done; }))
+        return -110;
+    return s.last_voice_error;
+}
+
+static int32_t do_voice_hangup(SlotState &s, int32_t gsm_index) {
+    if (!s.voice_svc) return -1;
+    int32_t ser = g_serial.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lk(s.mtx);
+        s.last_voice_serial = ser;
+        s.last_voice_error = -1;
+        s.last_voice_done = false;
+    }
+    AParcel *in = nullptr, *out = nullptr;
+    if (AIBinder_prepareTransaction(s.voice_svc, &in) != STATUS_OK) return -1;
+    AParcel_writeInt32(in, ser);
+    if (gsm_index > 0) {
+        AParcel_writeInt32(in, gsm_index);
+        AIBinder_transact(s.voice_svc, RadioAbi::kVoiceHangup, &in, &out, FLAG_ONEWAY);
+    } else {
+        AIBinder_transact(s.voice_svc, RadioAbi::kVoiceReject, &in, &out, FLAG_ONEWAY);
+    }
+    if (out) AParcel_delete(out);
+    std::unique_lock<std::mutex> lk(s.mtx);
+    s.cv.wait_for(lk, std::chrono::seconds(5), [&] { return s.last_voice_done; });
+    return s.last_voice_done ? s.last_voice_error : 0;
+}
+
+static int32_t do_voice_accept(SlotState &s) {
+    if (!s.voice_svc) return -1;
+    int32_t ser = g_serial.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lk(s.mtx);
+        s.last_voice_serial = ser;
+        s.last_voice_error = -1;
+        s.last_voice_done = false;
+    }
+    AParcel *in = nullptr, *out = nullptr;
+    if (AIBinder_prepareTransaction(s.voice_svc, &in) != STATUS_OK) return -1;
+    AParcel_writeInt32(in, ser);
+    AIBinder_transact(s.voice_svc, RadioAbi::kVoiceAccept, &in, &out, FLAG_ONEWAY);
+    if (out) AParcel_delete(out);
+    std::unique_lock<std::mutex> lk(s.mtx);
+    s.cv.wait_for(lk, std::chrono::seconds(5), [&] { return s.last_voice_done; });
+    return s.last_voice_done ? s.last_voice_error : 0;
+}
+
+static void do_voice_dtmf(SlotState &s, const std::string &d) {
+    if (!s.voice_svc || d.empty()) return;
+    AParcel *in = nullptr, *out = nullptr;
+    if (AIBinder_prepareTransaction(s.voice_svc, &in) != STATUS_OK) return;
+    AParcel_writeInt32(in, g_serial.fetch_add(1));
+    write_string(in, d);
+    AIBinder_transact(s.voice_svc, RadioAbi::kVoiceDtmf, &in, &out, FLAG_ONEWAY);
+    if (out) AParcel_delete(out);
+}
+
+static std::string do_voice_list(SlotState &s) {
+    if (!s.voice_svc) return "[]";
+    int32_t ser = g_serial.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lk(s.mtx);
+        s.last_voice_serial = ser;
+        s.last_voice_done = false;
+    }
+    AParcel *in = nullptr, *out = nullptr;
+    if (AIBinder_prepareTransaction(s.voice_svc, &in) == STATUS_OK) {
+        AParcel_writeInt32(in, ser);
+        AIBinder_transact(s.voice_svc, RadioAbi::kVoiceGetCalls, &in, &out, FLAG_ONEWAY);
+        if (out) AParcel_delete(out);
+    }
+    std::unique_lock<std::mutex> lk(s.mtx);
+    s.cv.wait_for(lk, std::chrono::milliseconds(800), [&] { return s.last_voice_done; });
+    return calls_to_json(s.calls);
+}
+
 static std::string handle_cmd(const std::string &line) {
     std::istringstream iss(line);
     std::string cmd;
@@ -1205,6 +1435,46 @@ static std::string handle_cmd(const std::string &line) {
         int32_t err = do_send_sms(g_slots[slot], smsc, pdu, ref);
         return std::string("{\"ok\":") + (err == 0 ? "true" : "false") +
                ",\"error\":" + std::to_string(err) + ",\"ref\":" + std::to_string(ref) + "}";
+    }
+    if (cmd == "CALL_DIAL") {
+        int slot = 0;
+        std::string number;
+        iss >> slot >> number;
+        if (slot < 0 || slot >= kNumSlots || number.empty())
+            return "{\"ok\":false,\"error\":\"bad_args\"}";
+        int32_t err = do_voice_dial(g_slots[slot], number);
+        return std::string("{\"ok\":") + (err == 0 ? "true" : "false") +
+               ",\"error\":" + std::to_string(err) + "}";
+    }
+    if (cmd == "CALL_HANGUP") {
+        int slot = 0, idx = 1;
+        iss >> slot >> idx;
+        if (slot < 0 || slot >= kNumSlots) return "{\"ok\":false,\"error\":\"bad_slot\"}";
+        int32_t err = do_voice_hangup(g_slots[slot], idx);
+        return std::string("{\"ok\":") + (err == 0 ? "true" : "false") +
+               ",\"error\":" + std::to_string(err) + "}";
+    }
+    if (cmd == "CALL_ACCEPT") {
+        int slot = 0;
+        iss >> slot;
+        if (slot < 0 || slot >= kNumSlots) return "{\"ok\":false,\"error\":\"bad_slot\"}";
+        int32_t err = do_voice_accept(g_slots[slot]);
+        return std::string("{\"ok\":") + (err == 0 ? "true" : "false") +
+               ",\"error\":" + std::to_string(err) + "}";
+    }
+    if (cmd == "CALL_DTMF") {
+        int slot = 0;
+        std::string d;
+        iss >> slot >> d;
+        if (slot < 0 || slot >= kNumSlots || d.empty()) return "{\"ok\":false}";
+        do_voice_dtmf(g_slots[slot], d);
+        return "{\"ok\":true}";
+    }
+    if (cmd == "CALL_LIST") {
+        int slot = 0;
+        iss >> slot;
+        if (slot < 0 || slot >= kNumSlots) return "{\"ok\":false,\"calls\":[]}";
+        return "{\"ok\":true,\"calls\":" + do_voice_list(g_slots[slot]) + "}";
     }
     return "{\"ok\":false,\"error\":\"unknown_cmd\"}";
 }

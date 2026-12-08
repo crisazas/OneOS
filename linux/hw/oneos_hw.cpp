@@ -65,6 +65,8 @@ static constexpr uint32_t    kGnssSetCb  = 1;
 static constexpr uint32_t    kGnssClose  = 2;
 static constexpr uint32_t    kGnssStart  = 14;
 static constexpr uint32_t    kGnssStop   = 15;
+static constexpr uint32_t    kGnssInjTm  = 16;
+static constexpr uint32_t    kGnssSetPos = 20;
 static constexpr uint32_t    kGnssCbLoc  = 4;
 static constexpr uint32_t    kGnssCbStat = 2;
 static constexpr uint32_t    kGnssCbSv   = 3;
@@ -355,6 +357,46 @@ static bool gnss_start() {
         if (out) AParcel_delete(out);
         logi("IGnss::setCallback st=%d ex=%d", st, ex);
         if (st != STATUS_OK || ex != 0) return false;
+    }
+    // Inject current UTC wall time so cold-start GNSS locks much faster
+    {
+        struct timespec rt {}, mt {};
+        clock_gettime(CLOCK_REALTIME, &rt);
+        clock_gettime(CLOCK_BOOTTIME, &mt);
+        int64_t utc_ms = static_cast<int64_t>(rt.tv_sec) * 1000LL + rt.tv_nsec / 1000000LL;
+        int64_t mono_ms = static_cast<int64_t>(mt.tv_sec) * 1000LL + mt.tv_nsec / 1000000LL;
+        AParcel *in = nullptr, *out = nullptr;
+        if (AIBinder_prepareTransaction(g_gnss, &in) == STATUS_OK) {
+            AParcel_writeInt64(in, utc_ms);
+            AParcel_writeInt64(in, mono_ms);
+            AParcel_writeInt32(in, 100); // uncertaintyMs
+            AIBinder_transact(g_gnss, kGnssInjTm, &in, &out, 0);
+            if (out) AParcel_delete(out);
+        }
+    }
+    // Set active 1 Hz periodic STANDALONE position mode (required by QTI GNSS HAL)
+    {
+        AParcel *in = nullptr, *out = nullptr;
+        if (AIBinder_prepareTransaction(g_gnss, &in) == STATUS_OK) {
+            AParcel_writeInt32(in, 1); // non-null PositionModeOptions
+            int32_t start = AParcel_getDataPosition(in);
+            AParcel_writeInt32(in, 0);    // size placeholder
+            AParcel_writeInt32(in, 0);    // mode = STANDALONE
+            AParcel_writeInt32(in, 0);    // recurrence = PERIODIC
+            AParcel_writeInt32(in, 1000); // minIntervalMs = 1000
+            AParcel_writeInt32(in, 0);    // preferredAccuracyMeters
+            AParcel_writeInt32(in, 0);    // preferredTimeMs
+            AParcel_writeBool(in, false); // lowPowerMode
+            int32_t end = AParcel_getDataPosition(in);
+            AParcel_setDataPosition(in, start);
+            AParcel_writeInt32(in, end - start);
+            AParcel_setDataPosition(in, end);
+            binder_status_t st = AIBinder_transact(g_gnss, kGnssSetPos, &in, &out, 0);
+            int32_t ex = -1;
+            if (st == STATUS_OK && out) AParcel_readInt32(out, &ex);
+            if (out) AParcel_delete(out);
+            logi("IGnss::setPositionMode st=%d ex=%d", st, ex);
+        }
     }
     bool ok = call0(kGnssStart);
     logi("IGnss::start = %d", ok ? 1 : 0);

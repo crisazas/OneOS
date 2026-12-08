@@ -5,10 +5,11 @@
 //
 // Exposes:
 //   /org/freedesktop/ModemManager1               (ObjectManager + ModemManager1)
-//   /org/freedesktop/ModemManager1/Modem/{0,1}   (Modem, Modem3gpp, Modem.Simple, Modem.Messaging)
+//   /org/freedesktop/ModemManager1/Modem/{0,1}   (Modem, Modem3gpp, Modem.Simple, Modem.Messaging, Modem.Voice)
 //   /org/freedesktop/ModemManager1/SIM/{0,1}     (Sim)
 //   /org/freedesktop/ModemManager1/Bearer/{0,1}  (Bearer)
 //   /org/freedesktop/ModemManager1/SMS/<id>      (Sms)
+//   /org/freedesktop/ModemManager1/Call/<id>     (Call)
 //
 // Build: cross-compiled by linux/common/build-guest-bins.sh with -lsystemd.
 
@@ -19,6 +20,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +34,7 @@
 
 #define NUM_SLOTS 2
 #define MAX_SMS   64
+#define MAX_CALLS 8
 
 #define MM_PATH_ROOT   "/org/freedesktop/ModemManager1"
 #define MM_IFACE_ROOT  "org.freedesktop.ModemManager1"
@@ -39,9 +42,11 @@
 #define MM_IFACE_3GPP  "org.freedesktop.ModemManager1.Modem.Modem3gpp"
 #define MM_IFACE_SIMPL "org.freedesktop.ModemManager1.Modem.Simple"
 #define MM_IFACE_MSG   "org.freedesktop.ModemManager1.Modem.Messaging"
+#define MM_IFACE_VOICE "org.freedesktop.ModemManager1.Modem.Voice"
 #define MM_IFACE_SIM   "org.freedesktop.ModemManager1.Sim"
 #define MM_IFACE_BRR   "org.freedesktop.ModemManager1.Bearer"
 #define MM_IFACE_SMS   "org.freedesktop.ModemManager1.Sms"
+#define MM_IFACE_CALL  "org.freedesktop.ModemManager1.Call"
 
 // ModemManager enum constants (verified against ModemManager-enums.h 1.24.2)
 enum {
@@ -105,7 +110,41 @@ enum {
     MM_SMS_PDU_DELIVER    = 1,
     MM_SMS_PDU_SUBMIT     = 2,
     MM_SMS_STORAGE_ME     = 2,
+
+    MM_CALL_STATE_UNKNOWN     = 0,
+    MM_CALL_STATE_DIALING     = 1,
+    MM_CALL_STATE_RINGING_OUT = 2,
+    MM_CALL_STATE_RINGING_IN  = 3,
+    MM_CALL_STATE_ACTIVE      = 4,
+    MM_CALL_STATE_HELD        = 5,
+    MM_CALL_STATE_WAITING     = 6,
+    MM_CALL_STATE_TERMINATED  = 7,
+
+    MM_CALL_REASON_UNKNOWN          = 0,
+    MM_CALL_REASON_OUTGOING_STARTED = 1,
+    MM_CALL_REASON_INCOMING_NEW     = 2,
+    MM_CALL_REASON_ACCEPTED         = 3,
+    MM_CALL_REASON_TERMINATED       = 4,
+    MM_CALL_REASON_REFUSED_OR_BUSY  = 5,
+    MM_CALL_REASON_ERROR            = 6,
+
+    MM_CALL_DIR_UNKNOWN  = 0,
+    MM_CALL_DIR_INCOMING = 1,
+    MM_CALL_DIR_OUTGOING = 2,
 };
+
+typedef struct {
+    bool used;
+    uint32_t id;
+    int slot;
+    int gsm_index;
+    char path[96];
+    int32_t state;
+    int32_t state_reason;
+    int32_t direction;
+    char number[64];
+    sd_bus_slot *vtable_slot;
+} CallObj;
 
 typedef struct {
     bool used;
@@ -180,6 +219,7 @@ typedef struct {
     sd_bus_slot *gpp_vt;
     sd_bus_slot *simple_vt;
     sd_bus_slot *msg_vt;
+    sd_bus_slot *voice_vt;
     sd_bus_slot *sim_vt;
     sd_bus_slot *bearer_vt;
     bool is_esim_hint;
@@ -193,6 +233,8 @@ static char g_sock_path[256] = "/run/x400-radio/ril.sock";
 static ModemSlot g_slots[NUM_SLOTS];
 static SmsObj g_sms[MAX_SMS];
 static uint32_t g_next_sms_id = 1;
+static CallObj g_calls[MAX_CALLS];
+static uint32_t g_next_call_id = 1;
 
 static void on_sig(int sig) {
     (void)sig;
@@ -758,6 +800,7 @@ static void emit_bearer_update(ModemSlot *m) {
 
 // Forward declarations for vtables
 static void register_sms_dbus(SmsObj *sms);
+static void register_call_dbus(CallObj *call);
 static void register_slot_dbus(ModemSlot *m);
 
 static void refresh_all_slots(void) {
@@ -814,6 +857,151 @@ static SmsObj *alloc_sms(int slot, uint32_t state, uint32_t pdu_type,
     return s;
 }
 
+static int32_t android_call_state_to_mm(int st) {
+    switch (st) {
+        case 0: return MM_CALL_STATE_ACTIVE;
+        case 1: return MM_CALL_STATE_HELD;
+        case 2: return MM_CALL_STATE_DIALING;
+        case 3: return MM_CALL_STATE_RINGING_OUT;
+        case 4: return MM_CALL_STATE_RINGING_IN;
+        case 5: return MM_CALL_STATE_WAITING;
+        default: return MM_CALL_STATE_UNKNOWN;
+    }
+}
+
+static void set_call_state(CallObj *c, int32_t new_state, uint32_t reason) {
+    if (!c || c->state == new_state) return;
+    int32_t old = c->state;
+    c->state = new_state;
+    c->state_reason = (int32_t)reason;
+    if (g_bus && c->vtable_slot) {
+        sd_bus_emit_signal(g_bus, c->path, MM_IFACE_CALL, "StateChanged", "iiu", old, new_state, reason);
+        sd_bus_emit_properties_changed(g_bus, c->path, MM_IFACE_CALL, "State", "StateReason", NULL);
+    }
+}
+
+static CallObj *alloc_call(int slot, int gsm_index, int32_t state, int32_t reason,
+                           int32_t dir, const char *number) {
+    CallObj *c = NULL;
+    for (int i = 0; i < MAX_CALLS; i++) {
+        if (!g_calls[i].used) { c = &g_calls[i]; break; }
+    }
+    if (!c) {
+        for (int i = 0; i < MAX_CALLS; i++) {
+            if (g_calls[i].used && g_calls[i].state == MM_CALL_STATE_TERMINATED) {
+                ModemSlot *om = &g_slots[g_calls[i].slot];
+                if (g_calls[i].vtable_slot) {
+                    sd_bus_slot_unref(g_calls[i].vtable_slot);
+                    g_calls[i].vtable_slot = NULL;
+                }
+                if (g_bus && om->registered_dbus) {
+                    sd_bus_emit_signal(g_bus, om->modem_path, MM_IFACE_VOICE, "CallDeleted", "o", g_calls[i].path);
+                    sd_bus_emit_properties_changed(g_bus, om->modem_path, MM_IFACE_VOICE, "Calls", NULL);
+                }
+                g_calls[i].used = false;
+                c = &g_calls[i];
+                break;
+            }
+        }
+    }
+    if (!c) return NULL;
+    memset(c, 0, sizeof(*c));
+    c->used = true;
+    c->id = g_next_call_id++;
+    c->slot = slot;
+    c->gsm_index = gsm_index;
+    snprintf(c->path, sizeof(c->path), "/org/freedesktop/ModemManager1/Call/%u", c->id);
+    c->state = state;
+    c->state_reason = reason;
+    c->direction = dir;
+    snprintf(c->number, sizeof(c->number), "%.63s", number ? number : "");
+    register_call_dbus(c);
+    if (g_bus && slot >= 0 && slot < NUM_SLOTS && g_slots[slot].registered_dbus) {
+        sd_bus_emit_signal(g_bus, g_slots[slot].modem_path, MM_IFACE_VOICE, "CallAdded", "o", c->path);
+        sd_bus_emit_properties_changed(g_bus, g_slots[slot].modem_path, MM_IFACE_VOICE, "Calls", NULL);
+    }
+    return c;
+}
+
+static void sync_calls_from_json(int slot, const char *line) {
+    const char *p = json_find_key(line, "calls");
+    if (!p || *p != '[') return;
+    p++;
+
+    bool seen[MAX_CALLS];
+    memset(seen, 0, sizeof(seen));
+
+    while (*p && *p != ']') {
+        while (*p && *p != '{' && *p != ']') p++;
+        if (*p != '{') break;
+        const char *end = strchr(p, '}');
+        if (!end) break;
+        size_t len = (size_t)(end - p + 1);
+        char obj[256];
+        if (len >= sizeof(obj)) len = sizeof(obj) - 1;
+        memcpy(obj, p, len);
+        obj[len] = '\0';
+        p = end + 1;
+
+        int idx = 0, st = 0;
+        bool mt = false;
+        char num[64] = "";
+        json_get_int(obj, "index", &idx);
+        json_get_int(obj, "state", &st);
+        json_get_bool(obj, "mt", &mt);
+        json_get_str(obj, "number", num, sizeof(num));
+        int32_t mm_st = android_call_state_to_mm(st);
+
+        int match = -1;
+        for (int i = 0; i < MAX_CALLS; i++) {
+            if (g_calls[i].used && g_calls[i].slot == slot && g_calls[i].gsm_index == idx && idx > 0) {
+                match = i;
+                break;
+            }
+        }
+        if (match < 0 && !mt) {
+            for (int i = 0; i < MAX_CALLS; i++) {
+                if (g_calls[i].used && g_calls[i].slot == slot && g_calls[i].gsm_index == 0 &&
+                    g_calls[i].direction == MM_CALL_DIR_OUTGOING &&
+                    g_calls[i].state != MM_CALL_STATE_TERMINATED) {
+                    g_calls[i].gsm_index = idx;
+                    match = i;
+                    break;
+                }
+            }
+        }
+        if (match >= 0) {
+            seen[match] = true;
+            if (!g_calls[match].number[0] && num[0]) {
+                snprintf(g_calls[match].number, sizeof(g_calls[match].number), "%.63s", num);
+                if (g_bus && g_calls[match].vtable_slot)
+                    sd_bus_emit_properties_changed(g_bus, g_calls[match].path, MM_IFACE_CALL, "Number", NULL);
+            }
+            uint32_t reason = (mm_st == MM_CALL_STATE_ACTIVE) ? MM_CALL_REASON_ACCEPTED : MM_CALL_REASON_UNKNOWN;
+            set_call_state(&g_calls[match], mm_st, reason);
+        } else {
+            int32_t dir = mt ? MM_CALL_DIR_INCOMING : MM_CALL_DIR_OUTGOING;
+            int32_t reason = mt ? MM_CALL_REASON_INCOMING_NEW : MM_CALL_REASON_OUTGOING_STARTED;
+            CallObj *nc = alloc_call(slot, idx, mm_st, reason, dir, num);
+            if (nc) {
+                ptrdiff_t ci = nc - g_calls;
+                if (ci >= 0 && ci < MAX_CALLS) seen[ci] = true;
+                mmlog("slot%d %s call idx=%d num='%s' state=%d",
+                      slot + 1, mt ? "incoming" : "outgoing", idx, num, mm_st);
+            }
+        }
+    }
+
+    for (int i = 0; i < MAX_CALLS; i++) {
+        if (g_calls[i].used && g_calls[i].slot == slot && !seen[i] &&
+            g_calls[i].state != MM_CALL_STATE_TERMINATED &&
+            (g_calls[i].gsm_index > 0 || g_calls[i].state != MM_CALL_STATE_UNKNOWN)) {
+            set_call_state(&g_calls[i], MM_CALL_STATE_TERMINATED, MM_CALL_REASON_TERMINATED);
+            mmlog("slot%d call %s terminated", slot + 1, g_calls[i].path);
+        }
+    }
+}
+
 static void handle_ril_event(const char *line) {
     char ev[32];
     int slot = 0;
@@ -855,6 +1043,8 @@ static void handle_ril_event(const char *line) {
                 sd_bus_emit_properties_changed(g_bus, m->modem_path, MM_IFACE_MSG, "Messages", NULL);
             }
         }
+    } else if (strcmp(ev, "calls") == 0) {
+        sync_calls_from_json(slot, line);
     }
 }
 
@@ -1677,6 +1867,284 @@ static void register_sms_dbus(SmsObj *sms) {
     sd_bus_add_object_vtable(g_bus, &sms->vtable_slot, sms->path, MM_IFACE_SMS, g_sms_vtable, sms);
 }
 
+// ---- org.freedesktop.ModemManager1.Call vtable ----
+
+static void call_do_hangup(CallObj *c) {
+    if (!c || c->state == MM_CALL_STATE_TERMINATED) return;
+    int idx = c->gsm_index;
+    if (idx <= 0 && c->direction == MM_CALL_DIR_OUTGOING) idx = 1;
+    char cmd[64], resp[256];
+    snprintf(cmd, sizeof(cmd), "CALL_HANGUP %d %d", c->slot, idx);
+    ril_request(cmd, resp, sizeof(resp), 8000);
+    set_call_state(c, MM_CALL_STATE_TERMINATED, MM_CALL_REASON_TERMINATED);
+    mmlog("slot%d hangup %s (idx=%d)", c->slot + 1, c->path, idx);
+}
+
+static int call_start(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    CallObj *c = ud;
+    if (!c->number[0]) {
+        sd_bus_error_set(err, "org.freedesktop.ModemManager1.Error.Core.InvalidArgs", "Empty phone number");
+        return -EINVAL;
+    }
+    // Strip whitespace from dial string
+    char clean[64];
+    size_t dn = 0;
+    for (size_t i = 0; c->number[i] && dn + 1 < sizeof(clean); i++) {
+        char ch = c->number[i];
+        if (!isspace((unsigned char)ch) && ch != '-' && ch != '(' && ch != ')')
+            clean[dn++] = ch;
+    }
+    clean[dn] = '\0';
+    if (!clean[0]) {
+        sd_bus_error_set(err, "org.freedesktop.ModemManager1.Error.Core.InvalidArgs", "Invalid phone number");
+        return -EINVAL;
+    }
+    char cmd[128], resp[512];
+    snprintf(cmd, sizeof(cmd), "CALL_DIAL %d %s", c->slot, clean);
+    mmlog("slot%d dialing %s (%s)", c->slot + 1, clean, c->path);
+    if (!ril_request(cmd, resp, sizeof(resp), 12000)) {
+        set_call_state(c, MM_CALL_STATE_TERMINATED, MM_CALL_REASON_ERROR);
+        sd_bus_error_set(err, "org.freedesktop.ModemManager1.Error.Core.Failed", "RIL dial timeout");
+        return -EIO;
+    }
+    bool ok = false;
+    int code = -1;
+    json_get_bool(resp, "ok", &ok);
+    json_get_int(resp, "error", &code);
+    if (!ok) {
+        mmlog("slot%d dial failed (err=%d): %s", c->slot + 1, code, resp);
+        set_call_state(c, MM_CALL_STATE_TERMINATED, MM_CALL_REASON_ERROR);
+        sd_bus_error_setf(err, "org.freedesktop.ModemManager1.Error.Core.Failed",
+                          "IRadioVoice::dial failed (code=%d)", code);
+        return -EIO;
+    }
+    if (c->state == MM_CALL_STATE_UNKNOWN)
+        set_call_state(c, MM_CALL_STATE_DIALING, MM_CALL_REASON_OUTGOING_STARTED);
+    return sd_bus_reply_method_return(msg, "");
+}
+
+static int call_accept(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    CallObj *c = ud;
+    char cmd[64], resp[256];
+    snprintf(cmd, sizeof(cmd), "CALL_ACCEPT %d", c->slot);
+    if (!ril_request(cmd, resp, sizeof(resp), 8000)) {
+        sd_bus_error_set(err, "org.freedesktop.ModemManager1.Error.Core.Failed", "RIL accept timeout");
+        return -EIO;
+    }
+    bool ok = false;
+    json_get_bool(resp, "ok", &ok);
+    if (!ok) {
+        sd_bus_error_set(err, "org.freedesktop.ModemManager1.Error.Core.Failed", "IRadioVoice::acceptCall failed");
+        return -EIO;
+    }
+    set_call_state(c, MM_CALL_STATE_ACTIVE, MM_CALL_REASON_ACCEPTED);
+    mmlog("slot%d accepted %s", c->slot + 1, c->path);
+    return sd_bus_reply_method_return(msg, "");
+}
+
+static int call_hangup(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)err;
+    call_do_hangup((CallObj *)ud);
+    return sd_bus_reply_method_return(msg, "");
+}
+
+static int call_send_dtmf(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)err;
+    CallObj *c = ud;
+    const char *dtmf = NULL;
+    if (sd_bus_message_read(msg, "s", &dtmf) < 0 || !dtmf) return -EINVAL;
+    for (const char *p = dtmf; *p; p++) {
+        char ch = (char)toupper((unsigned char)*p);
+        if ((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'D') || ch == '*' || ch == '#') {
+            char cmd[64], resp[128];
+            snprintf(cmd, sizeof(cmd), "CALL_DTMF %d %c", c->slot, ch);
+            ril_request(cmd, resp, sizeof(resp), 3000);
+        }
+    }
+    return sd_bus_reply_method_return(msg, "");
+}
+
+static int call_prop_get(sd_bus *bus, const char *path, const char *iface, const char *prop,
+                         sd_bus_message *reply, void *ud, sd_bus_error *err) {
+    (void)bus; (void)path; (void)iface; (void)err;
+    CallObj *c = ud;
+    if (strcmp(prop, "State") == 0)       return sd_bus_message_append(reply, "i", c->state);
+    if (strcmp(prop, "StateReason") == 0) return sd_bus_message_append(reply, "i", c->state_reason);
+    if (strcmp(prop, "Direction") == 0)   return sd_bus_message_append(reply, "i", c->direction);
+    if (strcmp(prop, "Number") == 0)      return sd_bus_message_append(reply, "s", c->number);
+    if (strcmp(prop, "Multiparty") == 0)  return sd_bus_message_append(reply, "b", 0);
+    if (strcmp(prop, "AudioPort") == 0)   return sd_bus_message_append(reply, "s", "");
+    if (strcmp(prop, "AudioFormat") == 0) return sd_bus_message_append(reply, "a{sv}", 0);
+    return -ENOENT;
+}
+
+static const sd_bus_vtable g_call_vtable[] = {
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_METHOD("Start",           "",  "", call_start,     SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("Accept",          "",  "", call_accept,    SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("Deflect",         "s", "", modem_noop,     SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("JoinMultiparty",  "",  "", modem_noop,     SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("LeaveMultiparty", "",  "", modem_noop,     SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("Hangup",          "",  "", call_hangup,    SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("SendDtmf",        "s", "", call_send_dtmf, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_SIGNAL("DtmfReceived", "s",   0),
+    SD_BUS_SIGNAL("StateChanged", "iiu", 0),
+    SD_BUS_PROPERTY("State",       "i",     call_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("StateReason", "i",     call_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("Direction",   "i",     call_prop_get, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("Number",      "s",     call_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("Multiparty",  "b",     call_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("AudioPort",   "s",     call_prop_get, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("AudioFormat", "a{sv}", call_prop_get, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_VTABLE_END
+};
+
+static void register_call_dbus(CallObj *call) {
+    if (!g_bus || call->vtable_slot) return;
+    sd_bus_add_object_vtable(g_bus, &call->vtable_slot, call->path, MM_IFACE_CALL, g_call_vtable, call);
+}
+
+// ---- org.freedesktop.ModemManager1.Modem.Voice vtable ----
+
+static int voice_list_calls(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)err;
+    ModemSlot *m = ud;
+    sd_bus_message *rep = NULL;
+    int r = sd_bus_message_new_method_return(msg, &rep);
+    if (r < 0) return r;
+    sd_bus_message_open_container(rep, 'a', "o");
+    for (int i = 0; i < MAX_CALLS; i++) {
+        if (g_calls[i].used && g_calls[i].slot == m->idx)
+            sd_bus_message_append(rep, "o", g_calls[i].path);
+    }
+    sd_bus_message_close_container(rep);
+    r = sd_bus_send(NULL, rep, NULL);
+    sd_bus_message_unref(rep);
+    return r;
+}
+
+static int voice_create_call(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    ModemSlot *m = ud;
+    char number[64] = "";
+    int r = sd_bus_message_enter_container(msg, 'a', "{sv}");
+    if (r < 0) return r;
+    while ((r = sd_bus_message_enter_container(msg, 'e', "sv")) > 0) {
+        const char *key = NULL, *contents = NULL;
+        char type = 0;
+        sd_bus_message_read(msg, "s", &key);
+        sd_bus_message_peek_type(msg, &type, &contents);
+        sd_bus_message_enter_container(msg, 'v', contents);
+        if (key && (strcasecmp(key, "number") == 0) && contents && strcmp(contents, "s") == 0) {
+            const char *v = NULL;
+            if (sd_bus_message_read(msg, "s", &v) >= 0 && v)
+                snprintf(number, sizeof(number), "%.63s", v);
+        } else {
+            sd_bus_message_skip(msg, contents);
+        }
+        sd_bus_message_exit_container(msg);
+        sd_bus_message_exit_container(msg);
+    }
+    sd_bus_message_exit_container(msg);
+
+    CallObj *c = alloc_call(m->idx, 0, MM_CALL_STATE_UNKNOWN, MM_CALL_REASON_UNKNOWN,
+                            MM_CALL_DIR_OUTGOING, number);
+    if (!c) {
+        sd_bus_error_set(err, "org.freedesktop.ModemManager1.Error.Core.Failed", "Call table full");
+        return -ENOSPC;
+    }
+    mmlog("slot%d CreateCall %s -> '%s'", m->idx + 1, c->path, c->number);
+    return sd_bus_reply_method_return(msg, "o", c->path);
+}
+
+static int voice_delete_call(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)err;
+    ModemSlot *m = ud;
+    const char *p = NULL;
+    sd_bus_message_read(msg, "o", &p);
+    if (p) {
+        for (int i = 0; i < MAX_CALLS; i++) {
+            if (g_calls[i].used && g_calls[i].slot == m->idx && strcmp(g_calls[i].path, p) == 0) {
+                if (g_calls[i].state != MM_CALL_STATE_TERMINATED &&
+                    g_calls[i].state != MM_CALL_STATE_UNKNOWN) {
+                    call_do_hangup(&g_calls[i]);
+                }
+                if (g_calls[i].vtable_slot) {
+                    sd_bus_slot_unref(g_calls[i].vtable_slot);
+                    g_calls[i].vtable_slot = NULL;
+                }
+                g_calls[i].used = false;
+                sd_bus_emit_signal(g_bus, m->modem_path, MM_IFACE_VOICE, "CallDeleted", "o", p);
+                sd_bus_emit_properties_changed(g_bus, m->modem_path, MM_IFACE_VOICE, "Calls", NULL);
+                break;
+            }
+        }
+    }
+    return sd_bus_reply_method_return(msg, "");
+}
+
+static int voice_hangup_all(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)err;
+    ModemSlot *m = ud;
+    for (int i = 0; i < MAX_CALLS; i++) {
+        if (g_calls[i].used && g_calls[i].slot == m->idx &&
+            g_calls[i].state != MM_CALL_STATE_TERMINATED) {
+            call_do_hangup(&g_calls[i]);
+        }
+    }
+    return sd_bus_reply_method_return(msg, "");
+}
+
+static int voice_accept_next(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)err;
+    ModemSlot *m = ud;
+    char cmd[64], resp[256];
+    snprintf(cmd, sizeof(cmd), "CALL_ACCEPT %d", m->idx);
+    ril_request(cmd, resp, sizeof(resp), 8000);
+    return sd_bus_reply_method_return(msg, "");
+}
+
+static int voice_cw_query(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    return sd_bus_reply_method_return(msg, "b", 0);
+}
+
+static int voice_prop_get(sd_bus *bus, const char *path, const char *iface, const char *prop,
+                          sd_bus_message *reply, void *ud, sd_bus_error *err) {
+    (void)bus; (void)path; (void)iface; (void)err;
+    ModemSlot *m = ud;
+    if (strcmp(prop, "Calls") == 0) {
+        sd_bus_message_open_container(reply, 'a', "o");
+        for (int i = 0; i < MAX_CALLS; i++) {
+            if (g_calls[i].used && g_calls[i].slot == m->idx)
+                sd_bus_message_append(reply, "o", g_calls[i].path);
+        }
+        return sd_bus_message_close_container(reply);
+    }
+    if (strcmp(prop, "EmergencyOnly") == 0) {
+        bool reg = (m->voice_reg == 1 || m->voice_reg == 5 || m->data_reg == 1 || m->data_reg == 5);
+        return sd_bus_message_append(reply, "b", reg ? 0 : 1);
+    }
+    return -ENOENT;
+}
+
+static const sd_bus_vtable g_voice_vtable[] = {
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_METHOD("ListCalls",        "",      "ao", voice_list_calls,  SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("DeleteCall",       "o",     "",   voice_delete_call, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("CreateCall",       "a{sv}", "o",  voice_create_call, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("HoldAndAccept",    "",      "",   voice_accept_next, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("HangupAndAccept",  "",      "",   voice_accept_next, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("HangupAll",        "",      "",   voice_hangup_all,  SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("Transfer",         "",      "",   modem_noop,        SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("CallWaitingSetup", "b",     "",   modem_noop,        SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("CallWaitingQuery", "",      "b",  voice_cw_query,    SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_SIGNAL("CallAdded",   "o", 0),
+    SD_BUS_SIGNAL("CallDeleted", "o", 0),
+    SD_BUS_PROPERTY("Calls",         "ao", voice_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("EmergencyOnly", "b",  voice_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_VTABLE_END
+};
+
 // ---- org.freedesktop.DBus.ObjectManager (exposes ONLY /Modem/* objects, matching ModemManager) ----
 
 static void om_append_prop_entry(sd_bus_message *rep, const char *name, const char *sig,
@@ -1718,6 +2186,9 @@ static void om_append_modem_ifaces(sd_bus_message *rep, ModemSlot *m) {
     static const struct { const char *n; const char *s; } kMsgProps[] = {
         {"Messages", "ao"}, {"SupportedStorages", "au"}, {"DefaultStorage", "u"},
     };
+    static const struct { const char *n; const char *s; } kVoiceProps[] = {
+        {"Calls", "ao"}, {"EmergencyOnly", "b"},
+    };
 
     sd_bus_message_open_container(rep, 'a', "{sa{sv}}");
 
@@ -1752,6 +2223,15 @@ static void om_append_modem_ifaces(sd_bus_message *rep, ModemSlot *m) {
     sd_bus_message_open_container(rep, 'a', "{sv}");
     for (size_t i = 0; i < sizeof(kMsgProps) / sizeof(kMsgProps[0]); i++)
         om_append_prop_entry(rep, kMsgProps[i].n, kMsgProps[i].s, msg_prop_get, m);
+    sd_bus_message_close_container(rep);
+    sd_bus_message_close_container(rep);
+
+    // Modem.Voice
+    sd_bus_message_open_container(rep, 'e', "sa{sv}");
+    sd_bus_message_append(rep, "s", MM_IFACE_VOICE);
+    sd_bus_message_open_container(rep, 'a', "{sv}");
+    for (size_t i = 0; i < sizeof(kVoiceProps) / sizeof(kVoiceProps[0]); i++)
+        om_append_prop_entry(rep, kVoiceProps[i].n, kVoiceProps[i].s, voice_prop_get, m);
     sd_bus_message_close_container(rep);
     sd_bus_message_close_container(rep);
 
@@ -1812,6 +2292,7 @@ static void register_slot_dbus(ModemSlot *m) {
     sd_bus_add_object_vtable(g_bus, &m->gpp_vt,    m->modem_path, MM_IFACE_3GPP,  g_gpp_vtable,    m);
     sd_bus_add_object_vtable(g_bus, &m->simple_vt, m->modem_path, MM_IFACE_SIMPL, g_simple_vtable, m);
     sd_bus_add_object_vtable(g_bus, &m->msg_vt,    m->modem_path, MM_IFACE_MSG,   g_msg_vtable,    m);
+    sd_bus_add_object_vtable(g_bus, &m->voice_vt,  m->modem_path, MM_IFACE_VOICE, g_voice_vtable,  m);
     m->last_state = compute_modem_state(m);
     m->registered_dbus = true;
     emit_modem_added(m);
