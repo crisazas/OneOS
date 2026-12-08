@@ -174,7 +174,7 @@ static bool g_internal_only_blanked = false;
 static atomic_bool g_dex_grab_want = false;
 static atomic_bool g_dex_grab_active = false;
 static double g_dex_sens = 2.3;
-static int g_dex_jump_dir = 1;
+static int g_dex_jump_dir = -1;
 static bool g_pending_lock_after_blank = false;
 static bool g_sess_locked = false;
 static bool g_dpms_was_on = false;
@@ -955,19 +955,12 @@ static void check_dp_hotplug(void) {
         g_dp_connected = conn;
         hwlog("USB-C DisplayPort DP-1 -> %s", conn ? "CONNECTED" : "DISCONNECTED");
         if (conn) {
-            // Keep DSI-1 primary (normal Plasma Mobile at 0,0 scale 3x -> 360x780 logical)
-            // and place DP-1 flush at x=360 as an independent Docked Desktop screen.
-            const char *args[] = {
-                "output.DSI-1.primary",
-                "output.DP-1.enable",
-                "output.DP-1.position.360,0",
-                NULL
-            };
-            run_kscreen_args(args, 2000);
-            spawn_user_bg("/usr/local/bin/oneos-display-ctl", "dock-start");
+            // Configure DP-1 at 0,0 and DSI-1 at DP_W,0 (1080x2340@120 scale 3 primary, non-overlapping)
+            // and launch the DP-1 Docked Desktop taskbar via oneos-display-ctl.
+            spawn_user_bg("/usr/local/bin/oneos-display-ctl", "auto-dp");
         } else {
             // Always release raw trackpad grab, stop external DeX dock & restore phone OLED when DP-1 is unplugged
-            spawn_user_bg("/usr/local/bin/oneos-display-ctl", "dock-stop");
+            spawn_user_bg("/usr/local/bin/oneos-display-ctl", "auto-dp-off");
             if (atomic_load(&g_dex_grab_want)) {
                 atomic_store(&g_dex_grab_want, false);
                 write_small_file("/run/x400-hw/dex_grab", "0\n");
@@ -1948,13 +1941,35 @@ static void uinput_type_char(unsigned char ch) {
         if (map[i].ch == ch) { uinput_tap_key(map[i].code, map[i].sh); return; }
 }
 
+static int read_dp_side_dir(void) {
+    char b[8] = "";
+    int fd = open("/tmp/oneos-dp-side", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, b, sizeof(b) - 1);
+        close(fd);
+        if (n > 0) {
+            if (b[0] == 'R' || b[0] == 'r') return 1;
+            if (b[0] == 'L' || b[0] == 'l') return -1;
+        }
+    }
+    return g_dex_jump_dir;
+}
+
 static void uinput_jump_external(int dir) {
-    // Sweep pointer onto DP-1 (dir >= 0 -> right at x=360, dir < 0 -> left)
-    int step = (dir < 0) ? -160 : 160;
-    for (int i = 0; i < 6; i++) {
+    // Sweep deterministically onto DP-1 regardless of resolution/rotation:
+    // dir < 0 (DP-1 on left at 0,0): sweep far left to x=0, then step right into DP-1 center.
+    // dir >= 0 (DP-1 on right): sweep far right to DP-1 right edge, then step left into DP-1 center.
+    int step = (dir < 0) ? -200 : 200;
+    for (int i = 0; i < 14; i++) {
         uinput_emit(EV_REL, REL_X, step);
         uinput_emit(EV_SYN, SYN_REPORT, 0);
-        usleep(4000);
+        usleep(3000);
+    }
+    int back = (dir < 0) ? 160 : -160;
+    for (int i = 0; i < 4; i++) {
+        uinput_emit(EV_REL, REL_X, back);
+        uinput_emit(EV_SYN, SYN_REPORT, 0);
+        usleep(3000);
     }
 }
 
@@ -2064,7 +2079,7 @@ static void handle_ws_client(int cfd) {
     bool ui_ok = uinput_ensure_open();
     if (ui_ok && g_dp_connected) {
         usleep(80000);
-        uinput_jump_external(1);
+        uinput_jump_external(read_dp_side_dir());
     }
     pthread_mutex_unlock(&g_uinput_mu);
 
@@ -2166,7 +2181,7 @@ static void *dex_raw_trackpad_thread(void *arg) {
         // Immediately jump pointer onto DP-1 so cursor is visible right away
         pthread_mutex_lock(&g_uinput_mu);
         if (uinput_ensure_open()) {
-            uinput_jump_external(g_dex_jump_dir);
+            uinput_jump_external(read_dp_side_dir());
             // Tiny nudge guarantees KWin unhides pointer even if already on DP-1
             uinput_emit(EV_REL, REL_X, 2);
             uinput_emit(EV_SYN, SYN_REPORT, 0);

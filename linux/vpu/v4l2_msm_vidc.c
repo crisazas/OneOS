@@ -89,6 +89,8 @@ struct vidc_fd {
     int refcnt;
     int is_decoder;              /* 1 = /dev/video32 (decoder), 0 = /dev/video33 (encoder) */
     int draining;                /* 1 after VIDIOC_DECODER_CMD(STOP) / ENCODER_CMD(STOP) */
+    int dec_stopped;             /* 1 after DEC_CMD_STOP until resumed via DEC_CMD_START or fresh STREAMON */
+    int dec_cap_streamon_deferred; /* 1 if decoder CAP STREAMON arrived while OUT was STREAMOFF (flush/seek) */
     int got_initial_sc;          /* 1 once initial SOURCE_CHANGE was observed on decoder */
     uint32_t out_pixfmt;         /* client-visible OUTPUT pixelformat (e.g. AV01, NV12) */
     uint32_t out_width;
@@ -1035,25 +1037,29 @@ int ioctl(int fd, unsigned long req, ...) {
     if ((req == VIDIOC_STREAMON || req == VIDIOC_STREAMOFF) && arg) {
         enum v4l2_buf_type bt = *(enum v4l2_buf_type *)arg;
         int qi = qidx_of_type(bt);
-        /* Qualcomm msm_vidc encoder requires STREAMON(OUT) before STREAMON(CAP); if a client
-         * (e.g. GStreamer v4l2videoenc) starts CAPTURE first, defer CAP STREAMON until OUT starts. */
-        if (req == VIDIOC_STREAMON && !is_dec && qi == 1) {
+        /* Qualcomm msm_vidc requires STREAMON(OUT) before STREAMON(CAP) on both encoder startup
+         * AND decoder flush/seek (avcodec_flush_buffers calls STREAMOFF(OUT), STREAMOFF(CAP),
+         * QBUF(CAP), STREAMON(CAP) before the next packet calls STREAMON(OUT)). Starting decoder
+         * CAPTURE while OUTPUT is stopped — especially after DEC_CMD_STOP drain — wedges msm_vidc. */
+        if (req == VIDIOC_STREAMON && qi == 1) {
             pthread_mutex_lock(&g_mu);
             v = find_fd_locked(fd);
             int out_streaming = (v && v->q[0].streaming);
             if (v && !out_streaming) {
-                v->enc_cap_streamon_deferred = 1;
+                if (is_dec) v->dec_cap_streamon_deferred = 1;
+                else v->enc_cap_streamon_deferred = 1;
                 pthread_mutex_unlock(&g_mu);
-                VLOG("STREAMON q=1 deferred until enc OUT STREAMON");
+                VLOG("STREAMON q=1 deferred until %s OUT STREAMON", is_dec ? "dec" : "enc");
                 return 0;
             }
             pthread_mutex_unlock(&g_mu);
         }
-        if (req == VIDIOC_STREAMOFF && !is_dec && qi == 1) {
+        if (req == VIDIOC_STREAMOFF && qi == 1) {
             pthread_mutex_lock(&g_mu);
             v = find_fd_locked(fd);
-            if (v && v->enc_cap_streamon_deferred && !v->q[1].streaming) {
-                v->enc_cap_streamon_deferred = 0;
+            if (v && !v->q[1].streaming && ((is_dec && v->dec_cap_streamon_deferred) || (!is_dec && v->enc_cap_streamon_deferred))) {
+                if (is_dec) v->dec_cap_streamon_deferred = 0;
+                else v->enc_cap_streamon_deferred = 0;
                 pthread_mutex_unlock(&g_mu);
                 return 0;
             }
@@ -1070,6 +1076,7 @@ int ioctl(int fd, unsigned long req, ...) {
         VLOG("%s q=%d -> r=%d (err=%d)", req == VIDIOC_STREAMON ? "STREAMON" : "STREAMOFF", qi, r, r < 0 ? errno : 0);
         if (r == 0 && qi >= 0) {
             int do_deferred_cap = 0;
+            int do_dec_start_cmd = 0;
             pthread_mutex_lock(&g_mu);
             v = find_fd_locked(fd);
             if (v) {
@@ -1081,10 +1088,21 @@ int ioctl(int fd, unsigned long req, ...) {
                         v->pending_out_count = 0;
                     } else {
                         v->enc_cap_streamon_deferred = 0;
+                        v->dec_cap_streamon_deferred = 0;
                     }
                 } else if (!v->is_decoder && qi == 0 && v->enc_cap_streamon_deferred) {
                     do_deferred_cap = 1;
                     v->enc_cap_streamon_deferred = 0;
+                } else if (v->is_decoder && qi == 0 && v->dec_cap_streamon_deferred) {
+                    do_deferred_cap = 1;
+                    v->dec_cap_streamon_deferred = 0;
+                    if (v->dec_stopped) {
+                        do_dec_start_cmd = 1;
+                        v->dec_stopped = 0;
+                    }
+                } else if (v->is_decoder && qi == 0 && v->dec_stopped) {
+                    do_dec_start_cmd = 1;
+                    v->dec_stopped = 0;
                 }
             }
             pthread_mutex_unlock(&g_mu);
@@ -1092,13 +1110,20 @@ int ioctl(int fd, unsigned long req, ...) {
             if (do_deferred_cap) {
                 enum v4l2_buf_type cap_bt = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
                 int cr = real_ioctl(fd, VIDIOC_STREAMON, &cap_bt);
-                VLOG("flushed deferred enc STREAMON q=1 -> r=%d (err=%d)", cr, cr < 0 ? errno : 0);
+                VLOG("flushed deferred %s STREAMON q=1 -> r=%d (err=%d)", is_dec ? "dec" : "enc", cr, cr < 0 ? errno : 0);
                 if (cr == 0) {
                     pthread_mutex_lock(&g_mu);
                     v = find_fd_locked(fd);
                     if (v) v->q[1].streaming = 1;
                     pthread_mutex_unlock(&g_mu);
                 }
+            }
+            if (do_dec_start_cmd) {
+                struct v4l2_decoder_cmd dcmd;
+                memset(&dcmd, 0, sizeof dcmd);
+                dcmd.cmd = V4L2_DEC_CMD_START;
+                int sr = real_ioctl(fd, VIDIOC_DECODER_CMD, &dcmd);
+                VLOG("resume after drain: DEC_CMD_START -> r=%d (err=%d)", sr, sr < 0 ? errno : 0);
             }
 
             struct vidc_pending_qbuf flush_bufs[MAX_BUFS];
@@ -1169,7 +1194,11 @@ int ioctl(int fd, unsigned long req, ...) {
         if (r == 0) {
             pthread_mutex_lock(&g_mu);
             v = find_fd_locked(fd);
-            if (v) v->draining = (cmd->cmd == V4L2_DEC_CMD_STOP);
+            if (v) {
+                v->draining = (cmd->cmd == V4L2_DEC_CMD_STOP);
+                if (cmd->cmd == V4L2_DEC_CMD_STOP) v->dec_stopped = 1;
+                else if (cmd->cmd == V4L2_DEC_CMD_START) v->dec_stopped = 0;
+            }
             pthread_mutex_unlock(&g_mu);
         }
         return r;

@@ -35,7 +35,7 @@ index b12dcc4..96bc9fa 100644
  extern const FFCodec ff_av1_nvenc_encoder;
  extern const FFCodec ff_av1_qsv_decoder;
 diff --git a/libavcodec/v4l2_buffers.c b/libavcodec/v4l2_buffers.c
-index 3b79152..ddde265 100644
+index 3b79152..ebf97df 100644
 --- a/libavcodec/v4l2_buffers.c
 +++ b/libavcodec/v4l2_buffers.c
 @@ -29,12 +29,26 @@
@@ -76,7 +76,7 @@ index 3b79152..ddde265 100644
  }
  
  static inline void v4l2_set_pts(V4L2Buffer *out, int64_t pts)
-@@ -236,23 +252,28 @@ static void v4l2_get_interlacing(AVFrame *frame, V4L2Buffer *buf)
+@@ -236,32 +252,68 @@ static void v4l2_get_interlacing(AVFrame *frame, V4L2Buffer *buf)
  
  static void v4l2_free_buffer(void *opaque, uint8_t *unused)
  {
@@ -86,10 +86,35 @@ index 3b79152..ddde265 100644
      V4L2m2mContext *s = buf_to_m2mctx(avbuf);
  
      if (atomic_fetch_sub(&avbuf->context_refcount, 1) == 1) {
++        const struct V4L2m2mContext *ctx_ref;
++        V4L2Buffer *free_pool = NULL;
++        atomic_uint *free_refcnt = NULL;
++
 +        pthread_mutex_lock(&ctx->lock);
++        ctx_ref = avbuf->context_ref;
++        avbuf->context_ref = NULL;
          atomic_fetch_sub_explicit(&s->refcount, 1, memory_order_acq_rel);
  
-         if (s->reinit) {
+-        if (s->reinit) {
++        if (avbuf->detached) {
++            int j;
++            for (j = 0; j < avbuf->num_planes; j++) {
++                struct V4L2Plane_info *p = &avbuf->plane_info[j];
++                if (p->export_fd >= 0) {
++                    close(p->export_fd);
++                    p->export_fd = -1;
++                }
++                if (p->mm_addr && p->length) {
++                    munmap(p->mm_addr, p->length);
++                    p->mm_addr = NULL;
++                    p->length = 0;
++                }
++            }
++            if (avbuf->pool_refcnt && atomic_fetch_sub(avbuf->pool_refcnt, 1) == 1) {
++                free_refcnt = avbuf->pool_refcnt;
++                free_pool = avbuf->pool_base;
++            }
++        } else if (s->reinit) {
 +            avbuf->status = V4L2BUF_AVAILABLE;
              if (!atomic_load(&s->refcount))
                  sem_post(&s->refsync);
@@ -109,10 +134,16 @@ index 3b79152..ddde265 100644
 +            avbuf->status = V4L2BUF_AVAILABLE;
          }
 +        pthread_mutex_unlock(&ctx->lock);
++
++        if (free_refcnt)
++            av_free(free_refcnt);
++        if (free_pool)
++            av_free(free_pool);
  
-         av_refstruct_unref(&avbuf->context_ref);
+-        av_refstruct_unref(&avbuf->context_ref);
++        av_refstruct_unref(&ctx_ref);
      }
-@@ -260,8 +281,10 @@ static void v4l2_free_buffer(void *opaque, uint8_t *unused)
+ }
  
  static int v4l2_buf_increase_ref(V4L2Buffer *in)
  {
@@ -123,7 +154,7 @@ index 3b79152..ddde265 100644
      if (in->context_ref)
          atomic_fetch_add(&in->context_refcount, 1);
      else {
-@@ -272,6 +295,7 @@ static int v4l2_buf_increase_ref(V4L2Buffer *in)
+@@ -272,6 +324,7 @@ static int v4l2_buf_increase_ref(V4L2Buffer *in)
      }
  
      in->status = V4L2BUF_RET_USER;
@@ -131,7 +162,7 @@ index 3b79152..ddde265 100644
  
      return 0;
  }
-@@ -438,14 +462,146 @@ int ff_v4l2_buffer_avframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
+@@ -438,14 +491,146 @@ int ff_v4l2_buffer_avframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
      return v4l2_buffer_swframe_to_buf(frame, out);
  }
  
@@ -281,7 +312,7 @@ index 3b79152..ddde265 100644
          return ret;
  
 diff --git a/libavcodec/v4l2_buffers.h b/libavcodec/v4l2_buffers.h
-index e35b161..e2b055a 100644
+index e35b161..269d156 100644
 --- a/libavcodec/v4l2_buffers.h
 +++ b/libavcodec/v4l2_buffers.h
 @@ -50,11 +50,12 @@ typedef struct V4L2Buffer {
@@ -298,8 +329,21 @@ index e35b161..e2b055a 100644
      } plane_info[VIDEO_MAX_PLANES];
  
      int num_planes;
+@@ -66,6 +67,12 @@ typedef struct V4L2Buffer {
+     int flags;
+     enum V4L2Buffer_status status;
+ 
++    /* Set on dynamic resolution change when userspace still holds DRM_PRIME/sw frames
++     * from the previous capture pool; freed asynchronously when the last frame is unreffed. */
++    int detached;
++    struct V4L2Buffer *pool_base;
++    atomic_uint *pool_refcnt;
++
+ } V4L2Buffer;
+ 
+ /**
 diff --git a/libavcodec/v4l2_context.c b/libavcodec/v4l2_context.c
-index be1df37..75779e8 100644
+index be1df37..0fcb031 100644
 --- a/libavcodec/v4l2_context.c
 +++ b/libavcodec/v4l2_context.c
 @@ -210,8 +210,6 @@ static int v4l2_handle_event(V4L2Context *ctx)
@@ -391,7 +435,7 @@ index be1df37..75779e8 100644
 -                ctx->done = 1;
 +                if (buf.flags & V4L2_BUF_FLAG_LAST)
 +                    ctx->done = 1;
- #endif
++#endif
 +            } else if (bytesused == 0) {
 +                /* Per V4L2 stateful decoder spec, a zero-byte CAPTURE buffer
 +                 * outside drain carries no displayable frame (e.g. invisible
@@ -411,7 +455,7 @@ index be1df37..75779e8 100644
 +#else
 +                if (ctx->streamon)
 +                    ff_v4l2_buffer_enqueue(avbuf);
-+#endif
+ #endif
 +                pthread_mutex_unlock(&ctx->lock);
 +                goto start;
 +            }
@@ -440,7 +484,76 @@ index be1df37..75779e8 100644
              if (p->mm_addr && p->length)
                  if (munmap(p->mm_addr, p->length) < 0)
                      av_log(logger(ctx), AV_LOG_ERROR, "%s unmap plane (%s))\n", ctx->name, av_err2str(AVERROR(errno)));
-@@ -743,7 +785,10 @@ int ff_v4l2_context_init(V4L2Context* ctx)
+@@ -710,6 +752,68 @@ void ff_v4l2_context_release(V4L2Context* ctx)
+     av_freep(&ctx->buffers);
+ }
+ 
++void ff_v4l2_context_detach_or_release(V4L2Context* ctx)
++{
++    struct v4l2_requestbuffers req = {
++        .memory = V4L2_MEMORY_MMAP,
++        .type = ctx->type,
++        .count = 0,
++    };
++    V4L2Buffer *old_bufs;
++    int i, j, held = 0;
++
++    pthread_mutex_lock(&ctx->lock);
++    old_bufs = ctx->buffers;
++    if (!old_bufs) {
++        pthread_mutex_unlock(&ctx->lock);
++        return;
++    }
++
++    for (i = 0; i < ctx->num_buffers; i++) {
++        if (atomic_load(&old_bufs[i].context_refcount) > 0)
++            held++;
++    }
++
++    if (held == 0) {
++        pthread_mutex_unlock(&ctx->lock);
++        ff_v4l2_context_release(ctx);
++        return;
++    }
++
++    atomic_uint *pool_ref = av_malloc(sizeof(*pool_ref));
++    if (pool_ref)
++        atomic_init(pool_ref, held);
++
++    for (i = 0; i < ctx->num_buffers; i++) {
++        V4L2Buffer *b = &old_bufs[i];
++        if (atomic_load(&b->context_refcount) > 0) {
++            b->detached = 1;
++            b->pool_base = old_bufs;
++            b->pool_refcnt = pool_ref;
++        } else {
++            for (j = 0; j < b->num_planes; j++) {
++                struct V4L2Plane_info *p = &b->plane_info[j];
++                if (p->export_fd >= 0) {
++                    close(p->export_fd);
++                    p->export_fd = -1;
++                }
++                if (p->mm_addr && p->length) {
++                    munmap(p->mm_addr, p->length);
++                    p->mm_addr = NULL;
++                    p->length = 0;
++                }
++            }
++        }
++    }
++
++    ctx->buffers = NULL;
++    pthread_mutex_unlock(&ctx->lock);
++
++    if (ioctl(ctx_to_m2mctx(ctx)->fd, VIDIOC_REQBUFS, &req) < 0)
++        av_log(logger(ctx), AV_LOG_WARNING, "V4L2 REQBUFS(0) on detached %s failed (%s)\n",
++               ctx->name, av_err2str(AVERROR(errno)));
++}
++
+ int ff_v4l2_context_init(V4L2Context* ctx)
+ {
+     V4L2m2mContext *s = ctx_to_m2mctx(ctx);
+@@ -743,7 +847,10 @@ int ff_v4l2_context_init(V4L2Context* ctx)
      }
  
      for (i = 0; i < req.count; i++) {
@@ -452,7 +565,7 @@ index be1df37..75779e8 100644
          if (ret < 0) {
              av_log(logger(ctx), AV_LOG_ERROR, "%s buffer[%d] initialization (%s)\n", ctx->name, i, av_err2str(ret));
 diff --git a/libavcodec/v4l2_context.h b/libavcodec/v4l2_context.h
-index fdd5cf5..35370b4 100644
+index fdd5cf5..8534e48 100644
 --- a/libavcodec/v4l2_context.h
 +++ b/libavcodec/v4l2_context.h
 @@ -25,6 +25,7 @@
@@ -478,6 +591,14 @@ index fdd5cf5..35370b4 100644
  } V4L2Context;
  
  /**
+@@ -128,6 +137,7 @@ int ff_v4l2_context_get_format(V4L2Context* ctx, int probe);
+  *               It must not be used after calling this function.
+  */
+ void ff_v4l2_context_release(V4L2Context* ctx);
++void ff_v4l2_context_detach_or_release(V4L2Context* ctx);
+ 
+ /**
+  * Sets the status of a V4L2Context.
 diff --git a/libavcodec/v4l2_fmt.c b/libavcodec/v4l2_fmt.c
 index 6df47e3..dedd6d1 100644
 --- a/libavcodec/v4l2_fmt.c
@@ -494,7 +615,7 @@ index 6df47e3..dedd6d1 100644
      { AV_FMT(NONE),        AV_CODEC(VC1),         V4L2_FMT(VC1_ANNEX_G) },
  #endif
 diff --git a/libavcodec/v4l2_m2m.c b/libavcodec/v4l2_m2m.c
-index 07c7500..39d00e5 100644
+index 07c7500..dd7a67b 100644
 --- a/libavcodec/v4l2_m2m.c
 +++ b/libavcodec/v4l2_m2m.c
 @@ -70,8 +70,6 @@ static int v4l2_prepare_contexts(V4L2m2mContext *s, int probe)
@@ -506,7 +627,7 @@ index 07c7500..39d00e5 100644
  
      memset(&cap, 0, sizeof(cap));
      ret = ioctl(s->fd, VIDIOC_QUERYCAP, &cap);
-@@ -212,18 +210,24 @@ int ff_v4l2_m2m_codec_reinit(V4L2m2mContext *s)
+@@ -212,25 +210,25 @@ int ff_v4l2_m2m_codec_reinit(V4L2m2mContext *s)
  
      av_log(log_ctx, AV_LOG_DEBUG, "reinit context\n");
  
@@ -520,21 +641,37 @@ index 07c7500..39d00e5 100644
          av_log(log_ctx, AV_LOG_ERROR, "capture VIDIOC_STREAMOFF\n");
 +    pthread_mutex_unlock(&s->capture.lock);
  
-     /* 2. unmap the capture buffers (v4l2 and ffmpeg):
-      *    we must wait for all references to be released before being allowed
-      *    to queue new buffers.
-      */
-     av_log(log_ctx, AV_LOG_DEBUG, "waiting for user to release AVBufferRefs\n");
+-    /* 2. unmap the capture buffers (v4l2 and ffmpeg):
+-     *    we must wait for all references to be released before being allowed
+-     *    to queue new buffers.
+-     */
+-    av_log(log_ctx, AV_LOG_DEBUG, "waiting for user to release AVBufferRefs\n");
 -    if (atomic_load(&s->refcount))
 -        while(sem_wait(&s->refsync) == -1 && errno == EINTR);
-+    while (atomic_load(&s->refcount)) {
-+        if (sem_wait(&s->refsync) == -1 && errno != EINTR)
-+            break;
-+    }
+-
+-    ff_v4l2_context_release(&s->capture);
++    /* 2. Detach any in-flight zero-copy DRM_PRIME frames still displayed by the
++     *    compositor instead of deadlocking in sem_wait(&s->refsync) during ABR
++     *    resolution changes (e.g. YouTube switching 360p -> 1080p on seek). */
++    ff_v4l2_context_detach_or_release(&s->capture);
  
-     ff_v4l2_context_release(&s->capture);
+     /* 3. get the new capture format */
+     ret = ff_v4l2_context_get_format(&s->capture, 0);
+     if (ret) {
+         av_log(log_ctx, AV_LOG_ERROR, "query the new capture format\n");
++        s->reinit = 0;
+         return ret;
+     }
  
-@@ -253,6 +257,10 @@ static void v4l2_m2m_destroy_context(AVRefStructOpaque unused, void *context)
+@@ -238,6 +236,7 @@ int ff_v4l2_m2m_codec_reinit(V4L2m2mContext *s)
+     ret = ff_v4l2_context_set_format(&s->capture);
+     if (ret) {
+         av_log(log_ctx, AV_LOG_ERROR, "setting capture format\n");
++        s->reinit = 0;
+         return ret;
+     }
+ 
+@@ -253,6 +252,10 @@ static void v4l2_m2m_destroy_context(AVRefStructOpaque unused, void *context)
      V4L2m2mContext *s = context;
  
      ff_v4l2_context_release(&s->capture);
@@ -545,7 +682,7 @@ index 07c7500..39d00e5 100644
      sem_destroy(&s->refsync);
  
      if (s->fd >= 0)
-@@ -270,13 +278,17 @@ av_cold int ff_v4l2_m2m_codec_end(V4L2m2mPriv *priv)
+@@ -270,13 +273,17 @@ av_cold int ff_v4l2_m2m_codec_end(V4L2m2mPriv *priv)
          return 0;
  
      if (s->fd >= 0) {
@@ -563,7 +700,7 @@ index 07c7500..39d00e5 100644
      }
  
      ff_v4l2_context_release(&s->output);
-@@ -337,6 +349,12 @@ int ff_v4l2_m2m_create_context(V4L2m2mPriv *priv, V4L2m2mContext **s)
+@@ -337,6 +344,12 @@ int ff_v4l2_m2m_create_context(V4L2m2mPriv *priv, V4L2m2mContext **s)
      (*s)->priv = priv;
  
      /* populate it */

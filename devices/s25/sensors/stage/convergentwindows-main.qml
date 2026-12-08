@@ -50,6 +50,21 @@ Loader {
         if (window.resourceClass === 'xwaylandvideobridge') {
             return;
         }
+        // Always keep Touchpad DeX on the phone screen (DSI-1), never on DP-1
+        if (window.caption && window.caption.indexOf("Touchpad DeX") >= 0 && isExternalOutput(window)) {
+            const screens = KWinComponents.Workspace.screens;
+            for (let i = 0; i < screens.length; i++) {
+                if (screens[i] && screens[i].name === "DSI-1") {
+                    const desktop = (window.desktops && window.desktops.length > 0) ? window.desktops[0] : KWinComponents.Workspace.currentDesktop;
+                    if (desktop) {
+                        window.noBorder = true;
+                        window.frameGeometry = KWinComponents.Workspace.clientArea(KWinComponents.Workspace.MaximizeArea, screens[i], desktop);
+                        window.setMaximize(true, true);
+                    }
+                    return;
+                }
+            }
+        }
 
         if (isDocked(window)) {
             const outName = (window.output && window.output.name) ? window.output.name : "EXT";

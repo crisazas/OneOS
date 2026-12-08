@@ -598,6 +598,14 @@ if { [ -e /tmp/x400-plasma-mobile ] || [ "${X400_PLASMA_MOBILE:-0}" = 1 ]; } && 
     cp -f /tmp/x400/sensors/convergentwindows-main.qml /usr/share/kwin/scripts/convergentwindows/contents/ui/main.qml 2>/dev/null || true
     chmod 644 /usr/share/kwin/scripts/convergentwindows/contents/ui/main.qml 2>/dev/null || true
   fi
+  # Restrict mobiletaskswitcher SceneEffect delegate strictly to DSI-1 so DP-1 never spawns a competing
+  # TaskSwitcher sharing MobileTaskSwitcherState (which broke multitasking on DSI-1 while DP-1 was plugged in).
+  if [ -f /tmp/x400/sensors/mobiletaskswitcher-main.qml ] && [ -w /usr/share/kwin/effects/mobiletaskswitcher/contents/ui ]; then
+    cp -f /tmp/x400/sensors/mobiletaskswitcher-main.qml /usr/share/kwin/effects/mobiletaskswitcher/contents/ui/main.qml 2>/dev/null || true
+    chmod 644 /usr/share/kwin/effects/mobiletaskswitcher/contents/ui/main.qml 2>/dev/null || true
+  fi
+  # Disable kded6's kscreen auto-config daemon so it never mirrors or rescales DSI-1 on DP-1 hotplug
+  as_user kwriteconfig6 --file kded6rc --group Module-kscreen --key autoload false >/dev/null 2>&1 || true
   # Unlock KWin move/resize/borders/placement from plasma-mobile [$i] immutables so DP-1 gets real floating
   # desktop windows with Minimize/Maximize/Close (IAX) while convergentwindows keeps DSI-1 borderless fullscreen.
   python3 - "$UH/.config/plasma-mobile/kwinrc" "$UH/.config/kwinrc" <<'KWINPY' 2>/dev/null || true
@@ -655,23 +663,15 @@ KSEOF
   fi
   # Keep external monitors (DP-1) as a clean independent desktop wallpaper (hide cloned phone Folio grid)
   DESK_QML=/usr/share/plasma/shells/org.kde.plasma.mobileshell/contents/views/Desktop.qml
-  if [ -w "$DESK_QML" ] && ! grep -q 'oneosExternalSync' "$DESK_QML" 2>/dev/null; then
+  if [ -w "$DESK_QML" ] && ! grep -q 'oneosScreenName' "$DESK_QML" 2>/dev/null; then
     python3 - "$DESK_QML" <<'DKPY' 2>/dev/null || true
-import sys
+import re, sys
 p = sys.argv[1]
 s = open(p).read()
 if "import QtQuick.Window" not in s:
     s = s.replace("import QtQuick 2.15\n", "import QtQuick 2.15\nimport QtQuick.Window\n", 1)
-old = """    onContainmentChanged: {
-        if (containment == null) {
-            return;
-        }
-
-        containment.parent = root;
-        containment.visible = true;
-        containment.anchors.fill = root;
-    }"""
-new = """    readonly property bool isExternalDesktop: (typeof Screen !== "undefined" && Screen.name && Screen.name !== "DSI-1")
+new_block = """    readonly property string oneosScreenName: (Window.window && Window.window.screen && Window.window.screen.name) ? Window.window.screen.name : ((typeof Screen !== "undefined" && Screen.name) ? Screen.name : "")
+    readonly property bool isExternalDesktop: oneosScreenName !== "" && oneosScreenName !== "DSI-1"
 
     function oneosExternalSync() {
         if (!containment) return;
@@ -685,10 +685,17 @@ new = """    readonly property bool isExternalDesktop: (typeof Screen !== "undef
     }
 
     onIsExternalDesktopChanged: oneosExternalSync()
+    Window.onWindowChanged: { oneosExternalSync(); oneosExternalTimer.restart(); }
+
+    Connections {
+        target: containment
+        ignoreUnknownSignals: true
+        function onChildrenChanged() { root.oneosExternalSync(); }
+    }
 
     Timer {
         id: oneosExternalTimer
-        interval: 400
+        interval: 350
         repeat: false
         onTriggered: root.oneosExternalSync()
     }
@@ -704,8 +711,15 @@ new = """    readonly property bool isExternalDesktop: (typeof Screen !== "undef
         oneosExternalSync();
         oneosExternalTimer.restart();
     }"""
-if old in s:
-    open(p, "w").write(s.replace(old, new, 1))
+# Replace either stock onContainmentChanged or our earlier oneosExternalSync block cleanly
+pat_prev = re.compile(r'    readonly property bool isExternalDesktop:.*?    onContainmentChanged: \{.*?    \}', re.S)
+pat_orig = re.compile(r'    onContainmentChanged: \{\n        if \(containment == null\) \{\n            return;\n        \}\n\n        containment\.parent = root;\n        containment\.visible = true;\n        containment\.anchors\.fill = root;\n    \}')
+if pat_prev.search(s):
+    s = pat_prev.sub(new_block, s, count=1)
+    open(p, "w").write(s)
+elif pat_orig.search(s):
+    s = pat_orig.sub(new_block, s, count=1)
+    open(p, "w").write(s)
 DKPY
   fi
   # Guard against upstream Plasma Mobile 6.8.3 + Qt 6.12 QML syntax error in mobiletaskswitcher

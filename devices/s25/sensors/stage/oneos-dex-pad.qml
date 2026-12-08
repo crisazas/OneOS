@@ -18,7 +18,7 @@ Controls.ApplicationWindow {
     property string dpMode: ""
     property bool internalOff: false
     property bool dexGrab: false
-    property string jumpDir: "R"
+    property string jumpDir: "L"
     property bool jumpedOnce: false
     property bool showDisplayPanel: false
     property bool showKeyboard: false
@@ -122,6 +122,7 @@ Controls.ApplicationWindow {
                     win.dpMode = j.mode || "";
                     win.internalOff = !!j.internal_off;
                     win.dexGrab = !!j.dex_grab;
+                    if (j.side === "L" || j.side === "R") win.jumpDir = j.side;
                     if (win.dpConnected && (!wasConn || !win.jumpedOnce) && ws.status === WebSocket.Open) {
                         win.jumpedOnce = true;
                         win.sendPad("JUMP " + win.jumpDir);

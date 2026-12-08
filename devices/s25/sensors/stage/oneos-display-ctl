@@ -1,77 +1,94 @@
 #!/bin/sh
-# OneOS Linux (Galaxy S25): External USB-C DisplayPort (DP-1) controller for oneos-dex-pad & oneos-settings.
-# Keeps DSI-1 (phone) ALWAYS primary (normal Plasma Mobile) and DP-1 as an independent Docked Desktop monitor.
+# OneOS Linux (Galaxy S25): External USB-C DisplayPort (DP-1) controller for oneos-dex-pad, oneos-hwd & oneos-settings.
+# Guarantees DSI-1 (phone) NEVER changes resolution/scale (1080x2340@120 scale 3 primary, non-overlapping)
+# while DP-1 runs as a completely independent Docked Desktop monitor with its own LayerShell taskbar.
 export QT_QPA_PLATFORM=wayland
 export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-x400}
 
 ensure_kwin_multiscreen() {
-  # SeparateScreenFocus=true + ActiveMouseScreen=true keeps DSI-1 and DP-1 truly independent;
-  # unlocks interactive window move/resize & titlebar buttons (IAX) for DP-1 desktop windows
-  # while convergentwindows keeps DSI-1 100% borderless mobile fullscreen.
+  # Disable kded6 kscreen auto-config daemon so it never mirrors or rescales DSI-1 on DP-1 hotplug
+  kwriteconfig6 --file kded6rc --group Module-kscreen --key autoload false >/dev/null 2>&1 || true
+  qdbus6 org.kde.kded6 /kded unloadModule kscreen >/dev/null 2>&1 || true
+  kwriteconfig6 --file mobileshellrc --group General --key convergenceModeEnabled false >/dev/null 2>&1 || true
+
   python3 - <<'PY' >/dev/null 2>&1 || true
 import configparser, os
 cfg_dir = os.path.expanduser("~/.config")
 os.makedirs(cfg_dir, exist_ok=True)
 
-kw = os.path.join(cfg_dir, "kwinrc")
-cp = configparser.RawConfigParser()
-cp.optionxform = str
-if os.path.isfile(kw):
-    cp.read(kw)
-if not cp.has_section("Windows"):
-    cp.add_section("Windows")
-cp.set("Windows", "ActiveMouseScreen", "true")
-cp.set("Windows", "SeparateScreenFocus", "true")
-cp.set("Windows", "BorderlessMaximizedWindows", "false")
-cp.set("Windows", "InteractiveWindowMoveEnabled", "true")
-cp.set("Windows", "Placement", "Centered")
-if not cp.has_section("org.kde.kdecoration2"):
-    cp.add_section("org.kde.kdecoration2")
-cp.set("org.kde.kdecoration2", "ButtonsOnRight", "IAX")
-with open(kw, "w") as f:
-    cp.write(f, space_around_delimiters=False)
+for fname in ("kwinrc", os.path.join("plasma-mobile", "kwinrc")):
+    p = os.path.join(cfg_dir, fname)
+    if not os.path.isfile(p) and fname != "kwinrc":
+        continue
+    cp = configparser.RawConfigParser()
+    cp.optionxform = str
+    if os.path.isfile(p):
+        cp.read(p)
+    if not cp.has_section("Windows"):
+        cp.add_section("Windows")
+    for k in ("BorderlessMaximizedWindows[$i]", "InteractiveWindowMoveEnabled[$i]", "Placement[$i]"):
+        cp.remove_option("Windows", k)
+    cp.set("Windows", "ActiveMouseScreen", "true")
+    cp.set("Windows", "SeparateScreenFocus", "true")
+    cp.set("Windows", "BorderlessMaximizedWindows", "false")
+    cp.set("Windows", "InteractiveWindowMoveEnabled", "true")
+    cp.set("Windows", "Placement", "Centered")
+    if not cp.has_section("org.kde.kdecoration2"):
+        cp.add_section("org.kde.kdecoration2")
+    cp.remove_option("org.kde.kdecoration2", "ButtonsOnRight[$i]")
+    cp.set("org.kde.kdecoration2", "ButtonsOnRight", "IAX")
+    with open(p, "w") as f:
+        cp.write(f, space_around_delimiters=False)
 
-pm_kw = os.path.join(cfg_dir, "plasma-mobile", "kwinrc")
-if os.path.isfile(pm_kw):
-    mp = configparser.RawConfigParser()
-    mp.optionxform = str
-    mp.read(pm_kw)
-    if mp.has_section("Windows"):
-        for k in ("BorderlessMaximizedWindows[$i]", "InteractiveWindowMoveEnabled[$i]", "Placement[$i]"):
-            mp.remove_option("Windows", k)
-        mp.set("Windows", "BorderlessMaximizedWindows", "false")
-        mp.set("Windows", "InteractiveWindowMoveEnabled", "true")
-        mp.set("Windows", "Placement", "Centered")
-    if mp.has_section("org.kde.kdecoration2"):
-        mp.remove_option("org.kde.kdecoration2", "ButtonsOnRight[$i]")
-        mp.set("org.kde.kdecoration2", "ButtonsOnRight", "IAX")
-    with open(pm_kw, "w") as f:
-        mp.write(f, space_around_delimiters=False)
-
+# Remove legacy screen=0 kwinrule if present (convergentwindows pins Touchpad DeX to DSI-1 by name)
 kr = os.path.join(cfg_dir, "kwinrulesrc")
-rp = configparser.RawConfigParser()
-rp.optionxform = str
 if os.path.isfile(kr):
+    rp = configparser.RawConfigParser()
+    rp.optionxform = str
     rp.read(kr)
-rule_sec = "oneos-dex-pad"
-if not rp.has_section(rule_sec):
-    rp.add_section(rule_sec)
-rp.set(rule_sec, "Description", "Pin Touchpad DeX to phone screen")
-rp.set(rule_sec, "title", "Touchpad DeX")
-rp.set(rule_sec, "titlematch", "1")
-rp.set(rule_sec, "screen", "0")
-rp.set(rule_sec, "screenrule", "3")
-if not rp.has_section("General"):
-    rp.add_section("General")
-existing = [s for s in rp.get("General", "rules", fallback="").split(",") if s]
-if rule_sec not in existing:
-    existing.append(rule_sec)
-rp.set("General", "count", str(len(existing)))
-rp.set("General", "rules", ",".join(existing))
-with open(kr, "w") as f:
-    rp.write(f, space_around_delimiters=False)
+    if rp.has_section("oneos-dex-pad"):
+        rp.remove_section("oneos-dex-pad")
+        if rp.has_section("General"):
+            existing = [s for s in rp.get("General", "rules", fallback="").split(",") if s and s != "oneos-dex-pad"]
+            rp.set("General", "count", str(len(existing)))
+            rp.set("General", "rules", ",".join(existing))
+        with open(kr, "w") as f:
+            rp.write(f, space_around_delimiters=False)
 PY
   qdbus6 org.kde.KWin /KWin reconfigure >/dev/null 2>&1 || true
+}
+
+get_output_width() {
+  out=$1
+  def=$2
+  w=$(kscreen-doctor -o 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk -v o="$out" '$1 == "Output:" && $3 == o {f=1; next} $1 == "Output:" {f=0} f && /Geometry:/ {split($3,a,"x"); print a[1]; exit}')
+  case "$w" in ''|*[!0-9]*) echo "$def" ;; *) echo "$w" ;; esac
+}
+
+apply_dp_left() {
+  # DP-1 at 0,0 (fixed landscape) and DSI-1 at DP_W,0 (1080x2340@120 scale 3 primary, mirror none).
+  # Placing DSI-1 to the right of DP-1 guarantees portrait<->landscape phone rotation NEVER overlaps DP-1!
+  sc_arg=""
+  [ -n "${1:-}" ] && sc_arg="output.DP-1.scale.$1"
+  kscreen-doctor output.DP-1.enable output.DP-1.mirror.none $sc_arg >/dev/null 2>&1 || true
+  sleep 0.2
+  dp_w=$(get_output_width DP-1 1920)
+  kscreen-doctor \
+    output.DP-1.enable output.DP-1.mirror.none output.DP-1.position.0,0 $sc_arg \
+    output.DSI-1.enable output.DSI-1.mirror.none output.DSI-1.mode.1080x2340@120 \
+    output.DSI-1.scale.3 output.DSI-1.position."$dp_w",0 output.DSI-1.primary >/dev/null 2>&1 || true
+  printf 'L\n' > /tmp/oneos-dp-side 2>/dev/null || true
+}
+
+apply_dp_right() {
+  sc_arg=""
+  [ -n "${1:-}" ] && sc_arg="output.DP-1.scale.$1"
+  dsi_w=$(get_output_width DSI-1 360)
+  kscreen-doctor \
+    output.DSI-1.enable output.DSI-1.mirror.none output.DSI-1.mode.1080x2340@120 \
+    output.DSI-1.scale.3 output.DSI-1.position.0,0 output.DSI-1.primary \
+    output.DP-1.enable output.DP-1.mirror.none output.DP-1.position."$dsi_w",0 $sc_arg >/dev/null 2>&1 || true
+  printf 'R\n' > /tmp/oneos-dp-side 2>/dev/null || true
 }
 
 start_dex_dock() {
@@ -91,10 +108,29 @@ case "$cmd" in
     mode=$(head -n 1 /sys/class/drm/card0-DP-1/modes 2>/dev/null || true)
     ioff=$(cat /run/x400-hw/internal_off 2>/dev/null || echo 0)
     dgrab=$(cat /run/x400-hw/dex_grab 2>/dev/null || echo 0)
-    printf '{"connected":%s,"mode":"%s","internal_off":%s,"dex_grab":%s}\n' \
+    side=$(cat /tmp/oneos-dp-side 2>/dev/null || echo L)
+    printf '{"connected":%s,"mode":"%s","internal_off":%s,"dex_grab":%s,"side":"%s"}\n' \
       "$([ "$st" = connected ] && echo true || echo false)" "$mode" \
       "$([ "$ioff" = 1 ] && echo true || echo false)" \
-      "$([ "$dgrab" = 1 ] && echo true || echo false)"
+      "$([ "$dgrab" = 1 ] && echo true || echo false)" "$side"
+    ;;
+  auto-dp)
+    ensure_kwin_multiscreen
+    apply_dp_left
+    sleep 0.6
+    # Re-apply once after DRM/KWin finishes output negotiation so DSI-1 stays locked at 1080x2340@120 3x
+    apply_dp_left
+    stop_dex_dock
+    sleep 0.2
+    start_dex_dock
+    echo "ok"
+    ;;
+  auto-dp-off)
+    stop_dex_dock
+    kscreen-doctor \
+      output.DSI-1.enable output.DSI-1.mirror.none output.DSI-1.mode.1080x2340@120 \
+      output.DSI-1.scale.3 output.DSI-1.position.0,0 output.DSI-1.primary >/dev/null 2>&1 || true
+    echo "ok"
     ;;
   dex-only|phone-off)
     ensure_kwin_multiscreen
@@ -109,22 +145,21 @@ case "$cmd" in
     DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket /tmp/x400/sensors/oneos-hwd --internal-screen toggle >/dev/null 2>&1
     echo "ok"
     ;;
-  dex-dual|external-primary|extend-right)
-    # Independent Dual-Screen DeX: DSI-1 stays primary mobile (0,0), DP-1 is independent docked desktop (360,0)
+  dex-dual|external-primary|extend-left)
     ensure_kwin_multiscreen
     DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket /tmp/x400/sensors/oneos-hwd --internal-screen on >/dev/null 2>&1
-    kscreen-doctor output.DSI-1.enable output.DSI-1.position.0,0 output.DSI-1.scale.3 output.DSI-1.primary \
-                   output.DP-1.enable output.DP-1.position.360,0 >/dev/null 2>&1
+    apply_dp_left
+    stop_dex_dock
+    sleep 0.2
     start_dex_dock
     echo "ok"
     ;;
-  extend-left)
+  extend-right)
     ensure_kwin_multiscreen
     DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket /tmp/x400/sensors/oneos-hwd --internal-screen on >/dev/null 2>&1
-    w=$(kscreen-doctor -o 2>/dev/null | tr -d '\033' | awk '/DP-1/{f=1} f && /Geometry:/{split($3,a,"x"); print a[1]; exit}')
-    case "$w" in ''|*[!0-9]*) w=1920 ;; esac
-    kscreen-doctor output.DP-1.enable output.DP-1.position.0,0 \
-                   output.DSI-1.enable output.DSI-1.position."$w",0 output.DSI-1.scale.3 output.DSI-1.primary >/dev/null 2>&1
+    apply_dp_right
+    stop_dex_dock
+    sleep 0.2
     start_dex_dock
     echo "ok"
     ;;
@@ -146,8 +181,15 @@ case "$cmd" in
     ;;
   scale)
     sc=${2:-1}
-    kscreen-doctor output.DSI-1.enable output.DSI-1.position.0,0 output.DSI-1.scale.3 output.DSI-1.primary \
-                   "output.DP-1.scale.$sc" output.DP-1.position.360,0 >/dev/null 2>&1
+    side=$(cat /tmp/oneos-dp-side 2>/dev/null || echo L)
+    if [ "$side" = R ]; then
+      apply_dp_right "$sc"
+    else
+      apply_dp_left "$sc"
+    fi
+    stop_dex_dock
+    sleep 0.2
+    start_dex_dock
     echo "ok"
     ;;
   open-kcm)
@@ -155,7 +197,7 @@ case "$cmd" in
     echo "ok"
     ;;
   *)
-    echo "usage: oneos-display-ctl status|dex-only|dex-dual|extend-right|extend-left|dock-start|dock-stop|dock-restart|phone-off|phone-on|phone-toggle|scale <S>|open-kcm" >&2
+    echo "usage: oneos-display-ctl status|auto-dp|auto-dp-off|dex-only|dex-dual|extend-left|extend-right|dock-start|dock-stop|dock-restart|phone-off|phone-on|phone-toggle|scale <S>|open-kcm" >&2
     exit 2
     ;;
 esac
