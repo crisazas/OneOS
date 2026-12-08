@@ -1,0 +1,39 @@
+--- a/actiondrawer/private/QuickSettings.qml
++++ b/actiondrawer/private/QuickSettings.qml
+@@ -1,22 +1,27 @@
++        QS.PaginateModel {
++            id: minimizedModel
++            sourceModel: root.quickSettingsModel
++            pageSize: (root.pageSize > 0 && root.quickSettingsCount > 0) ? Math.min(root.pageSize, root.minimizedColumns) : 0
++        }
++
+         Repeater {
+             id: repeater
+-            model: QS.PaginateModel {
+-                sourceModel: root.quickSettingsModel
+-                pageSize: Math.min(root.pageSize, root.minimizedColumns) // HACK: just root.minimizedColumns appears to end up with an empty model?
+-            }
++            model: (root.quickSettingsCount > 0 && root.pageSize > 0) ? minimizedModel : 0
+             delegate: MobileShell.BaseItem {
+                 required property var modelData
+ 
+                 implicitHeight: root.minimizedRowHeight
+                 implicitWidth: root.minimizedColumnWidth
+                 horizontalPadding: (width - Kirigami.Units.gridUnit * 3) / 2
+                 verticalPadding: (height - Kirigami.Units.gridUnit * 3) / 2
+ 
+                 contentItem: QuickSettingsMinimizedDelegate {
+                     restrictedPermissions: actionDrawer.restrictedPermissions
+ 
+-                    text: modelData.text
+-                    status: modelData.status
+-                    icon: modelData.icon
+-                    enabled: modelData.enabled
+-                    settingsCommand: modelData.settingsCommand
+-                    toggleFunction: modelData.toggle
++                    text: modelData ? modelData.text : ""
++                    status: modelData ? modelData.status : ""
++                    icon: modelData ? modelData.icon : ""
++                    enabled: modelData ? modelData.enabled : false
++                    settingsCommand: modelData ? modelData.settingsCommand : ""
++                    toggleFunction: modelData ? modelData.toggle : null

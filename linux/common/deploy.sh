@@ -1,40 +1,45 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
 # OneOS Linux (multi-device, multi-distro): deploys OneOS + linux/common scripts + device profile + distro image/binaries.
 # Usage:
-#   sh linux/common/deploy.sh [--device <id>] [--distro] <ubuntu|debian|arch|omarchy> [--scripts-only]
+#   sh linux/common/deploy.sh [--device <id>] [--distro] <ubuntu|debian|arch|omarchy|plasma-mobile> [--scripts-only] [--allow-unstamped]
 # Examples:
-#   sh linux/common/deploy.sh --device x400 --distro omarchy
-#   sh linux/common/deploy.sh omarchy --scripts-only   (defaults to --device x400)
+#   sh linux/common/deploy.sh --device s25 --distro plasma-mobile
+#   sh linux/common/deploy.sh --device x400 --distro omarchy --scripts-only
 set -eu
 DEVICE="${ONEOS_DEVICE:-x400}"
 DISTRO=""
 SCRIPTS_ONLY=0
+ALLOW_UNSTAMPED="${ONEOS_ALLOW_UNSTAMPED:-0}"
 while [ $# -gt 0 ]; do
     case "$1" in
         --device) DEVICE=${2:-}; shift 2 ;;
         --distro) DISTRO=${2:-}; shift 2 ;;
         --scripts-only) SCRIPTS_ONLY=1; shift ;;
+        --allow-unstamped) ALLOW_UNSTAMPED=1; shift ;;
         -h|--help)
-            echo "usage: $0 [--device <id>] [--distro] <ubuntu|debian|arch|omarchy> [--scripts-only]" >&2
+            echo "usage: $0 [--device <id>] [--distro] <ubuntu|debian|arch|omarchy|plasma-mobile> [--scripts-only] [--allow-unstamped]" >&2
             exit 0 ;;
         *)
             if [ -z "$DISTRO" ]; then DISTRO="$1"; else echo "unknown arg: $1" >&2; exit 2; fi
             shift ;;
     esac
 done
-[ -n "$DISTRO" ] || { echo "usage: $0 [--device <id>] <ubuntu|debian|arch|omarchy> [--scripts-only]" >&2; exit 2; }
+[ -n "$DISTRO" ] || { echo "usage: $0 [--device <id>] <ubuntu|debian|arch|omarchy|plasma-mobile> [--scripts-only]" >&2; exit 2; }
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 COM="$ROOT/linux/common"
 DEVDIR="$ROOT/devices/$DEVICE"
 [ -f "$DEVDIR/device.env" ] || { echo "missing device profile: $DEVDIR/device.env" >&2; exit 2; }
+sh "$COM/check-device.sh" "$DEVDIR/device.env"
 . "$DEVDIR/device.env"
 STAGE=/data/local/tmp/oneos
 LSTAGE="$STAGE/linux"
 SERIAL="${ANDROID_SERIAL:-$(adb get-serialno 2>/dev/null)}"
 export ANDROID_SERIAL="$SERIAL"
 adb_() { adb -s "$SERIAL" "$@"; }
-su_() { adb_ shell "su -c '$*'"; }
+# Pass commands over stdin to `su -c sh` so single/double quotes inside commands never break quoting
+su_() { printf '%s\n' "$*" | adb_ shell su -c sh; }
 
 # Pick image (prefers EROFS if present, falls back to ext4) and distro profile
 case "$DISTRO" in
@@ -116,8 +121,27 @@ for f in $REQ_HOST $REQ_BINS; do
     [ -f "$f" ] || { echo "missing $f (run build scripts first)" >&2; exit 1; }
 done
 
+# Verify build stamp for guest binaries so stale/unreproducible artifacts are caught before flashing
+STAMP_FILE="$BINS/BUILD.stamp"
+if [ -f "$STAMP_FILE" ]; then
+    echo "verifying binary build stamp ($STAMP_FILE) ..."
+    (cd "$BINS" && grep -E '^[0-9a-f]{64}  ' BUILD.stamp | sha256sum -c --quiet -) || {
+        echo "ERROR: $STAMP_FILE checksum mismatch — rebuild with: sh linux/common/build-guest-bins.sh $DISTRO" >&2
+        exit 1
+    }
+    stamp_rev=$(sed -n 's/^git_rev=//p' "$STAMP_FILE" | head -n 1)
+    head_rev=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)
+    if [ -n "$stamp_rev" ] && [ "$stamp_rev" != "$head_rev" ]; then
+        echo "WARNING: $BINS built at git rev $stamp_rev (current HEAD is $head_rev)" >&2
+    fi
+elif [ "$ALLOW_UNSTAMPED" = 1 ]; then
+    echo "WARNING: $STAMP_FILE missing (continuing because --allow-unstamped was passed)" >&2
+else
+    echo "WARNING: $STAMP_FILE missing — run 'sh linux/common/build-guest-bins.sh $DISTRO' to stamp artifacts (or pass --allow-unstamped)" >&2
+fi
+
 [ "$(su_ id -u | tr -d '\r')" = 0 ] || { echo "no root on the tablet" >&2; exit 1; }
-su_ "grep -q \" $STAGE/rootfs \" /proc/mounts && echo mounted" | grep -q mounted && { echo "a session is mounted ($STAGE/rootfs); return to One UI first" >&2; exit 1; }
+su_ "grep -q ' $STAGE/rootfs ' /proc/mounts && echo mounted" | grep -q mounted && { echo "a session is mounted ($STAGE/rootfs); return to One UI first" >&2; exit 1; }
 
 HELPERS="OneOSBootStatus.dex oneos_boot_icon.png zygote_exec OneOSEdmStub.dex oneos_btaudio OneOSOverlayDimen.dex"
 OI=/data/local/tmp/oneos_incoming
@@ -169,18 +193,35 @@ rm -f "$TMPENV"
 [ -f "$VT" ] && adb_ push "$VT" "$INC/x400vt" >/dev/null
 [ -f "$ROOT/out/display/x400-loopdio" ] && adb_ push "$ROOT/out/display/x400-loopdio" "$INC/x400-loopdio" >/dev/null
 [ "$DISTRO" = debian ] && [ -f "$ROOT/out/debian-shims/x400_kwin_hz.so" ] && adb_ push "$ROOT/out/debian-shims/x400_kwin_hz.so" "$INC/" >/dev/null
+[ -f "$STAMP_FILE" ] && adb_ push "$STAMP_FILE" "$INC/BUILD.stamp" >/dev/null
 
-# Preserve user-toggled flags from legacy $STAGE/x400 if migrating in-place
+# Preserve user-toggled flags from legacy $STAGE/x400 if migrating in-place.
+# Explicit allowlists ensure only intended scripts/binaries become executable in $LSTAGE.
 su_ "mkdir -p $LSTAGE $LSTAGE/lib && \
      if [ -d $STAGE/x400 ] && [ ! -L $STAGE/x400 ]; then \
          for mk in direct-rw de kwin-perf kwin-gdb debug eds no-pen-tablet plasma-mobile; do \
              [ -e $STAGE/x400/\$mk ] && [ ! -e $LSTAGE/\$mk ] && cp -a $STAGE/x400/\$mk $LSTAGE/\$mk || true; \
          done; \
      fi && \
-     cp -f $INC/guest_prepare.sh $INC/guest_start.sh $INC/persist-reset.sh $STAGE/ && chmod 755 $STAGE/guest_prepare.sh $STAGE/guest_start.sh $STAGE/persist-reset.sh && \
+     cp -f $INC/guest_prepare.sh $INC/guest_start.sh $INC/persist-reset.sh $STAGE/ && \
+     chmod 755 $STAGE/guest_prepare.sh $STAGE/guest_start.sh $STAGE/persist-reset.sh && \
      rm -f $LSTAGE/libvulkan_virtio.so $LSTAGE/libgallium.so $LSTAGE/screencast.so $LSTAGE/x400_kwin_hz.so && \
-     cd $INC && cp -f * $LSTAGE/ && rm -f $LSTAGE/guest_prepare.sh $LSTAGE/guest_start.sh $LSTAGE/persist-reset.sh && \
-     chmod 755 $LSTAGE/* && chmod 644 $LSTAGE/distro.env $LSTAGE/device.env && chown -R 0:0 $LSTAGE && rm -rf $INC"
+     for f in session-inner.sh display.sh keys pend capture inputd wlhost x400vt x400-loopdio; do \
+         [ -f $INC/\$f ] && cp -f $INC/\$f $LSTAGE/\$f && chmod 755 $LSTAGE/\$f || true; \
+     done && \
+     for f in x400_kwin_input.so x400_kwin_hz.so x400_wlr_rgba.so drm_filter_virtual.so libv4l2_msm_vidc.so libx400display.so x400-display.dex distro.env device.env BUILD.stamp; do \
+         [ -f $INC/\$f ] && cp -f $INC/\$f $LSTAGE/\$f && chmod 644 $LSTAGE/\$f || true; \
+     done && \
+     chown -R 0:0 $LSTAGE && rm -rf $INC"
+
+# Modular session modules + versioned QML patches (linux/session/ -> $LSTAGE/session/)
+if [ -d "$ROOT/linux/session" ]; then
+    tar -C "$ROOT/linux/session" --exclude='__pycache__' -cf /tmp/linux-session.tar .
+    adb_ push /tmp/linux-session.tar /data/local/tmp/linux-session.tar >/dev/null
+    rm -f /tmp/linux-session.tar
+    su_ "rm -rf $LSTAGE/session && mkdir -p $LSTAGE/session && /data/adb/ksu/bin/busybox tar -C $LSTAGE/session -xf /data/local/tmp/linux-session.tar && rm -f /data/local/tmp/linux-session.tar && chown -R 0:0 $LSTAGE/session && chmod -R a+rX $LSTAGE/session"
+    echo "session modules staged ($LSTAGE/session)"
+fi
 
 # Vulkan layer + optional syncfd shim
 adb_ push "$BINS/libVkLayer_x400_drmid.so" "$BINS/VkLayer_x400_drmid.json" /data/local/tmp/ >/dev/null

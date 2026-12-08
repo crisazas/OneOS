@@ -162,4 +162,5 @@ else
     echo "WARNING: dbus headers missing in $R; skipping x400-sensord" >&2
 fi
 
+sh "$ROOT/linux/common/stamp-bins.sh" write "$DISTRO" "$OUT" "$CC"
 ls -la "$OUT"

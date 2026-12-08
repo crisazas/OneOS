@@ -102,16 +102,22 @@ done
 # folders and only on request (ONEOS_SHARE_FILES, guest_start.sh of switcher/assets) because in its run 25 the guest's cleanup of a user it could not prepare
 # deleted the photos: a deletion from Linux here is a real deletion of the phone's files. Nothing in this repo runs chown/chmod/rm -r over /mnt/oneui.
 # It is the pass-through view (no FUSE, so no per-app rules, thumbnails or Android/data protection); the files belong to u0_aNNN:media_rw, and root sees them.
-# X400_SHARE=ro mounts it read-only, X400_SHARE=0 does not mount it. The bind is made in this private namespace and goes with the session.
-case "${X400_SHARE:-rw}" in
+# X400_SHARE=rw mounts it read-write, X400_SHARE=0 does not mount it. Read-only is the safe default.
+SHARE_MODE=${X400_SHARE:-ro}
+case "$SHARE_MODE" in
     0) say "One UI's storage: not shared (X400_SHARE=0)" ;;
     *)
         SHR=/mnt/pass_through/0/emulated/0
         if [ -d "$SHR/" ] && mkdir -p "$R/mnt/oneui" && $BB mount --bind "$SHR" "$R/mnt/oneui" && $BB mount --make-private "$R/mnt/oneui"; then
-            if [ "${X400_SHARE:-rw}" = ro ]; then
-                $BB mount -o remount,bind,ro "$R/mnt/oneui" "$R/mnt/oneui" && say "One UI's storage at /mnt/oneui, read only" || say "WARNING: could not make /mnt/oneui read only"
+            if [ "$SHARE_MODE" = rw ]; then
+                say "One UI's storage at /mnt/oneui, READ AND WRITE (explicit X400_SHARE=rw)"
             else
-                say "One UI's storage at /mnt/oneui, READ AND WRITE (X400_SHARE=ro for read only)"
+                if $BB mount -o remount,bind,ro "$R/mnt/oneui" "$R/mnt/oneui"; then
+                    say "One UI's storage at /mnt/oneui, read only (pass X400_SHARE=rw for read-write)"
+                else
+                    say "WARNING: could not make /mnt/oneui read only; unmounting to protect One UI storage"
+                    $BB umount -l "$R/mnt/oneui" 2>/dev/null || true
+                fi
             fi
         else
             say "One UI's storage: not reachable at $SHR; /mnt/oneui not mounted"

@@ -1,4 +1,5 @@
 #!/system/bin/sh
+# SPDX-License-Identifier: Apache-2.0
 # linux-x400 (unified multi-distro): guest_start.sh for Ubuntu, Debian, and Arch Linux ARM on OneOS.
 STAGE=/data/local/tmp/oneos
 LSTAGE="$STAGE/linux"
@@ -14,6 +15,34 @@ say() { echo "[${DEVICE_ID:-linux}] $(date +%T) $*"; }
 [ -f "$LSTAGE/device.env" ] && . "$LSTAGE/device.env"
 [ -f "$LSTAGE/distro.env" ] && . "$LSTAGE/distro.env"
 say "Linux guest (${X400_DISTRO:-unknown} on ${DEVICE_ID:-x400}) starting in mount namespace $(readlink /proc/$$/ns/mnt)"
+
+# Track background helper PIDs and host state so abnormal exits clean up mounts & sysctl cleanly
+THERMAL_PID=""
+OLD_SWAP=""
+OLD_VFS=""
+OLD_FUSE_MODE=""
+OLD_BL_PATH=""
+OLD_BL_MODE=""
+CLEANED_UP=0
+
+cleanup() {
+    [ "$CLEANED_UP" = 1 ] && return 0
+    CLEANED_UP=1
+    [ -n "${THERMAL_PID:-}" ] && kill "$THERMAL_PID" 2>/dev/null || true
+    [ -n "${OLD_SWAP:-}" ] && [ -w /proc/sys/vm/swappiness ] && echo "$OLD_SWAP" > /proc/sys/vm/swappiness 2>/dev/null || true
+    [ -n "${OLD_VFS:-}" ] && [ -w /proc/sys/vm/vfs_cache_pressure ] && echo "$OLD_VFS" > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true
+    [ -n "${OLD_FUSE_MODE:-}" ] && [ -c /dev/fuse ] && chmod "$OLD_FUSE_MODE" /dev/fuse 2>/dev/null || true
+    [ -n "${OLD_BL_MODE:-}" ] && [ -n "${OLD_BL_PATH:-}" ] && [ -e "$OLD_BL_PATH" ] && chmod "$OLD_BL_MODE" "$OLD_BL_PATH" 2>/dev/null || true
+    # Unmount guest submounts in reverse depth order inside our private mount namespace
+    if [ -n "${R:-}" ] && [ -r /proc/mounts ]; then
+        MPS=$($BB awk -v r="$R/" 'index($2, r) == 1 { print length($2), $2 }' /proc/mounts 2>/dev/null | $BB sort -rn | $BB awk '{print $2}')
+        for mp in $MPS; do
+            $BB umount -l "$mp" 2>/dev/null || true
+        done
+    fi
+    [ -n "${D:-}" ] && $BB umount -l "$D/fb" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
 
 # Clean up any orphaned process from an earlier session whose root is our chroot ($R or legacy x400root).
 # Single ls pass instead of ~1200 readlink subshells (~0.05s vs ~58s).
@@ -206,6 +235,10 @@ for f in capture wlhost inputd keys pend x400_kwin_input.so x400_kwin_hz.so x400
     [ -f "$LSTAGE/$f" ] || continue
     : > "$R/tmp/$f"; $BB mount --bind "$LSTAGE/$f" "$R/tmp/$f"
 done
+if [ -d "$LSTAGE/session" ]; then
+    mkdir -p "$R/tmp/oneos-session"
+    $BB mount --bind "$LSTAGE/session" "$R/tmp/oneos-session" && say "session modules bound at /tmp/oneos-session"
+fi
 
 # Hardware groups
 mkdir -p "$R/tmp/x400"
@@ -215,16 +248,22 @@ for g in "$LSTAGE"/groups/*/; do
     [ -f "$g/host.sh" ] && { sh "$g/host.sh" > "$D/logs/group-$gn.log" 2>&1 & say "group $gn host.sh started ($!)"; }
 done
 
-# Shared One UI storage at /mnt/oneui
-case "${X400_SHARE:-rw}" in
+# Shared One UI storage at /mnt/oneui (read-only by default; pass X400_SHARE=rw for read-write or 0 to disable)
+SHARE_MODE=${X400_SHARE:-ro}
+case "$SHARE_MODE" in
     0) say "One UI's storage: not shared (X400_SHARE=0)" ;;
     *)
         SHR=/mnt/pass_through/0/emulated/0
         if [ -d "$SHR/" ] && mkdir -p "$R/mnt/oneui" && $BB mount --bind "$SHR" "$R/mnt/oneui" && $BB mount --make-private "$R/mnt/oneui"; then
-            if [ "${X400_SHARE:-rw}" = ro ]; then
-                $BB mount -o remount,bind,ro "$R/mnt/oneui" "$R/mnt/oneui" && say "One UI's storage at /mnt/oneui, read only" || say "WARNING: could not make /mnt/oneui read only"
+            if [ "$SHARE_MODE" = rw ]; then
+                say "One UI's storage at /mnt/oneui, READ AND WRITE (explicit X400_SHARE=rw)"
             else
-                say "One UI's storage at /mnt/oneui, READ AND WRITE (X400_SHARE=ro for read only)"
+                if $BB mount -o remount,bind,ro "$R/mnt/oneui" "$R/mnt/oneui"; then
+                    say "One UI's storage at /mnt/oneui, read only (pass X400_SHARE=rw for read-write)"
+                else
+                    say "WARNING: could not make /mnt/oneui read only; unmounting to protect One UI storage"
+                    $BB umount -l "$R/mnt/oneui" 2>/dev/null || true
+                fi
             fi
         else
             say "One UI's storage: not reachable at $SHR; /mnt/oneui not mounted"
@@ -274,7 +313,7 @@ else
     SF_PID=$!
     echo "[Pivoted Root] SurfaceFlinger PID: $SF_PID"
     n=0; while [ $n -lt 50 ] && ! service check SurfaceFlinger 2>/dev/null | grep -q ': found'; do n=$((n + 1)); sleep 0.1; done
-    say "surfaceflinger $SF_PID up after $((n))00 ms"
+    say "surfaceflinger $SF_PID up after $((n * 100)) ms"
 fi
 
 # Venus server (host side) — only needed when NOT using native Turnip or libhybris
@@ -338,6 +377,7 @@ if [ "$TCAP" != 0 ] && [ -w "/sys/devices/system/cpu/cpufreq/$BIG_POLICY/scaling
         CAPPED=0
         while [ ! -e "$STAGE/data/oneos_rec_stop" ]; do
             t=$(cat "$BIG_Z/temp" 2>/dev/null || echo 0)
+            case "$t" in ''|*[!0-9]*) t=0 ;; esac
             if [ "$t" -ge "$HI" ] && [ "$CAPPED" = 0 ]; then
                 echo "$STEPF" > "/sys/devices/system/cpu/cpufreq/$BIG_POLICY/scaling_max_freq" 2>/dev/null && CAPPED=1
             elif [ "$t" -le "$LO" ] && [ "$CAPPED" = 1 ]; then
@@ -346,6 +386,7 @@ if [ "$TCAP" != 0 ] && [ -w "/sys/devices/system/cpu/cpufreq/$BIG_POLICY/scaling
             sleep 10
         done
     ) &
+    THERMAL_PID=$!
 fi
 
 rm -f "$D/fb/fb.bin" "$R/tmp/linux-drm-ready"
@@ -372,8 +413,12 @@ if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
 else
     n=0
     while [ $n -lt 120 ]; do
-        [ -f "$D/fb/fb.bin" ] && [ "$(od -A n -t u8 -j 32 -N 8 "$D/fb/fb.bin" 2>/dev/null | tr -d ' ')" -gt 0 ] 2>/dev/null && break
-        kill -0 $DESK 2>/dev/null || { say "the desktop session ended before its first frame"; break; }
+        if [ -f "$D/fb/fb.bin" ]; then
+            fb_gen=$($BB od -A n -t u8 -j 32 -N 8 "$D/fb/fb.bin" 2>/dev/null | tr -d ' \r\n')
+            case "$fb_gen" in ''|*[!0-9]*) fb_gen=0 ;; esac
+            [ "$fb_gen" -gt 0 ] && break
+        fi
+        kill -0 "$DESK" 2>/dev/null || { say "the desktop session ended before its first frame"; break; }
         sleep 1; n=$((n + 1))
     done
     say "first frame after ${n}s"
