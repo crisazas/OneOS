@@ -323,27 +323,25 @@ Controls.ApplicationWindow {
                         spacing: 8
 
                         PadBtn {
-                            label: "DeX Dual (Monitor principal + Touchpad)"
+                            label: "Reiniciar barra DeX (Monitor)"
                             Layout.fillWidth: true
                             implicitHeight: 38
                             onClicked: {
-                                win.jumpDir = "R";
-                                win.runDisp("dex-dual");
-                                win.sendPad("JUMP R");
+                                win.runDisp("dock-restart");
                             }
                         }
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 6
                             PadBtn {
-                                label: "Extender →"
+                                label: "Monitor →"
                                 Layout.fillWidth: true; implicitHeight: 36
-                                onClicked: { win.jumpDir = "R"; win.runDisp("extend-right"); }
+                                onClicked: { win.jumpDir = "R"; win.runDisp("extend-right"); win.sendPad("JUMP R"); }
                             }
                             PadBtn {
-                                label: "← Extender"
+                                label: "← Monitor"
                                 Layout.fillWidth: true; implicitHeight: 36
-                                onClicked: { win.jumpDir = "L"; win.runDisp("extend-left"); }
+                                onClicked: { win.jumpDir = "L"; win.runDisp("extend-left"); win.sendPad("JUMP L"); }
                             }
                         }
                         RowLayout {

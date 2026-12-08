@@ -593,6 +593,121 @@ if { [ -e /tmp/x400-plasma-mobile ] || [ "${X400_PLASMA_MOBILE:-0}" = 1 ]; } && 
          PLASMA_PLATFORM=phone:handset QT_QPA_PLATFORMTHEME=KDE PLASMA_DEFAULT_SHELL=org.kde.plasma.mobileshell XDG_CONFIG_DIRS=$UH/.config/plasma-mobile:/etc/xdg
   mkdir -p "$UH/.config/plasma-mobile" && chown "$U:$U" "$UH/.config/plasma-mobile"
   as_user env QT_QPA_PLATFORM=offscreen plasma-mobile-envmanager --apply-settings > /tmp/envmanager.log 2>&1
+  # OneOS: Per-screen independent Docked Mode (DSI-1 stays normal Plasma Mobile; external DP-1 gets full desktop mode)
+  if [ -f /tmp/x400/sensors/convergentwindows-main.qml ] && [ -w /usr/share/kwin/scripts/convergentwindows/contents/ui ]; then
+    cp -f /tmp/x400/sensors/convergentwindows-main.qml /usr/share/kwin/scripts/convergentwindows/contents/ui/main.qml 2>/dev/null || true
+    chmod 644 /usr/share/kwin/scripts/convergentwindows/contents/ui/main.qml 2>/dev/null || true
+  fi
+  # Unlock KWin move/resize/borders/placement from plasma-mobile [$i] immutables so DP-1 gets real floating
+  # desktop windows with Minimize/Maximize/Close (IAX) while convergentwindows keeps DSI-1 borderless fullscreen.
+  python3 - "$UH/.config/plasma-mobile/kwinrc" "$UH/.config/kwinrc" <<'KWINPY' 2>/dev/null || true
+import configparser, os, sys
+pm_kw, usr_kw = sys.argv[1], sys.argv[2]
+if os.path.isfile(pm_kw):
+    mp = configparser.RawConfigParser()
+    mp.optionxform = str
+    mp.read(pm_kw)
+    if mp.has_section("Windows"):
+        for k in ("BorderlessMaximizedWindows[$i]", "InteractiveWindowMoveEnabled[$i]", "Placement[$i]"):
+            mp.remove_option("Windows", k)
+        mp.set("Windows", "BorderlessMaximizedWindows", "false")
+        mp.set("Windows", "InteractiveWindowMoveEnabled", "true")
+        mp.set("Windows", "Placement", "Centered")
+    if mp.has_section("org.kde.kdecoration2"):
+        mp.remove_option("org.kde.kdecoration2", "ButtonsOnRight[$i]")
+        mp.set("org.kde.kdecoration2", "ButtonsOnRight", "IAX")
+    with open(pm_kw, "w") as f:
+        mp.write(f, space_around_delimiters=False)
+cp = configparser.RawConfigParser()
+cp.optionxform = str
+if os.path.isfile(usr_kw):
+    cp.read(usr_kw)
+if not cp.has_section("Windows"):
+    cp.add_section("Windows")
+cp.set("Windows", "ActiveMouseScreen", "true")
+cp.set("Windows", "SeparateScreenFocus", "true")
+cp.set("Windows", "BorderlessMaximizedWindows", "false")
+cp.set("Windows", "InteractiveWindowMoveEnabled", "true")
+cp.set("Windows", "Placement", "Centered")
+if not cp.has_section("org.kde.kdecoration2"):
+    cp.add_section("org.kde.kdecoration2")
+cp.set("org.kde.kdecoration2", "ButtonsOnRight", "IAX")
+with open(usr_kw, "w") as f:
+    cp.write(f, space_around_delimiters=False)
+KWINPY
+  [ "$U" != root ] && chown "$UIDN:$UIDN" "$UH/.config/plasma-mobile/kwinrc" "$UH/.config/kwinrc" 2>/dev/null || true
+  # Prevent KScreenOSDProvider from forcing global convergenceModeEnabled onto DSI-1 when DP-1 is connected
+  # (and fix upstream Plasma Mobile 6.8.3 stray '-' before console.log).
+  KS_OSD=/usr/lib/qt6/qml/org/kde/plasma/private/mobileshell/KScreenOSDProvider.qml
+  if [ -w "$KS_OSD" ] && ! grep -q 'OneOS: per-screen docked mode' "$KS_OSD" 2>/dev/null; then
+    cat > "$KS_OSD" <<'KSEOF'
+// OneOS: per-screen docked mode is handled per-output by convergentwindows + oneos-dex-dock,
+// so plugging in an external monitor keeps DSI-1 in normal mobile mode instead of toggling global convergence.
+import QtQuick
+import QtQml
+
+QtObject {
+    id: component
+    property bool initialConvergenceMode: false
+}
+KSEOF
+    chmod 644 "$KS_OSD" 2>/dev/null || true
+  fi
+  # Keep external monitors (DP-1) as a clean independent desktop wallpaper (hide cloned phone Folio grid)
+  DESK_QML=/usr/share/plasma/shells/org.kde.plasma.mobileshell/contents/views/Desktop.qml
+  if [ -w "$DESK_QML" ] && ! grep -q 'oneosExternalSync' "$DESK_QML" 2>/dev/null; then
+    python3 - "$DESK_QML" <<'DKPY' 2>/dev/null || true
+import sys
+p = sys.argv[1]
+s = open(p).read()
+if "import QtQuick.Window" not in s:
+    s = s.replace("import QtQuick 2.15\n", "import QtQuick 2.15\nimport QtQuick.Window\n", 1)
+old = """    onContainmentChanged: {
+        if (containment == null) {
+            return;
+        }
+
+        containment.parent = root;
+        containment.visible = true;
+        containment.anchors.fill = root;
+    }"""
+new = """    readonly property bool isExternalDesktop: (typeof Screen !== "undefined" && Screen.name && Screen.name !== "DSI-1")
+
+    function oneosExternalSync() {
+        if (!containment) return;
+        var hideFolio = root.isExternalDesktop;
+        for (var i = 0; i < containment.children.length; i++) {
+            var ch = containment.children[i];
+            if (!ch || ch === containment.wallpaper) continue;
+            ch.visible = !hideFolio;
+            ch.enabled = !hideFolio;
+        }
+    }
+
+    onIsExternalDesktopChanged: oneosExternalSync()
+
+    Timer {
+        id: oneosExternalTimer
+        interval: 400
+        repeat: false
+        onTriggered: root.oneosExternalSync()
+    }
+
+    onContainmentChanged: {
+        if (containment == null) {
+            return;
+        }
+
+        containment.parent = root;
+        containment.visible = true;
+        containment.anchors.fill = root;
+        oneosExternalSync();
+        oneosExternalTimer.restart();
+    }"""
+if old in s:
+    open(p, "w").write(s.replace(old, new, 1))
+DKPY
+  fi
   # Guard against upstream Plasma Mobile 6.8.3 + Qt 6.12 QML syntax error in mobiletaskswitcher
   MTS_UI=/usr/share/kwin/effects/mobiletaskswitcher/contents/ui
   if [ -w "$MTS_UI/TaskList.qml" ] 2>/dev/null; then

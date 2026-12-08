@@ -1,0 +1,9 @@
+#!/bin/sh
+# OneOS Linux (Galaxy S25): Single-instance launcher for external monitor (DP-1) DeX taskbar
+export QT_QPA_PLATFORM=wayland
+export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-x400}
+export QT_QUICK_BACKEND=software
+if pgrep -f 'qml6.*oneos-dex-dock\.qml' >/dev/null 2>&1; then
+    exit 0
+fi
+exec qml6 /usr/local/share/oneos/oneos-dex-dock.qml "$@"

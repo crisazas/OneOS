@@ -914,6 +914,31 @@ static void set_internal_only_blank(bool off) {
         sd_bus_emit_properties_changed(g_bus, "/org/oneos/Hardware", "org.oneos.Hardware", "InternalScreenOff", NULL);
 }
 
+static void spawn_user_bg(const char *bin, const char *arg1) {
+    pid_t p = fork();
+    if (p == 0) {
+        if (fork() == 0) {
+            setsid();
+            int dn = open("/dev/null", O_RDWR);
+            if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); close(dn); }
+            const char *argv[] = {
+                "setpriv", "--reuid=12000", "--regid=12000", "--init-groups",
+                "env", "HOME=/home/x400", "USER=x400", "XDG_RUNTIME_DIR=/run/user/12000",
+                "QT_QPA_PLATFORM=wayland", "WAYLAND_DISPLAY=wayland-x400",
+                "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/12000/bus",
+                bin, arg1, NULL
+            };
+            execvp("setpriv", (char *const *)argv);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    if (p > 0) {
+        int st = 0;
+        waitpid(p, &st, 0);
+    }
+}
+
 static void check_dp_hotplug(void) {
     time_t now = time(NULL);
     if (now == g_last_dp_poll) return;
@@ -930,10 +955,19 @@ static void check_dp_hotplug(void) {
         g_dp_connected = conn;
         hwlog("USB-C DisplayPort DP-1 -> %s", conn ? "CONNECTED" : "DISCONNECTED");
         if (conn) {
-            // DSI-1 is 1080x2340 at scale 3x -> 360x780 logical; place DP-1 flush at x=360 (no gap!)
-            run_kscreen_timeout("output.DP-1.enable", "output.DP-1.position.360,0", NULL, 2000);
+            // Keep DSI-1 primary (normal Plasma Mobile at 0,0 scale 3x -> 360x780 logical)
+            // and place DP-1 flush at x=360 as an independent Docked Desktop screen.
+            const char *args[] = {
+                "output.DSI-1.primary",
+                "output.DP-1.enable",
+                "output.DP-1.position.360,0",
+                NULL
+            };
+            run_kscreen_args(args, 2000);
+            spawn_user_bg("/usr/local/bin/oneos-display-ctl", "dock-start");
         } else {
-            // Always release raw trackpad grab & restore phone OLED automatically when DP-1 is unplugged
+            // Always release raw trackpad grab, stop external DeX dock & restore phone OLED when DP-1 is unplugged
+            spawn_user_bg("/usr/local/bin/oneos-display-ctl", "dock-stop");
             if (atomic_load(&g_dex_grab_want)) {
                 atomic_store(&g_dex_grab_want, false);
                 write_small_file("/run/x400-hw/dex_grab", "0\n");
@@ -1038,6 +1072,15 @@ static void sync_call_proximity(void) {
 }
 
 static void handle_hw_event(const char *line) {
+    if (strstr(line, "\"event\":\"dt2w\"")) {
+        if (g_effective_blanked && !g_prox_blanked && !g_internal_only_blanked) {
+            hwlog("double-tap to wake (DT2W) -> waking screen");
+            g_power_blanked = false;
+            g_pending_lock_after_blank = false;
+            apply_screen_blank_state();
+        }
+        return;
+    }
     if (strstr(line, "\"event\":\"light\"")) {
         double lux = 0.0;
         if (json_dbl(line, "lux", &lux)) {

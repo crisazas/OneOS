@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+# OneOS Linux (Galaxy S25): Helper for oneos-dex-dock (lists .desktop apps, launches detached, reads battery/volume)
+import configparser
+import glob
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+
+PINNED_ORDER = [
+    "firefox.desktop",
+    "chromium.desktop",
+    "org.kde.konsole.desktop",
+    "org.kde.dolphin.desktop",
+    "org.kde.kate.desktop",
+    "oneos-settings.desktop",
+    "org.kde.plasma-settings.desktop",
+    "systemsettings.desktop",
+    "org.kde.discover.desktop",
+]
+
+
+def iter_desktop_files():
+    seen = {}
+    dirs = [
+        os.path.expanduser("~/.local/share/applications"),
+        "/usr/local/share/applications",
+        "/usr/share/applications",
+    ]
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        for p in sorted(glob.glob(os.path.join(d, "*.desktop"))):
+            bid = os.path.basename(p)
+            if bid not in seen:
+                seen[bid] = p
+    return seen
+
+
+def list_apps():
+    apps = []
+    for bid, path in iter_desktop_files().items():
+        if bid in ("oneos-dex-pad.desktop",):
+            continue
+        cp = configparser.RawConfigParser(interpolation=None)
+        cp.optionxform = str
+        try:
+            cp.read(path, encoding="utf-8")
+        except Exception:
+            continue
+        if not cp.has_section("Desktop Entry"):
+            continue
+        de = cp["Desktop Entry"]
+        if de.get("Type") != "Application":
+            continue
+        if de.get("NoDisplay", "").lower() == "true" or de.get("Hidden", "").lower() == "true":
+            continue
+        exec_cmd = de.get("Exec", "").strip()
+        if not exec_cmd:
+            continue
+        name = de.get("Name[es]", de.get("Name", bid.replace(".desktop", ""))).strip()
+        generic = de.get("GenericName[es]", de.get("GenericName", "")).strip()
+        icon = de.get("Icon", "application-x-executable").strip()
+        rank = PINNED_ORDER.index(bid) if bid in PINNED_ORDER else 999
+        apps.append({"id": bid, "name": name, "generic": generic, "icon": icon, "rank": rank})
+    apps.sort(key=lambda a: (a["rank"], a["name"].lower()))
+    print(json.dumps(apps))
+
+
+def launch_app(desktop_id):
+    files = iter_desktop_files()
+    path = files.get(desktop_id)
+    if not path:
+        return
+    # Prefer gtk-launch or kioclient or direct Exec parse
+    cp = configparser.RawConfigParser(interpolation=None)
+    cp.optionxform = str
+    cp.read(path, encoding="utf-8")
+    if not cp.has_section("Desktop Entry"):
+        return
+    de = cp["Desktop Entry"]
+    exec_raw = de.get("Exec", "").strip()
+    if not exec_raw:
+        return
+    # Strip Freedesktop field codes (%u, %U, %f, %F, %i, %c, %k, etc.)
+    cleaned = re.sub(r"%[a-zA-Z]", "", exec_raw).strip()
+    try:
+        argv = shlex.split(cleaned)
+    except Exception:
+        argv = cleaned.split()
+    if not argv:
+        return
+    if de.get("Terminal", "").lower() == "true":
+        argv = ["konsole", "-e"] + argv
+    env = os.environ.copy()
+    env.pop("QT_QUICK_BACKEND", None)
+    subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        env=env,
+    )
+
+
+def get_status():
+    bat = -1
+    chg = False
+    try:
+        with open("/sys/class/power_supply/battery/capacity") as f:
+            bat = int(f.read().strip())
+        with open("/sys/class/power_supply/battery/status") as f:
+            st = f.read().strip().lower()
+            chg = st in ("charging", "full")
+    except Exception:
+        pass
+    vol = -1
+    muted = False
+    try:
+        out = subprocess.check_output(
+            ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+            text=True,
+        )
+        m = re.search(r"Volume:\s*([0-9.]+)", out)
+        if m:
+            vol = int(round(float(m.group(1)) * 100))
+        muted = "MUTED" in out
+    except Exception:
+        pass
+    print(json.dumps({"bat": bat, "chg": chg, "vol": vol, "muted": muted}))
+
+
+def main():
+    if len(sys.argv) < 2:
+        return
+    cmd = sys.argv[1]
+    if cmd == "--list-apps":
+        list_apps()
+    elif cmd == "--status":
+        get_status()
+    elif cmd == "--launch" and len(sys.argv) >= 3:
+        launch_app(sys.argv[2])
+    elif cmd == "--toggle-mute":
+        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+if __name__ == "__main__":
+    main()

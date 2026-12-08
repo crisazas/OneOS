@@ -80,15 +80,21 @@ static void on_process_sink(void *data)
 	if (d->data && n->fd >= 0) {
 		const char *p = (const char *)d->data + d->chunk->offset;
 		uint32_t left = d->chunk->size;
+		int retries = 0;
 		while (left) {
 			ssize_t w = send(n->fd, p, left, MSG_NOSIGNAL);
 			if (w < 0) {
 				if (errno == EINTR) continue;
-				if (errno == EAGAIN) { usleep(1000); continue; }
+				if (errno == EAGAIN) {
+					if (++retries > 25) break;
+					usleep(1000);
+					continue;
+				}
 				close(n->fd);
 				n->fd = -1;
 				break;
 			}
+			retries = 0;
 			n->bytes += w;
 			p += w;
 			left -= w;
@@ -133,10 +139,12 @@ static void make(struct node *n, struct pw_core *core, const char *desc, const c
 		PW_KEY_MEDIA_TYPE, "Audio",
 		PW_KEY_MEDIA_CATEGORY, n->is_sink ? "Playback" : "Capture",
 		PW_KEY_NODE_LATENCY, "512/48000",
+		PW_KEY_AUDIO_RATE, "48000",
 		PW_KEY_AUDIO_CHANNELS, "2",
 		"audio.position", "FL,FR",
 		"node.pause-on-idle", "true",
-		"node.suspend-on-idle", "true",
+		"node.suspend-on-idle", "false",
+		"session.suspend-timeout-seconds", "0",
 		NULL);
 	n->stream = pw_stream_new(core, desc, p);
 	uint8_t buf[512];

@@ -1,11 +1,13 @@
 #!/bin/sh
 # OneOS Linux (Galaxy S25): External USB-C DisplayPort (DP-1) controller for oneos-dex-pad & oneos-settings.
+# Keeps DSI-1 (phone) ALWAYS primary (normal Plasma Mobile) and DP-1 as an independent Docked Desktop monitor.
 export QT_QPA_PLATFORM=wayland
 export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-x400}
 
 ensure_kwin_multiscreen() {
-  # Make KWin follow the mouse cursor so apps launched on DP-1 open on DP-1,
-  # and pin Touchpad DeX to DSI-1 (screen 0) so the phone stays a dedicated trackpad.
+  # SeparateScreenFocus=true + ActiveMouseScreen=true keeps DSI-1 and DP-1 truly independent;
+  # unlocks interactive window move/resize & titlebar buttons (IAX) for DP-1 desktop windows
+  # while convergentwindows keeps DSI-1 100% borderless mobile fullscreen.
   python3 - <<'PY' >/dev/null 2>&1 || true
 import configparser, os
 cfg_dir = os.path.expanduser("~/.config")
@@ -19,9 +21,32 @@ if os.path.isfile(kw):
 if not cp.has_section("Windows"):
     cp.add_section("Windows")
 cp.set("Windows", "ActiveMouseScreen", "true")
-cp.set("Windows", "SeparateScreenFocus", "false")
+cp.set("Windows", "SeparateScreenFocus", "true")
+cp.set("Windows", "BorderlessMaximizedWindows", "false")
+cp.set("Windows", "InteractiveWindowMoveEnabled", "true")
+cp.set("Windows", "Placement", "Centered")
+if not cp.has_section("org.kde.kdecoration2"):
+    cp.add_section("org.kde.kdecoration2")
+cp.set("org.kde.kdecoration2", "ButtonsOnRight", "IAX")
 with open(kw, "w") as f:
     cp.write(f, space_around_delimiters=False)
+
+pm_kw = os.path.join(cfg_dir, "plasma-mobile", "kwinrc")
+if os.path.isfile(pm_kw):
+    mp = configparser.RawConfigParser()
+    mp.optionxform = str
+    mp.read(pm_kw)
+    if mp.has_section("Windows"):
+        for k in ("BorderlessMaximizedWindows[$i]", "InteractiveWindowMoveEnabled[$i]", "Placement[$i]"):
+            mp.remove_option("Windows", k)
+        mp.set("Windows", "BorderlessMaximizedWindows", "false")
+        mp.set("Windows", "InteractiveWindowMoveEnabled", "true")
+        mp.set("Windows", "Placement", "Centered")
+    if mp.has_section("org.kde.kdecoration2"):
+        mp.remove_option("org.kde.kdecoration2", "ButtonsOnRight[$i]")
+        mp.set("org.kde.kdecoration2", "ButtonsOnRight", "IAX")
+    with open(pm_kw, "w") as f:
+        mp.write(f, space_around_delimiters=False)
 
 kr = os.path.join(cfg_dir, "kwinrulesrc")
 rp = configparser.RawConfigParser()
@@ -49,6 +74,16 @@ PY
   qdbus6 org.kde.KWin /KWin reconfigure >/dev/null 2>&1 || true
 }
 
+start_dex_dock() {
+  if [ -x /usr/local/bin/oneos-dex-dock ]; then
+    nohup /usr/local/bin/oneos-dex-dock >/tmp/oneos-dex-dock.log 2>&1 </dev/null &
+  fi
+}
+
+stop_dex_dock() {
+  pkill -f 'qml6.*oneos-dex-dock\.qml' >/dev/null 2>&1 || true
+}
+
 cmd=${1:-status}
 case "$cmd" in
   status)
@@ -74,19 +109,13 @@ case "$cmd" in
     DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket /tmp/x400/sensors/oneos-hwd --internal-screen toggle >/dev/null 2>&1
     echo "ok"
     ;;
-  dex-dual|external-primary)
-    # True DeX dual mode: DP-1 is primary desktop monitor (all apps open there), DSI-1 is dedicated Touchpad
-    ensure_kwin_multiscreen
-    DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket /tmp/x400/sensors/oneos-hwd --internal-screen on >/dev/null 2>&1
-    kscreen-doctor output.DSI-1.enable output.DSI-1.position.0,0 output.DSI-1.scale.3 \
-                   output.DP-1.enable output.DP-1.position.360,0 output.DP-1.primary >/dev/null 2>&1
-    echo "ok"
-    ;;
-  extend-right)
+  dex-dual|external-primary|extend-right)
+    # Independent Dual-Screen DeX: DSI-1 stays primary mobile (0,0), DP-1 is independent docked desktop (360,0)
     ensure_kwin_multiscreen
     DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket /tmp/x400/sensors/oneos-hwd --internal-screen on >/dev/null 2>&1
     kscreen-doctor output.DSI-1.enable output.DSI-1.position.0,0 output.DSI-1.scale.3 output.DSI-1.primary \
                    output.DP-1.enable output.DP-1.position.360,0 >/dev/null 2>&1
+    start_dex_dock
     echo "ok"
     ;;
   extend-left)
@@ -94,18 +123,31 @@ case "$cmd" in
     DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket /tmp/x400/sensors/oneos-hwd --internal-screen on >/dev/null 2>&1
     w=$(kscreen-doctor -o 2>/dev/null | tr -d '\033' | awk '/DP-1/{f=1} f && /Geometry:/{split($3,a,"x"); print a[1]; exit}')
     case "$w" in ''|*[!0-9]*) w=1920 ;; esac
-    kscreen-doctor output.DP-1.enable output.DP-1.position.0,0 output.DP-1.primary \
-                   output.DSI-1.enable output.DSI-1.position."$w",0 output.DSI-1.scale.3 >/dev/null 2>&1
+    kscreen-doctor output.DP-1.enable output.DP-1.position.0,0 \
+                   output.DSI-1.enable output.DSI-1.position."$w",0 output.DSI-1.scale.3 output.DSI-1.primary >/dev/null 2>&1
+    start_dex_dock
+    echo "ok"
+    ;;
+  dock-start)
+    ensure_kwin_multiscreen
+    start_dex_dock
+    echo "ok"
+    ;;
+  dock-stop)
+    stop_dex_dock
+    echo "ok"
+    ;;
+  dock-restart)
+    ensure_kwin_multiscreen
+    stop_dex_dock
+    sleep 0.3
+    start_dex_dock
     echo "ok"
     ;;
   scale)
     sc=${2:-1}
-    ioff=$(cat /run/x400-hw/internal_off 2>/dev/null || echo 0)
-    if [ "$ioff" = 1 ]; then
-      kscreen-doctor "output.DP-1.scale.$sc" output.DP-1.position.0,0 >/dev/null 2>&1
-    else
-      kscreen-doctor "output.DP-1.scale.$sc" output.DP-1.position.360,0 >/dev/null 2>&1
-    fi
+    kscreen-doctor output.DSI-1.enable output.DSI-1.position.0,0 output.DSI-1.scale.3 output.DSI-1.primary \
+                   "output.DP-1.scale.$sc" output.DP-1.position.360,0 >/dev/null 2>&1
     echo "ok"
     ;;
   open-kcm)
@@ -113,7 +155,7 @@ case "$cmd" in
     echo "ok"
     ;;
   *)
-    echo "usage: oneos-display-ctl status|dex-only|dex-dual|extend-right|extend-left|phone-off|phone-on|phone-toggle|scale <S>|open-kcm" >&2
+    echo "usage: oneos-display-ctl status|dex-only|dex-dual|extend-right|extend-left|dock-start|dock-stop|dock-restart|phone-off|phone-on|phone-toggle|scale <S>|open-kcm" >&2
     exit 2
     ;;
 esac

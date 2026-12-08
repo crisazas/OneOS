@@ -29,10 +29,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -141,6 +143,117 @@ static std::atomic<int32_t> g_fp_auth_id{-1};
 static std::atomic<int32_t> g_fp_err_code{0};
 
 static void logi(const char *fmt, ...);
+static void broadcast_event(const std::string &json);
+static bool write_sysfs(const char *path, const char *val);
+
+static int g_touch_stop_efd = -1;
+static std::thread g_touch_thr;
+
+static int64_t mono_ms() {
+    struct timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
+static void tsp_set_aot(bool enable) {
+    if (write_sysfs("/sys/class/sec/tsp/cmd", enable ? "aot_enable,1" : "aot_enable,0")) {
+        logi("sec_tsp: aot_enable,%d sent (DT2W %s)", enable ? 1 : 0, enable ? "armed" : "off");
+    }
+}
+
+static void tsp_ensure_active() {
+    FILE *f = fopen("/sys/class/sec/tsp/enabled", "r");
+    if (!f) return;
+    int st = -1;
+    (void)fscanf(f, "%d", &st);
+    fclose(f);
+    if (st == 0) {
+        write_sysfs("/sys/class/sec/tsp/enabled", "2,1");
+        logi("sec_tsp: woke digitizer from off (0 -> 2,1)");
+    }
+}
+
+static void touch_dt2w_worker(int tfd, int stop_efd) {
+    bool touching = false;
+    int cur_x = 0, cur_y = 0, down_x = 0, down_y = 0;
+    int last_tap_x = 0, last_tap_y = 0;
+    int64_t down_ms = 0, last_tap_ms = 0, last_fire_ms = 0;
+    bool moved_too_far = false;
+
+    while (true) {
+        struct pollfd pfs[2] = {
+            { tfd, POLLIN, 0 },
+            { stop_efd, POLLIN, 0 }
+        };
+        int pr = ::poll(pfs, 2, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pfs[1].revents & (POLLIN | POLLHUP | POLLERR)) break;
+        if (pfs[0].revents & (POLLHUP | POLLERR | POLLNVAL)) break;
+        if (!(pfs[0].revents & POLLIN)) continue;
+
+        struct input_event evs[32];
+        ssize_t n = ::read(tfd, evs, sizeof(evs));
+        if (n <= 0) {
+            if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+            break;
+        }
+        size_t cnt = static_cast<size_t>(n) / sizeof(evs[0]);
+        int64_t now = mono_ms();
+        for (size_t i = 0; i < cnt; i++) {
+            const auto &e = evs[i];
+            // 1. Hardware Samsung stm_ts_spi LPM double-tap gesture (KEY_WAKEUP=143 or KEY_BLACK_UI_GESTURE=702)
+            if (e.type == EV_KEY && (e.code == KEY_WAKEUP || e.code == 702) && e.value == 1) {
+                if (now - last_fire_ms >= 800) {
+                    last_fire_ms = now;
+                    logi("DT2W: hardware LPM gesture (code=%u) -> wake", static_cast<unsigned>(e.code));
+                    broadcast_event("{\"event\":\"dt2w\"}");
+                }
+                continue;
+            }
+            // 2. Active-mode fallback (if panel digitizer remained in enabled=2 while blanked)
+            if (e.type == EV_ABS) {
+                if (e.code == ABS_MT_POSITION_X || e.code == ABS_X) {
+                    cur_x = e.value;
+                    if (touching && (abs(cur_x - down_x) > 140 || abs(cur_y - down_y) > 140)) moved_too_far = true;
+                } else if (e.code == ABS_MT_POSITION_Y || e.code == ABS_Y) {
+                    cur_y = e.value;
+                    if (touching && (abs(cur_x - down_x) > 140 || abs(cur_y - down_y) > 140)) moved_too_far = true;
+                }
+            } else if (e.type == EV_KEY && e.code == BTN_TOUCH) {
+                if (e.value == 1) {
+                    touching = true;
+                    down_ms = now;
+                    down_x = cur_x;
+                    down_y = cur_y;
+                    moved_too_far = false;
+                } else if (e.value == 0 && touching) {
+                    touching = false;
+                    int64_t hold = now - down_ms;
+                    if (!moved_too_far && hold >= 10 && hold <= 300) {
+                        if (last_tap_ms > 0 && (now - last_tap_ms) <= 450 &&
+                            abs(cur_x - last_tap_x) <= 220 && abs(cur_y - last_tap_y) <= 220) {
+                            last_tap_ms = 0;
+                            if (now - last_fire_ms >= 800) {
+                                last_fire_ms = now;
+                                logi("DT2W: double-tap detected -> wake");
+                                broadcast_event("{\"event\":\"dt2w\"}");
+                            }
+                        } else {
+                            last_tap_ms = now;
+                            last_tap_x = cur_x;
+                            last_tap_y = cur_y;
+                        }
+                    } else {
+                        last_tap_ms = 0;
+                    }
+                }
+            }
+        }
+    }
+}
 
 static std::string find_touchscreen_dev() {
     DIR *d = opendir("/sys/class/input");
@@ -177,13 +290,26 @@ static void touch_grab_set(bool grab) {
         if (fd >= 0) {
             if (::ioctl(fd, EVIOCGRAB, 1) == 0) {
                 g_touch_grab_fd = fd;
-                logi("touch grabbed (%s)", dev.c_str());
+                g_touch_stop_efd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+                if (g_touch_stop_efd >= 0) {
+                    g_touch_thr = std::thread(touch_dt2w_worker, g_touch_grab_fd, g_touch_stop_efd);
+                }
+                logi("touch grabbed (%s, DT2W listener active)", dev.c_str());
             } else {
                 logi("EVIOCGRAB(%s) failed: %s", dev.c_str(), strerror(errno));
                 ::close(fd);
             }
         }
     } else {
+        if (g_touch_stop_efd >= 0) {
+            uint64_t one = 1;
+            (void)::write(g_touch_stop_efd, &one, sizeof(one));
+        }
+        if (g_touch_thr.joinable()) g_touch_thr.join();
+        if (g_touch_stop_efd >= 0) {
+            ::close(g_touch_stop_efd);
+            g_touch_stop_efd = -1;
+        }
         if (g_touch_grab_fd >= 0) {
             ::ioctl(g_touch_grab_fd, EVIOCGRAB, 0);
             ::close(g_touch_grab_fd);
@@ -1149,16 +1275,18 @@ static std::string handle_cmd(const std::string &line) {
                 if (fscanf(bf, "%d", &cur) == 1 && cur > 0) g_saved_brightness = cur;
                 fclose(bf);
             }
+            tsp_set_aot(true);
             touch_grab_set(true);
             write_sysfs(kPanelBright, "0");
             write_sysfs(kPanelPower, "4");
             g_screen_blanked = true;
-            logi("SCREEN_BLANK 1 (saved brightness=%d, touch grabbed)", g_saved_brightness);
+            logi("SCREEN_BLANK 1 (saved brightness=%d, touch grabbed + DT2W armed)", g_saved_brightness);
         } else if (!blank && g_screen_blanked) {
             write_sysfs(kPanelPower, "0");
             int restore = g_saved_brightness > 0 ? g_saved_brightness : 250;
             write_sysfs(kPanelBright, std::to_string(restore).c_str());
             touch_grab_set(false);
+            tsp_ensure_active();
             g_screen_blanked = false;
             logi("SCREEN_BLANK 0 (restored brightness=%d, touch released)", restore);
         }
@@ -1435,6 +1563,7 @@ int main(int argc, char **argv) {
     // World-accessible inside guest tmpfs so session-bus haptics (x400) & system-bus daemon both work
     ::chmod(sock_path.c_str(), 0666);
     logi("listening on %s", sock_path.c_str());
+    tsp_set_aot(true);
 
     std::thread sensor_thr(sensor_worker);
 
@@ -1451,9 +1580,10 @@ int main(int argc, char **argv) {
     if (g_screen_blanked) {
         write_sysfs(kPanelPower, "0");
         write_sysfs(kPanelBright, std::to_string(g_saved_brightness > 0 ? g_saved_brightness : 250).c_str());
-        touch_grab_set(false);
         g_screen_blanked = false;
     }
+    touch_grab_set(false);
+    tsp_ensure_active();
     set_torch(false);
     vib_off();
     gnss_stop();
