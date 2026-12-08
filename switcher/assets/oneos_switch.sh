@@ -447,6 +447,19 @@ echo "=== OneOS guest takeover starting ==="
 # running: the session's own reset record was gone. RCNT (resets so far) and
 # the uptime here tell the next report how many resets came after the switch.
 echo "Last reset before this session: $(cat /proc/reset_reason 2>/dev/null | tr -d '\000\n' | head -c 40); $(head -c 600 /proc/extra 2>/dev/null | tr -d '\000' | tr '\n' ' ' | head -c 300); boot reasons $(getprop persist.sys.boot.reason.history | head -n 3 | tr '\n' ' '); uptime $(cut -d' ' -f1 /proc/uptime 2>/dev/null) s"
+# Linux guests default to manual return only (no dead-man auto-return timer)
+# unless the caller or device.env explicitly sets ONEOS_RETURN_MAX.
+if [ -z "${ONEOS_RETURN_MAX:-}" ] && [ -f "$STAGE/linux/device.env" ]; then
+    _DEV_RM=$(sed -n 's/^ONEOS_RETURN_MAX=\([0-9]*\).*/\1/p' "$STAGE/linux/device.env" | head -n 1)
+    [ -n "$_DEV_RM" ] && ONEOS_RETURN_MAX=$_DEV_RM
+fi
+if [ -z "${ONEOS_RETURN_MAX:-}" ] && { [ -f "$STAGE/linux/distro.env" ] || [ -f "$STAGE/x400/distro.env" ]; }; then
+    ONEOS_RETURN_MAX=0
+fi
+if [ -z "${ONEOS_RETURN_KEYS:-}" ] && [ -f "$STAGE/linux/device.env" ]; then
+    _DEV_RK=$(sed -n 's/^ONEOS_RETURN_KEYS=\([01]\).*/\1/p' "$STAGE/linux/device.env" | head -n 1)
+    [ -n "$_DEV_RK" ] && ONEOS_RETURN_KEYS=$_DEV_RK
+fi
 # One header per session in auto_return.log, which every session appends to:
 # the app's last-session screen reads the outcome of the newest session only.
 echo "=== OneOS session $(date '+%F %T') epoch $(date +%s) boot $(cat /proc/sys/kernel/random/boot_id 2>/dev/null) app $APP profile ${ONEOS_PROFILE:-none} return max ${ONEOS_RETURN_MAX:-600}s black ${ONEOS_RETURN_BLACK:-150}s keys ${ONEOS_RETURN_KEYS:-1} ===" >> "$STAGE/auto_return.log"
@@ -4904,6 +4917,8 @@ if [ "$RETURN_MAX" -gt 0 ]; then
         done
         echo "Return to One UI: hold Volume Up + Volume Down for 3 s (key devices: $(echo $KDEVS))"
     fi
+else
+    echo "Auto-return to One UI: disabled (manual return only)"
 fi
 
 echo "=== TAKEOVER LAUNCHED SUCCESSFULLY ==="
