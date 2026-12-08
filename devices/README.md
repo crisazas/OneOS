@@ -9,7 +9,7 @@ All distro-agnostic runtime scripts, modular session launchers, display bridge, 
 ```text
 linux/
 ├── common/      # deploy.sh, guest_prepare.sh, guest_start.sh, session-inner.sh (entrypoint),
-│                # build-guest-bins.sh, stamp-bins.sh, check-device.sh
+│                # build-host-bins.sh, build-guest-bins.sh, stamp-bins.sh, check-device.sh
 ├── session/     # Modular guest session launchers (common.sh, kde.sh, omarchy.sh, cosmic.sh)
 │   └── patches/ # Versioned QML overrides & unified diffs + apply-qml-patches.sh
 ├── display/     # wlhost, jni, X400Display, capture, inputd
@@ -36,12 +36,13 @@ devices/
 
 ## On-Device Staging Contract (App-Ready)
 
-`linux/common/deploy.sh` (and a future on-device Android app) stages the active profile into `/data/local/tmp/oneos/`:
+`linux/common/deploy.sh` and the standalone Android app (`app-linux/`, `com.oneos.linux`) stage the active profile into `/data/local/tmp/oneos/`:
 
 - `/data/local/tmp/oneos/guest_prepare.sh`
 - `/data/local/tmp/oneos/guest_start.sh`
 - `/data/local/tmp/oneos/linux/device.env` — active device profile (validated by `linux/common/check-device.sh`)
-- `/data/local/tmp/oneos/linux/distro.env` — active distro profile
+- `/data/local/tmp/oneos/linux/distro.env` — active distro profile (canonical `ONEOS_*` keys)
+- `/data/local/tmp/oneos/linux/user.env` — optional user overrides written by `app-linux` (`ONEOS_SHARE=ro/rw/0`, DE, Hz, GPU, thermal cap, lockscreen)
 - `/data/local/tmp/oneos/linux/BUILD.stamp` — SHA-256 + git rev stamp verified before deploy
 - `/data/local/tmp/oneos/linux/session/` — modular guest session scripts & versioned QML patches
 - `/data/local/tmp/oneos/linux/groups/<group>/` — merged shared (`linux/services/<group>/stage`) + device overrides (`devices/<id>/<group>/stage`)
@@ -52,10 +53,13 @@ devices/
 # Validate all device profiles
 sh linux/common/check-device.sh --all
 
+# Build Android host daemons (writes out/host-bins/BUILD.stamp)
+sh linux/common/build-host-bins.sh
+
 # Build guest binaries for a distro (writes out/<distro>/bins/BUILD.stamp)
 sh linux/common/build-guest-bins.sh plasma-mobile
 
-# Deploy to Galaxy S25 (Plasma Mobile + DeX)
+# Deploy to Galaxy S25 (Plasma Mobile + DeX; pure deploy, pass --build-host to rebuild host daemons)
 sh linux/common/deploy.sh --device s25 --distro plasma-mobile
 
 # Deploy to Galaxy Tab S10 Lite (Omarchy A)

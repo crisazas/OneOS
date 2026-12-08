@@ -28,7 +28,11 @@ WeWaffles, and builds its guest images with
 [MysticGSI](https://github.com/MysticGSI/mysticgsi). See [Credits](#credits).
 
 > [!NOTE]
-> **OneOS Linux (`linux` branch):** This fork also includes a full multi-device GNU/Linux stack (KDE Plasma Mobile + isolated DeX Plasma Desktop, Omarchy A, COSMIC, Debian, Ubuntu) with native GPU acceleration (Turnip KGSL on Snapdragon 8 Elite / `libhybris` on Mali) and direct DRM/KMS or zero-copy SurfaceFlinger output. See **[docs/linux/README.md](docs/linux/README.md)**, **[devices/README.md](devices/README.md)**, and **[SECURITY.md](SECURITY.md)**.
+> **OneOS Linux (`crisazas/OneOS`, branch `linux`):** This fork builds a full multi-device GNU/Linux stack (`linux/`, `devices/`) — KDE Plasma Mobile + isolated DeX Plasma Desktop, Omarchy A, COSMIC, Debian, Ubuntu — with native GPU acceleration (Turnip KGSL on Snapdragon 8 Elite / `libhybris` on Mali), direct DRM/KMS or zero-copy SurfaceFlinger output, and a standalone One UI controller app (**[app-linux/](app-linux/README.md)**, `com.oneos.linux`).
+>
+> Quick links: **[docs/linux/README.md](docs/linux/README.md)** · **[devices/README.md](devices/README.md)** · **[app-linux/README.md](app-linux/README.md)** · **[SECURITY.md](SECURITY.md)**.
+>
+> The sections below document the upstream Android-on-Android OneOS base (`fahadalijaved/OneOS`) that this fork builds upon.
 
 > [!WARNING]
 > **Experimental. It can break your phone's data. Do not try this unless you
@@ -42,12 +46,12 @@ WeWaffles, and builds its guest images with
 > a phone you can afford to reset. Nothing here is supported by Samsung,
 > Google or OPPO.
 
-## Status
+## Status (Upstream OneOS Android base)
 
-App version 0.4.93. Galaxy Z Fold, S, Z Flip, A, F and M phones with Snapdragon,
+Upstream Android-guest base (see [changelog.md](changelog.md) up to 0.5.35). Galaxy Z Fold, S, Z Flip, A, F and M phones with Snapdragon,
 Exynos or MediaTek chips, on One UI 9 (and, for OxygenOS 16 only, on One UI 8);
 root is required (tested with KernelSU; Magisk and APatch are
-detected but untested).
+detected via BusyBox autodetection, with KernelSU being the tested path).
 
 **Is your phone on the list?** [docs/devices.md](docs/devices.md) names every
 phone the app accepts, and for each system on it what testers reported in the
@@ -254,14 +258,36 @@ and [root-provider compatibility limits](docs/guest-root-provider-compatibility.
 
 | Path | What it is |
 | --- | --- |
-| `app-android/` | The OneOS app and OneOS Probe (Kotlin, One UI look through SESL), the in-guest Back to One UI app, and their tests |
-| `switcher/assets/` | The session scripts the app ships: switch, prepare, start, return, bridges |
+| `linux/` | Distro-agnostic OneOS Linux runtime, modular session launchers (`linux/session/`), display/GPU/VPU stacks, hardware groups, rootfs builders, pinned Docker build env, and contract tests |
+| `devices/` | Declarative per-device hardware profiles (`s25`, `x400`) validated by `linux/common/check-device.sh` |
+| `app-linux/` | Standalone One UI (OneUIProject SESL) Android controller app (`com.oneos.linux`) for Linux images, `user.env` (`ONEOS_SHARE=ro/rw/0`), logs, and launching |
+| `SECURITY.md` | Explicit threat model for the OneOS Linux stack |
+| `app-android/` | Upstream OneOS Android-guest app and OneOS Probe (Kotlin, One UI look through SESL), the in-guest Back to One UI app, and their tests |
+| `switcher/assets/` | The session scripts the switcher ships: switch, prepare, start, return, bridges |
 | `switcher/patches/` | Framework patchers (Python and smali) applied by `make-overlays.sh`, and Samsung's installd interface table |
 | `switcher/overlays/`, `switcher/native/` | Runtime resource overlays, and the source of the guest zygote launcher (`zygote_exec`) |
 | `scripts/` | Build-machine tools: the overlay build, adb deploy for development, log collection |
-| `docs/` | Design notes, the patch catalog, and what each test session showed |
+| `docs/` | Design notes (`docs/linux/README.md`), the patch catalog, and what each test session showed |
 
 ## Building from source
+
+### OneOS Linux stack & standalone controller app (`linux` branch)
+
+```sh
+git clone -b linux https://github.com/crisazas/OneOS.git
+cd OneOS
+
+# Validate device profiles & switcher/security contracts
+sh linux/common/check-device.sh --all
+sh linux/test/check-switcher-contract.sh
+
+# Build standalone OneOS Linux Android app (no private tokens required)
+cd app-linux && ./gradlew testDebugUnitTest assembleDebug
+```
+
+See **[docs/linux/README.md](docs/linux/README.md)** and **[linux/docker/README.md](linux/docker/README.md)** for full host/guest binary and rootfs build instructions.
+
+### Upstream Android-guest app (`app-android/`)
 
 ```sh
 git clone https://github.com/fahadalijaved/OneOS.git
