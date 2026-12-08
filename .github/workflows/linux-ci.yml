@@ -57,10 +57,12 @@ jobs:
             linux/common/session-inner.sh \
             linux/session/apply-qml-patches.sh \
             linux/session/common.sh \
+            linux/session/kdp-priv.sh \
             linux/session/kde.sh \
             linux/session/omarchy.sh \
             linux/session/cosmic.sh \
             linux/test/check-switcher-contract.sh \
+            linux/test/test-priv-broker.sh \
             app-linux/app/src/main/assets/root/oneos_linux_root.sh \
             devices/x400/verify-session.sh \
             devices/s25/sensors/stage/oneos-dex-session \
@@ -72,6 +74,9 @@ jobs:
       - name: Verify switcher contract, security defaults & QML patcher
         run: sh linux/test/check-switcher-contract.sh
 
+      - name: Behavioral test for Knox-KDP-safe privilege & FUSE3 broker
+        run: sh linux/test/test-priv-broker.sh
+
       - name: Cross-compile standalone C helpers (aarch64-linux-gnu-gcc)
         run: |
           set -e
@@ -82,6 +87,8 @@ jobs:
           aarch64-linux-gnu-gcc -O2 -Wall linux/services/input/keys.c -o /tmp/ci-bins/keys
           aarch64-linux-gnu-gcc -O2 -Wall linux/services/input/pend.c -o /tmp/ci-bins/pend -lm
           aarch64-linux-gnu-gcc -O2 -Wall linux/common/x400-loopdio.c -o /tmp/ci-bins/x400-loopdio
+          aarch64-linux-gnu-gcc -O2 -Wall -Wextra -Werror linux/common/oneos-privd.c -o /tmp/ci-bins/oneos-privd
+          aarch64-linux-gnu-gcc -O2 -Wall -Wextra -Werror linux/common/oneos-privc.c -o /tmp/ci-bins/oneos-privc
           sh linux/common/stamp-bins.sh write ci /tmp/ci-bins aarch64-linux-gnu-gcc
           sh linux/common/stamp-bins.sh verify /tmp/ci-bins
 

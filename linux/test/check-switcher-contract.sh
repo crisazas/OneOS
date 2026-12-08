@@ -65,9 +65,13 @@ check "debian guest_start.sh defaults X400_SHARE to ro" \
 check "SECURITY.md exists" test -f "$ROOT/SECURITY.md"
 
 echo "== [3/4] Modular session layout & syntax checks"
-for mod in common.sh kde.sh omarchy.sh cosmic.sh apply-qml-patches.sh; do
+for mod in common.sh kdp-priv.sh kde.sh omarchy.sh cosmic.sh apply-qml-patches.sh; do
     check "linux/session/$mod exists and passes sh -n" sh -n "$ROOT/linux/session/$mod"
 done
+check "kdp-priv.sh wires oneos-privd broker for sudo/pkexec/passwd/fusermount3" \
+    grep -q 'oneos-privd' "$ROOT/linux/session/kdp-priv.sh"
+check "kdp-priv.sh uses O(1) stamp check for KDP SUID scan" \
+    grep -q 'oneos-kdp-nosuid\.stamp' "$ROOT/linux/session/kdp-priv.sh"
 check "KScreenOSDProvider.qml patch file exists" test -f "$ROOT/linux/session/patches/KScreenOSDProvider.qml"
 check "quicksettings-minimized.patch exists" test -f "$ROOT/linux/session/patches/quicksettings-minimized.patch"
 

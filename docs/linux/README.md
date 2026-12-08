@@ -19,8 +19,9 @@ See [devices/README.md](../../devices/README.md) for the multi-device `device.en
 ```text
 linux/
 ├── common/      # deploy.sh, guest_prepare.sh, guest_start.sh, session-inner.sh (entrypoint),
-│                # build-host-bins.sh, build-guest-bins.sh, stamp-bins.sh, check-device.sh, user-setup.sh
-├── session/     # Modular guest session launchers (common.sh, kde.sh, omarchy.sh, cosmic.sh)
+│                # build-host-bins.sh, build-guest-bins.sh, stamp-bins.sh, check-device.sh,
+│                # oneos-privd.c / oneos-privc.c (Knox-KDP-safe sudo/pkexec/passwd/fusermount3 broker)
+├── session/     # Modular guest session launchers (common.sh, kdp-priv.sh, kde.sh, omarchy.sh, cosmic.sh)
 │   └── patches/ # Versioned Plasma Mobile QML overrides & unified diffs + apply-qml-patches.sh
 ├── distros/     # Reproducible rootfs builders: plasma-mobile, omarchy, arch, debian, ubuntu
 ├── display/     # wlhost, X400Display (SurfaceFlinger bridge), capture, inputd
