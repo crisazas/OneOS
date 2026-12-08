@@ -37,6 +37,9 @@ for fname in ("kwinrc", os.path.join("plasma-mobile", "kwinrc")):
         cp.add_section("org.kde.kdecoration2")
     cp.remove_option("org.kde.kdecoration2", "ButtonsOnRight[$i]")
     cp.set("org.kde.kdecoration2", "ButtonsOnRight", "IAX")
+    if not cp.has_section("Plugins"):
+        cp.add_section("Plugins")
+    cp.set("Plugins", "convergentwindowsEnabled", "true")
     with open(p, "w") as f:
         cp.write(f, space_around_delimiters=False)
 
@@ -116,10 +119,20 @@ case "$cmd" in
     ;;
   auto-dp)
     ensure_kwin_multiscreen
+    # Wait up to 6s for KWin's DRM backend (via udevd) to register DP-1 before laying out outputs & dock
+    i=0
+    while [ $i -lt 20 ]; do
+      if kscreen-doctor -o 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -q ' DP-1 '; then
+        break
+      fi
+      sleep 0.3
+      i=$((i + 1))
+    done
     apply_dp_left
     sleep 0.6
     # Re-apply once after DRM/KWin finishes output negotiation so DSI-1 stays locked at 1080x2340@120 3x
     apply_dp_left
+    qdbus6 org.kde.KWin /Scripting start >/dev/null 2>&1 || true
     stop_dex_dock
     sleep 0.2
     start_dex_dock

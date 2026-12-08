@@ -979,16 +979,16 @@ static void apply_screen_blank_state(void) {
         g_lock_blank_at = 0;
         int pre_bl = bl_read_int("brightness");
         if (pre_bl > 0) g_saved_user_bl = pre_bl;
-        // Step 1: Instantly drop OLED brightness to 0 (<1ms) so screen goes pitch black BEFORE DPMS/lock
+        // Step 1: Cut OLED brightness=0 AND bl_power=4 + grab touch FIRST (<5ms) so the panel is
+        // physically pitch-black BEFORE KWin DPMS or kscreenlocker can paint a single lockscreen frame!
         bl_write_raw(0);
         write_small_file("/run/x400-hw/screen_off", "1\n");
-        // Step 2: Grab touch, commit KWin DPMS off, cut panel bl_power=4
-        hw_cmd("TOUCH_GRAB 1", rep, sizeof(rep), 1000);
-        set_wayland_dpms(false);
         hw_cmd("SCREEN_BLANK 1", rep, sizeof(rep), 1000);
+        // Step 2: Commit KWin DPMS off so DRM CRTC shuts down cleanly
+        set_wayland_dpms(false);
         g_effective_blanked = true;
         // Step 3: Wait until DRM confirms DSI-1 DPMS is physically Off (+80ms OLED settle)
-        // BEFORE emitting Lock, so the user NEVER sees the lockscreen flash before screen-off!
+        // BEFORE emitting Lock, so the user NEVER sees the lockscreen before screen-off!
         for (int wi = 0; wi < 20 && !dsi_panel_is_dpms_off(); wi++) usleep(20000);
         usleep(80000);
         bool do_lock = g_pending_lock_after_blank && kscreenlocker_wants_lock_on_sleep();
@@ -1008,18 +1008,17 @@ static void apply_screen_blank_state(void) {
         g_wakelock_until = time(NULL) + 3;
         g_effective_blanked = false;
         wakelock_sync();
-        // Restore exact user brightness BEFORE DPMS on (avoiding any flash), then DPMS on,
-        // wait 1 frame, and pulse target-1 -> target so Samsung ss_dsi_panel sets display_on=1.
+        // Restore panel power + exact user brightness, then DPMS on, wait 1-2 frames,
+        // and pulse target-1 -> target so Samsung ss_dsi_panel sets display_on=1 snappily.
         hw_cmd("SCREEN_BLANK 0", rep, sizeof(rep), 1000);
         int target = g_saved_user_bl > 0 ? g_saved_user_bl : bl_read_int("brightness");
         if (target < 1) target = 250;
         bl_write_int(target);
         set_wayland_dpms(true);
-        usleep(140000);
+        usleep(60000);
         bl_write_int(target > 1 ? target - 1 : target + 1);
-        usleep(15000);
+        usleep(12000);
         bl_write_int(target);
-        hw_cmd("TOUCH_GRAB 0", rep, sizeof(rep), 1000);
         write_small_file("/run/x400-hw/screen_off", "0\n");
         g_ab_last_written = target;
         if (g_bus)
@@ -1440,7 +1439,14 @@ static int l1_list_users(sd_bus_message *msg, void *ud, sd_bus_error *err) {
 
 static int l1_lock_sess(sd_bus_message *msg, void *ud, sd_bus_error *err) {
     (void)ud; (void)err;
-    sd_bus_emit_signal(g_bus, "/org/freedesktop/login1/session/c1", "org.freedesktop.login1.Session", "Lock", "");
+    if (!g_effective_blanked && !g_dp_connected && !g_earpiece_active) {
+        // Turn screen OFF FIRST, then lock silently in the dark so lockscreen never flashes before sleep!
+        g_pending_lock_after_blank = true;
+        g_power_blanked = true;
+        apply_screen_blank_state();
+    } else {
+        sd_bus_emit_signal(g_bus, "/org/freedesktop/login1/session/c1", "org.freedesktop.login1.Session", "Lock", "");
+    }
     return sd_bus_reply_method_return(msg, "");
 }
 
@@ -1565,8 +1571,12 @@ static int l1_sess_set_locked(sd_bus_message *msg, void *ud, sd_bus_error *err) 
     bool was_locked = g_sess_locked;
     g_sess_locked = (v != 0);
     if (g_sess_locked && !was_locked && !g_effective_blanked && !g_dp_connected && !g_earpiece_active) {
-        // Plasma's native screen locker just locked while screen is awake -> blank OLED & sleep cleanly in 2s
-        g_lock_blank_at = time(NULL) + 2;
+        // Plasma's native screen locker just locked while screen is awake -> cut OLED & blank IMMEDIATELY
+        // (no 2s delay showing the lockscreen!)
+        g_lock_blank_at = 0;
+        g_power_blanked = true;
+        g_pending_lock_after_blank = false;
+        apply_screen_blank_state();
     } else if (!g_sess_locked) {
         g_lock_blank_at = 0;
     }
@@ -2195,9 +2205,15 @@ static void *dex_raw_trackpad_thread(void *arg) {
         int primary = -1;
         int last_x = 0, last_y = 0, start_x = 0, start_y = 0;
         double frac_x = 0.0, frac_y = 0.0, scr_y = 0.0, scr_x = 0.0;
-        uint64_t press_ms = 0, last_tap_ms = 0;
+        uint64_t press_ms = 0;
         int max_pts = 0;
         bool moved = false, tap_drag = false;
+        // Native libinput-style tap-and-drag:
+        // Tap #1 waits up to 195ms before emitting single click; if Tap #2 lands within 195ms near Tap #1,
+        // BTN_LEFT is held down immediately (drag without lifting, ZERO accidental double-click!).
+        bool pending_tap = false;
+        uint64_t pending_tap_deadline = 0;
+        int pending_tap_x = 0, pending_tap_y = 0;
         int held_zone_btn = 0; // 1=left, 2=right, 9=exit zone
 
         // Scale raw coordinates (0..4095) into logical trackpad units (~360x780)
@@ -2206,8 +2222,19 @@ static void *dex_raw_trackpad_thread(void *arg) {
         int bar_y = (max_y * 90) / 100; // bottom 10% = [Izq. | Salir Touchpad | Der.]
 
         while (!g_stop && atomic_load(&g_dex_grab_want)) {
+            int pto = pending_tap ? 15 : 50;
             struct pollfd pf = { .fd = tfd, .events = POLLIN };
-            int pr = poll(&pf, 1, 50);
+            int pr = poll(&pf, 1, pto);
+            if (pending_tap && now_ms_mono() >= pending_tap_deadline) {
+                pending_tap = false;
+                pthread_mutex_lock(&g_uinput_mu);
+                uinput_emit(EV_KEY, BTN_LEFT, 1);
+                uinput_emit(EV_SYN, SYN_REPORT, 0);
+                usleep(10000);
+                uinput_emit(EV_KEY, BTN_LEFT, 0);
+                uinput_emit(EV_SYN, SYN_REPORT, 0);
+                pthread_mutex_unlock(&g_uinput_mu);
+            }
             if (pr <= 0) continue;
             struct input_event evs[64];
             ssize_t r = read(tfd, evs, sizeof(evs));
@@ -2249,17 +2276,33 @@ static void *dex_raw_trackpad_thread(void *arg) {
                             pthread_mutex_lock(&g_uinput_mu);
                             uinput_emit(EV_KEY, BTN_LEFT, 0);
                             uinput_emit(EV_SYN, SYN_REPORT, 0);
+                            if (!moved && (now - press_ms) < 230) {
+                                // Quick second tap without dragging -> complete genuine double-click!
+                                usleep(12000);
+                                uinput_emit(EV_KEY, BTN_LEFT, 1);
+                                uinput_emit(EV_SYN, SYN_REPORT, 0);
+                                usleep(10000);
+                                uinput_emit(EV_KEY, BTN_LEFT, 0);
+                                uinput_emit(EV_SYN, SYN_REPORT, 0);
+                            }
                             pthread_mutex_unlock(&g_uinput_mu);
                         } else if (primary >= 0 && !moved && (now - press_ms) < 250) {
-                            uint16_t code = (max_pts >= 3) ? BTN_MIDDLE : (max_pts == 2 ? BTN_RIGHT : BTN_LEFT);
-                            pthread_mutex_lock(&g_uinput_mu);
-                            uinput_emit(EV_KEY, code, 1);
-                            uinput_emit(EV_SYN, SYN_REPORT, 0);
-                            usleep(10000);
-                            uinput_emit(EV_KEY, code, 0);
-                            uinput_emit(EV_SYN, SYN_REPORT, 0);
-                            pthread_mutex_unlock(&g_uinput_mu);
-                            if (max_pts == 1) last_tap_ms = now;
+                            if (max_pts == 1) {
+                                // Defer single-click 195ms so double-tap-and-drag holds BTN_LEFT seamlessly
+                                pending_tap = true;
+                                pending_tap_deadline = now + 195;
+                                pending_tap_x = start_x;
+                                pending_tap_y = start_y;
+                            } else {
+                                uint16_t code = (max_pts >= 3) ? BTN_MIDDLE : BTN_RIGHT;
+                                pthread_mutex_lock(&g_uinput_mu);
+                                uinput_emit(EV_KEY, code, 1);
+                                uinput_emit(EV_SYN, SYN_REPORT, 0);
+                                usleep(10000);
+                                uinput_emit(EV_KEY, code, 0);
+                                uinput_emit(EV_SYN, SYN_REPORT, 0);
+                                pthread_mutex_unlock(&g_uinput_mu);
+                            }
                         }
                         held_zone_btn = 0;
                         primary = -1;
@@ -2279,6 +2322,14 @@ static void *dex_raw_trackpad_thread(void *arg) {
 
                         // Check bottom 10% tactile button bar [Izq. | Salir Touchpad | Der.]
                         if (cnt == 1 && start_y > bar_y) {
+                            if (pending_tap) {
+                                pending_tap = false;
+                                pthread_mutex_lock(&g_uinput_mu);
+                                uinput_emit(EV_KEY, BTN_LEFT, 1); uinput_emit(EV_SYN, SYN_REPORT, 0);
+                                usleep(10000);
+                                uinput_emit(EV_KEY, BTN_LEFT, 0); uinput_emit(EV_SYN, SYN_REPORT, 0);
+                                pthread_mutex_unlock(&g_uinput_mu);
+                            }
                             if (start_x < max_x / 3) {
                                 held_zone_btn = 1;
                                 pthread_mutex_lock(&g_uinput_mu);
@@ -2297,14 +2348,24 @@ static void *dex_raw_trackpad_thread(void *arg) {
                             continue;
                         }
 
-                        // Double-tap-and-hold -> Tap-and-drag!
-                        if (cnt == 1 && last_tap_ms > 0 && (now - last_tap_ms) < 260) {
-                            tap_drag = true;
-                            last_tap_ms = 0;
-                            pthread_mutex_lock(&g_uinput_mu);
-                            uinput_emit(EV_KEY, BTN_LEFT, 1);
-                            uinput_emit(EV_SYN, SYN_REPORT, 0);
-                            pthread_mutex_unlock(&g_uinput_mu);
+                        // Native trackpad double-tap-and-drag: second touch within 195ms near tap #1
+                        if (pending_tap) {
+                            pending_tap = false;
+                            if (cnt == 1 && now <= pending_tap_deadline + 30 &&
+                                abs(start_x - pending_tap_x) <= 450 && abs(start_y - pending_tap_y) <= 450) {
+                                tap_drag = true;
+                                pthread_mutex_lock(&g_uinput_mu);
+                                uinput_emit(EV_KEY, BTN_LEFT, 1);
+                                uinput_emit(EV_SYN, SYN_REPORT, 0);
+                                pthread_mutex_unlock(&g_uinput_mu);
+                            } else {
+                                // Flush tap #1 click immediately before starting an unrelated gesture
+                                pthread_mutex_lock(&g_uinput_mu);
+                                uinput_emit(EV_KEY, BTN_LEFT, 1); uinput_emit(EV_SYN, SYN_REPORT, 0);
+                                usleep(10000);
+                                uinput_emit(EV_KEY, BTN_LEFT, 0); uinput_emit(EV_SYN, SYN_REPORT, 0);
+                                pthread_mutex_unlock(&g_uinput_mu);
+                            }
                         }
                         continue;
                     }

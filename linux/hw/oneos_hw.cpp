@@ -174,7 +174,15 @@ static void tsp_ensure_active() {
 }
 
 static void touch_dt2w_worker(int tfd, int stop_efd) {
+    // Drain any pre-existing touch events queued right before screen-off, and ignore DT2W for 350ms
+    // so touching the screen right before pressing Power never causes an instant bounce wake.
+    struct input_event drain[32];
+    while (::read(tfd, drain, sizeof(drain)) > 0) {}
+    const int64_t armed_after_ms = mono_ms() + 350;
+
     bool touching = false;
+    bool have_down_pos = false;
+    bool saw_pos_in_frame = false;
     int cur_x = 0, cur_y = 0, down_x = 0, down_y = 0;
     int last_tap_x = 0, last_tap_y = 0;
     int64_t down_ms = 0, last_tap_ms = 0, last_fire_ms = 0;
@@ -202,41 +210,44 @@ static void touch_dt2w_worker(int tfd, int stop_efd) {
         }
         size_t cnt = static_cast<size_t>(n) / sizeof(evs[0]);
         int64_t now = mono_ms();
+        if (now < armed_after_ms) continue;
         for (size_t i = 0; i < cnt; i++) {
             const auto &e = evs[i];
             // 1. Hardware Samsung stm_ts_spi LPM double-tap gesture (KEY_WAKEUP=143 or KEY_BLACK_UI_GESTURE=702)
             if (e.type == EV_KEY && (e.code == KEY_WAKEUP || e.code == 702) && e.value == 1) {
-                if (now - last_fire_ms >= 800) {
+                if (now - last_fire_ms >= 650) {
                     last_fire_ms = now;
                     logi("DT2W: hardware LPM gesture (code=%u) -> wake", static_cast<unsigned>(e.code));
                     broadcast_event("{\"event\":\"dt2w\"}");
                 }
                 continue;
             }
-            // 2. Active-mode fallback (if panel digitizer remained in enabled=2 while blanked)
+            // 2. Active-mode fallback (Samsung sec_touchscreen Protocol B, raw 0..4095 coordinates):
+            // Wait until SYN_REPORT to snapshot down_x/down_y because ABS_MT_POSITION_X/Y arrive
+            // AFTER BTN_TOUCH=1 in the initial down frame!
             if (e.type == EV_ABS) {
                 if (e.code == ABS_MT_POSITION_X || e.code == ABS_X) {
                     cur_x = e.value;
-                    if (touching && (abs(cur_x - down_x) > 140 || abs(cur_y - down_y) > 140)) moved_too_far = true;
+                    saw_pos_in_frame = true;
                 } else if (e.code == ABS_MT_POSITION_Y || e.code == ABS_Y) {
                     cur_y = e.value;
-                    if (touching && (abs(cur_x - down_x) > 140 || abs(cur_y - down_y) > 140)) moved_too_far = true;
+                    saw_pos_in_frame = true;
                 }
             } else if (e.type == EV_KEY && e.code == BTN_TOUCH) {
                 if (e.value == 1) {
                     touching = true;
+                    have_down_pos = false;
+                    saw_pos_in_frame = false;
                     down_ms = now;
-                    down_x = cur_x;
-                    down_y = cur_y;
                     moved_too_far = false;
                 } else if (e.value == 0 && touching) {
                     touching = false;
                     int64_t hold = now - down_ms;
-                    if (!moved_too_far && hold >= 10 && hold <= 300) {
-                        if (last_tap_ms > 0 && (now - last_tap_ms) <= 450 &&
-                            abs(cur_x - last_tap_x) <= 220 && abs(cur_y - last_tap_y) <= 220) {
+                    if (!moved_too_far && hold <= 380) {
+                        if (last_tap_ms > 0 && (now - last_tap_ms) <= 500 &&
+                            abs(cur_x - last_tap_x) <= 550 && abs(cur_y - last_tap_y) <= 550) {
                             last_tap_ms = 0;
-                            if (now - last_fire_ms >= 800) {
+                            if (now - last_fire_ms >= 650) {
                                 last_fire_ms = now;
                                 logi("DT2W: double-tap detected -> wake");
                                 broadcast_event("{\"event\":\"dt2w\"}");
@@ -249,6 +260,17 @@ static void touch_dt2w_worker(int tfd, int stop_efd) {
                     } else {
                         last_tap_ms = 0;
                     }
+                }
+            } else if (e.type == EV_SYN && e.code == SYN_REPORT) {
+                if (touching && saw_pos_in_frame) {
+                    if (!have_down_pos) {
+                        down_x = cur_x;
+                        down_y = cur_y;
+                        have_down_pos = true;
+                    } else if (abs(cur_x - down_x) > 350 || abs(cur_y - down_y) > 350) {
+                        moved_too_far = true;
+                    }
+                    saw_pos_in_frame = false;
                 }
             }
         }
@@ -1275,12 +1297,13 @@ static std::string handle_cmd(const std::string &line) {
                 if (fscanf(bf, "%d", &cur) == 1 && cur > 0) g_saved_brightness = cur;
                 fclose(bf);
             }
-            tsp_set_aot(true);
-            touch_grab_set(true);
+            // Cut OLED power & brightness FIRST (<2ms) so nothing (not even a lockscreen frame) flashes!
             write_sysfs(kPanelBright, "0");
             write_sysfs(kPanelPower, "4");
+            touch_grab_set(true);
+            tsp_set_aot(true);
             g_screen_blanked = true;
-            logi("SCREEN_BLANK 1 (saved brightness=%d, touch grabbed + DT2W armed)", g_saved_brightness);
+            logi("SCREEN_BLANK 1 (saved brightness=%d, panel off + touch grabbed + DT2W armed)", g_saved_brightness);
         } else if (!blank && g_screen_blanked) {
             write_sysfs(kPanelPower, "0");
             int restore = g_saved_brightness > 0 ? g_saved_brightness : 250;

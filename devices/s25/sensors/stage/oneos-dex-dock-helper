@@ -97,6 +97,20 @@ def launch_app(desktop_id):
         argv = ["konsole", "-e"] + argv
     env = os.environ.copy()
     env.pop("QT_QUICK_BACKEND", None)
+    # Launch apps on external DP-1 monitor in full Desktop UI mode with Turnip GPU + VPU acceleration
+    env["QT_QUICK_CONTROLS_MOBILE"] = "0"
+    env["PLASMA_PLATFORM"] = "desktop"
+    env.setdefault("XDG_DATA_DIRS", "/usr/local/share:/usr/share")
+    env.setdefault("MOZ_ENABLE_WAYLAND", "1")
+    env.setdefault("MOZ_DISABLE_RDD_SANDBOX", "1")
+    if os.path.isfile("/opt/turnip/share/vulkan/icd.d/freedreno_icd.aarch64.json"):
+        env.setdefault("VK_DRIVER_FILES", "/opt/turnip/share/vulkan/icd.d/freedreno_icd.aarch64.json")
+        env.setdefault("MESA_LOADER_DRIVER_OVERRIDE", "zink")
+        env.setdefault("GALLIUM_DRIVER", "zink")
+    if os.path.exists("/dev/video32") and os.path.isfile("/usr/lib/libv4l2_msm_vidc.so"):
+        lp = env.get("LD_PRELOAD", "")
+        if "/usr/lib/libv4l2_msm_vidc.so" not in lp.split(":"):
+            env["LD_PRELOAD"] = (lp + ":" if lp else "") + "/usr/lib/libv4l2_msm_vidc.so"
     subprocess.Popen(
         argv,
         stdin=subprocess.DEVNULL,

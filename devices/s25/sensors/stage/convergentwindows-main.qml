@@ -11,6 +11,17 @@ Loader {
     id: root
 
     property int cascadeStep: 0
+    // Track per-window state in JS maps (never assign expando properties onto C++ KWin::Window QObjects!)
+    property var watchedMap: ({})
+    property var dockedOutMap: ({})
+
+    function winKey(window) {
+        if (!window) return "";
+        if (window.internalId !== undefined && window.internalId !== null) {
+            return String(window.internalId);
+        }
+        return String(window.resourceClass || "") + ":" + String(window.caption || "");
+    }
 
     function isExternalOutput(window) {
         if (!window || !window.output || !window.output.name) {
@@ -26,15 +37,18 @@ Loader {
     function applyDesktopGeometry(window) {
         if (!window || window.fullScreen) return;
         const output = window.output;
-        const desktop = (window.desktops && window.desktops.length > 0) ? window.desktops[0] : KWinComponents.Workspace.currentDesktop;
+        const desktop = (window.desktops && window.desktops.length > 0)
+            ? window.desktops[0]
+            : KWinComponents.Workspace.currentDesktop;
         if (!output || !desktop) return;
         const area = KWinComponents.Workspace.clientArea(KWinComponents.Workspace.MaximizeArea, output, desktop);
         if (!area || area.width < 200 || area.height < 200) return;
 
         window.setMaximize(false, false);
+        window.noBorder = false;
 
-        const targetW = Math.max(480, Math.min(1260, Math.round(area.width * 0.78)));
-        const targetH = Math.max(360, Math.min(820, Math.round(area.height * 0.82)));
+        const targetW = Math.max(540, Math.min(1260, Math.round(area.width * 0.76)));
+        const targetH = Math.max(380, Math.min(820, Math.round(area.height * 0.80)));
         const offset = (root.cascadeStep % 5) * 28;
         root.cascadeStep = (root.cascadeStep + 1) % 5;
 
@@ -50,12 +64,16 @@ Loader {
         if (window.resourceClass === 'xwaylandvideobridge') {
             return;
         }
+        const key = winKey(window);
+
         // Always keep Touchpad DeX on the phone screen (DSI-1), never on DP-1
         if (window.caption && window.caption.indexOf("Touchpad DeX") >= 0 && isExternalOutput(window)) {
             const screens = KWinComponents.Workspace.screens;
             for (let i = 0; i < screens.length; i++) {
                 if (screens[i] && screens[i].name === "DSI-1") {
-                    const desktop = (window.desktops && window.desktops.length > 0) ? window.desktops[0] : KWinComponents.Workspace.currentDesktop;
+                    const desktop = (window.desktops && window.desktops.length > 0)
+                        ? window.desktops[0]
+                        : KWinComponents.Workspace.currentDesktop;
                     if (desktop) {
                         window.noBorder = true;
                         window.frameGeometry = KWinComponents.Workspace.clientArea(KWinComponents.Workspace.MaximizeArea, screens[i], desktop);
@@ -69,24 +87,32 @@ Loader {
         if (isDocked(window)) {
             const outName = (window.output && window.output.name) ? window.output.name : "EXT";
             window.noBorder = false;
-            if (!window._oneosDockedOut || window._oneosDockedOut !== outName) {
-                window._oneosDockedOut = outName;
+            const prevOut = key ? root.dockedOutMap[key] : "";
+            if (!prevOut || prevOut !== outName) {
+                if (key) root.dockedOutMap[key] = outName;
                 if (!window.fullScreen) {
-                    const area = (window.output && window.desktops && window.desktops.length > 0)
-                        ? KWinComponents.Workspace.clientArea(KWinComponents.Workspace.MaximizeArea, window.output, window.desktops[0])
+                    const desktop = (window.desktops && window.desktops.length > 0)
+                        ? window.desktops[0]
+                        : KWinComponents.Workspace.currentDesktop;
+                    const area = (window.output && desktop)
+                        ? KWinComponents.Workspace.clientArea(KWinComponents.Workspace.MaximizeArea, window.output, desktop)
                         : null;
-                    const looksMobileSized = (window.frameGeometry.width <= 380) ||
-                        (area && window.frameGeometry.width >= area.width - 4 && window.frameGeometry.height >= area.height - 4);
-                    if (fromOutputChange || looksMobileSized) {
+                    const looksMobileOrMax = (window.frameGeometry.width <= 420) ||
+                        (area && window.frameGeometry.width >= area.width - 8 && window.frameGeometry.height >= area.height - 8);
+                    if (fromOutputChange || looksMobileOrMax || !prevOut) {
                         applyDesktopGeometry(window);
                     }
                 }
             }
         } else {
-            window._oneosDockedOut = "";
+            if (key && root.dockedOutMap[key]) {
+                delete root.dockedOutMap[key];
+            }
             if (!window.fullScreen) {
                 const output = window.output;
-                const desktop = (window.desktops && window.desktops.length > 0) ? window.desktops[0] : KWinComponents.Workspace.currentDesktop;
+                const desktop = (window.desktops && window.desktops.length > 0)
+                    ? window.desktops[0]
+                    : KWinComponents.Workspace.currentDesktop;
                 if (!output || desktop === undefined || desktop === null) {
                     return;
                 }
@@ -103,10 +129,14 @@ Loader {
     }
 
     function watchWindow(window) {
-        if (!window || !window.normalWindow || window._oneosWatched) {
+        if (!window || !window.normalWindow) {
             return;
         }
-        window._oneosWatched = true;
+        const key = winKey(window);
+        if (!key || root.watchedMap[key]) {
+            return;
+        }
+        root.watchedMap[key] = true;
         window.outputChanged.connect(() => {
             root.run(window, true);
         });
@@ -146,9 +176,17 @@ Loader {
         target: KWinComponents.Workspace
 
         function onWindowAdded(window) {
-            if (window.normalWindow) {
+            if (window && window.normalWindow) {
                 root.watchWindow(window);
                 root.run(window, false);
+            }
+        }
+
+        function onWindowRemoved(window) {
+            const key = root.winKey(window);
+            if (key) {
+                delete root.watchedMap[key];
+                delete root.dockedOutMap[key];
             }
         }
 
@@ -157,6 +195,8 @@ Loader {
                 root.watchWindow(window);
                 if (!root.isDocked(window)) {
                     root.run(window, false);
+                } else {
+                    window.noBorder = false;
                 }
             }
         }

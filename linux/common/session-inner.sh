@@ -640,6 +640,9 @@ cp.set("Windows", "Placement", "Centered")
 if not cp.has_section("org.kde.kdecoration2"):
     cp.add_section("org.kde.kdecoration2")
 cp.set("org.kde.kdecoration2", "ButtonsOnRight", "IAX")
+if not cp.has_section("Plugins"):
+    cp.add_section("Plugins")
+cp.set("Plugins", "convergentwindowsEnabled", "true")
 with open(usr_kw, "w") as f:
     cp.write(f, space_around_delimiters=False)
 KWINPY

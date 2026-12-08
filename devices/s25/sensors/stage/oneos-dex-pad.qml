@@ -22,7 +22,6 @@ Controls.ApplicationWindow {
     property bool jumpedOnce: false
     property bool showDisplayPanel: false
     property bool showKeyboard: false
-    property bool dragLock: false
     property real sensitivity: 2.3
     property string statusMsg: ""
     property bool statusWarn: false
@@ -185,7 +184,7 @@ Controls.ApplicationWindow {
                 anchors.horizontalCenter: parent.horizontalCenter
             }
             Text {
-                text: "1 dedo: mover · toque: clic izq.\nDoble toque y mantener: arrastrar\n2 dedos: scroll · toque: clic der.\nBotón Power o \"✕ Salir\" abajo para volver"
+                text: "1 dedo: mover · toque: clic izq.\nDoble toque sin soltar: arrastrar\n2 dedos: scroll · toque: clic der.\nBotón Power o \"✕ Salir\" abajo para volver"
                 color: "#94a3b8"
                 font.pixelSize: 12
                 lineHeight: 1.35
@@ -686,19 +685,10 @@ Controls.ApplicationWindow {
                 PadBtn {
                     label: "Teclado"
                     active: win.showKeyboard
-                    implicitWidth: 78; Layout.fillHeight: true
+                    implicitWidth: 92; Layout.fillHeight: true
                     onClicked: {
                         win.showKeyboard = !win.showKeyboard;
                         if (win.showKeyboard) kbdInput.forceActiveFocus();
-                    }
-                }
-                PadBtn {
-                    label: win.dragLock ? "Soltar" : "Arrastrar"
-                    active: win.dragLock
-                    implicitWidth: 82; Layout.fillHeight: true
-                    onClicked: {
-                        win.dragLock = !win.dragLock;
-                        win.sendPad("B 1 " + (win.dragLock ? "1" : "0"));
                     }
                 }
                 PadBtn {
