@@ -431,6 +431,23 @@ static int hw_change_password(sd_bus_message *msg, void *ud, sd_bus_error *err) 
     return sd_bus_reply_method_return(msg, "b", 1);
 }
 
+static int hw_return_to_oneui(sd_bus_message *msg, void *ud, sd_bus_error *err) {
+    (void)ud; (void)err;
+    hwlog("ReturnToOneUI requested via D-Bus (Knox-KDP-safe, zero sudo)");
+    // Release raw DeX trackpad grab & internal blackout before handing back to One UI
+    atomic_store(&g_dex_grab_want, false);
+    write_small_file("/run/x400-hw/dex_grab", "0\n");
+    // 1. Primary path: write /run/x400-return/oneos_return directly as root (watched by oneos_switch.sh)
+    struct stat st;
+    if (stat("/run/x400-return", &st) == 0 && S_ISDIR(st.st_mode)) {
+        write_small_file("/run/x400-return/oneos_return", "app\n");
+    }
+    // 2. Fallback path: ask Android host oneos_hw to run ONEOS_RETURN_MODE=inplace return_to_oneui.sh if watcher didn't trigger
+    char rep[128];
+    hw_cmd("RETURN_TO_ONEUI", rep, sizeof(rep), 1500);
+    return sd_bus_reply_method_return(msg, "b", 1);
+}
+
 static int hw_prop_get(sd_bus *bus, const char *path, const char *iface, const char *prop,
                        sd_bus_message *reply, void *ud, sd_bus_error *err) {
     (void)bus; (void)path; (void)iface; (void)ud; (void)err;
@@ -457,6 +474,7 @@ static const sd_bus_vtable g_hw_vtable[] = {
     SD_BUS_METHOD("SetAutoBrightness",    "b", "b", hw_set_autobrightness,    SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_METHOD("VerifyPassword",       "ss",  "b", hw_verify_password,       SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_METHOD("ChangePassword",       "sss", "b", hw_change_password,       SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("ReturnToOneUI",        "",    "b", hw_return_to_oneui,       SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_PROPERTY("TorchEnabled",          "b", hw_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
     SD_BUS_PROPERTY("NfcEnabled",            "b", hw_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
     SD_BUS_PROPERTY("ScreenOff",             "b", hw_prop_get, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
@@ -2832,7 +2850,7 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_sig);
 
     bool mode_sys = false, mode_hap = false;
-    bool mode_pwr_toggle = false, mode_sleep = false, mode_wake = false;
+    bool mode_pwr_toggle = false, mode_sleep = false, mode_wake = false, mode_return_oneui = false;
     bool mode_fp_status = false;
     int fp_auth_sec = 0;
     const char *torch_act = NULL;
@@ -2856,21 +2874,23 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--power-toggle") == 0) mode_pwr_toggle = true;
         else if (strcmp(argv[i], "--sleep") == 0) mode_sleep = true;
         else if (strcmp(argv[i], "--wake") == 0) mode_wake = true;
+        else if (strcmp(argv[i], "--return-oneui") == 0) mode_return_oneui = true;
     }
 
-    if (torch_act)       return run_torch_cli(torch_act);
-    if (ab_act)          return run_ab_cli(ab_act);
-    if (nfc_act)         return run_nfc_cli(nfc_act);
-    if (int_scr_act)     return run_internal_screen_cli(int_scr_act);
-    if (mode_fp_status)  return run_raw_hw_cli("FP_STATUS", 3000);
+    if (torch_act)         return run_torch_cli(torch_act);
+    if (ab_act)            return run_ab_cli(ab_act);
+    if (nfc_act)           return run_nfc_cli(nfc_act);
+    if (int_scr_act)       return run_internal_screen_cli(int_scr_act);
+    if (mode_fp_status)    return run_raw_hw_cli("FP_STATUS", 3000);
     if (fp_auth_sec > 0) {
         char cmd[32];
         snprintf(cmd, sizeof(cmd), "FP_AUTH %d", fp_auth_sec);
         return run_raw_hw_cli(cmd, (fp_auth_sec + 3) * 1000);
     }
-    if (mode_pwr_toggle) return run_sysbus_bool_call("TogglePowerSleep", false, 0);
-    if (mode_sleep)      return run_sysbus_bool_call("SetPowerSleep", true, 1);
-    if (mode_wake)       return run_sysbus_bool_call("WakeScreen", false, 0);
+    if (mode_pwr_toggle)   return run_sysbus_bool_call("TogglePowerSleep", false, 0);
+    if (mode_sleep)        return run_sysbus_bool_call("SetPowerSleep", true, 1);
+    if (mode_wake)         return run_sysbus_bool_call("WakeScreen", false, 0);
+    if (mode_return_oneui) return run_sysbus_bool_call("ReturnToOneUI", false, 0);
     if (mode_sys)        return run_system_daemon();
     if (mode_hap)        return run_haptics_daemon();
 

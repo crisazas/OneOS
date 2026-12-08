@@ -1190,6 +1190,27 @@ static std::string handle_cmd(const std::string &line) {
         if (sec > 30) sec = 30;
         return fp_run_auth(sec);
     }
+    if (cmd == "RETURN_TO_ONEUI") {
+        // Release any touchscreen grab immediately and trigger in-place return on the Android host
+        // if oneos_switch.sh's watcher hasn't already started return_to_oneui.sh after 1.5s.
+        touch_grab_set(false);
+        logi("RETURN_TO_ONEUI requested");
+        pid_t p = ::fork();
+        if (p == 0) {
+            ::setsid();
+            int dn = ::open("/dev/null", O_RDWR);
+            if (dn >= 0) { ::dup2(dn, 0); ::dup2(dn, 1); ::dup2(dn, 2); ::close(dn); }
+            ::execl("/system/bin/sh", "sh", "-c",
+                    "sleep 1.5; "
+                    "if [ ! -e /data/local/tmp/oneos/data/oneos_rec_stop ]; then "
+                    "  ONEOS_RETURN_MODE=inplace /system/bin/sh /data/local/tmp/oneos/return_to_oneui.sh "
+                    "    >/data/local/tmp/oneos/logs/manual_return.log 2>&1; "
+                    "fi",
+                    (char *)nullptr);
+            ::_exit(127);
+        }
+        return "{\"ok\":true,\"returning\":true}";
+    }
     return "{\"ok\":false,\"error\":\"unknown_cmd\"}";
 }
 

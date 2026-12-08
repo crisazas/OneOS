@@ -395,11 +395,12 @@ rm -f "$STAGE/data/oneos_rec_stop" 2>/dev/null
       $BB chroot "$R" /usr/bin/env PATH=/usr/bin:/usr/sbin:/bin:/sbin sh /tmp/x400/radio/guest.sh stop > "$D/logs/group-radio-stop.log" 2>&1
       [ -f "$LSTAGE/groups/radio/stop.sh" ] && sh "$LSTAGE/groups/radio/stop.sh" >> "$D/logs/group-radio-stop.log" 2>&1
       [ -f "$LSTAGE/groups/camera/stop.sh" ] && sh "$LSTAGE/groups/camera/stop.sh" >> "$D/logs/group-radio-stop.log" 2>&1
+      [ -f "$LSTAGE/groups/sensors/stop.sh" ] && sh "$LSTAGE/groups/sensors/stop.sh" >> "$D/logs/group-radio-stop.log" 2>&1
       if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
           # Release DRM_MASTER before return_to_oneui.sh restarts SurfaceFlinger
-          killall -TERM labwc seatd 2>/dev/null || true
+          killall -TERM kwin_wayland labwc seatd 2>/dev/null || true
           sleep 0.5
-          killall -KILL labwc seatd 2>/dev/null || true
+          killall -KILL kwin_wayland labwc seatd 2>/dev/null || true
           [ -n "$COMPOSER_SVC" ] && setprop ctl.start "$COMPOSER_SVC"
       fi
       [ -n "${OLD_SWAP:-}" ] && [ -w /proc/sys/vm/swappiness ] && echo "$OLD_SWAP" > /proc/sys/vm/swappiness 2>/dev/null

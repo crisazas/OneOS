@@ -39,6 +39,8 @@ Kirigami.ApplicationWindow {
     property string dpMode: ""
     property string lastNfc: ""
     property string hwMsg: ""
+    property bool confirmOneUI: false
+    property bool returningOneUI: false
 
     function shQuote(s) { return "'" + s.replace(/'/g, "'\\''") + "'"; }
 
@@ -437,6 +439,46 @@ Kirigami.ApplicationWindow {
                                 checked: win.torchEnabled
                                 onToggled: exec.connectSource("/tmp/x400/sensors/oneos-hwd --torch " + (checked ? "on" : "off"))
                             }
+                        }
+
+                        Kirigami.Separator { Layout.fillWidth: true }
+                        Kirigami.Heading { text: "Sistema · One UI"; level: 3 }
+                        Controls.Label {
+                            text: "Cierra Plasma Mobile y regresa a Samsung One UI en caliente (sin reiniciar). Todos tus archivos y ajustes en Linux se conservan."
+                            opacity: 0.78; font.pointSize: 9; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                        }
+                        Controls.Button {
+                            visible: !win.confirmOneUI && !win.returningOneUI
+                            text: "Volver a One UI"
+                            icon.name: "system-log-out"
+                            Layout.fillWidth: true
+                            onClicked: win.confirmOneUI = true
+                        }
+                        RowLayout {
+                            visible: win.confirmOneUI && !win.returningOneUI
+                            Layout.fillWidth: true; spacing: 8
+                            Controls.Button {
+                                text: "Cancelar"
+                                Layout.fillWidth: true
+                                onClicked: win.confirmOneUI = false
+                            }
+                            Controls.Button {
+                                text: "Sí, volver ahora"
+                                icon.name: "dialog-ok-apply"
+                                highlighted: true
+                                Layout.fillWidth: true
+                                onClicked: {
+                                    win.confirmOneUI = false;
+                                    win.returningOneUI = true;
+                                    exec.connectSource("DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket /tmp/x400/sensors/oneos-hwd --return-oneui");
+                                }
+                            }
+                        }
+                        Controls.Label {
+                            visible: win.returningOneUI
+                            text: "Regresando a One UI... (la pantalla se pondrá negra unos segundos)"
+                            color: Kirigami.Theme.positiveTextColor
+                            font.bold: true; wrapMode: Text.WordWrap; Layout.fillWidth: true
                         }
                         Item { height: 24 }
                     }

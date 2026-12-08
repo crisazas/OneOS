@@ -101,6 +101,7 @@ sha256sum \
     "$ROOT/out/plasma-mobile/bins/bthci-pty" \
     "$ROOT/out/plasma-mobile/bins/oneos-mm" \
     "$ROOT/out/plasma-mobile/bins/oneos-hwd" \
+    "$ROOT/out/plasma-mobile/bins/pam_oneos.so" \
     "$ROOT/out/plasma-mobile/bins/x400-sensord" \
     "$ROOT/out/plasma-mobile/bins/x400-pwbridge" \
     "$ROOT/out/plasma-mobile/bins/drm_filter_virtual.so" \
