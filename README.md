@@ -27,6 +27,9 @@ OneOS started from [OneLineage](https://github.com/WeWaffles/OneLineage) by
 WeWaffles, and builds its guest images with
 [MysticGSI](https://github.com/MysticGSI/mysticgsi). See [Credits](#credits).
 
+> [!NOTE]
+> **OneOS Linux (`linux` branch):** This fork also includes a full multi-device GNU/Linux stack (KDE Plasma Mobile + isolated DeX Plasma Desktop, Omarchy A, COSMIC, Debian, Ubuntu) with native GPU acceleration (Turnip KGSL on Snapdragon 8 Elite / `libhybris` on Mali) and direct DRM/KMS or zero-copy SurfaceFlinger output. See **[docs/linux/README.md](docs/linux/README.md)**, **[devices/README.md](devices/README.md)**, and **[SECURITY.md](SECURITY.md)**.
+
 > [!WARNING]
 > **Experimental. It can break your phone's data. Do not try this unless you
 > know what you are doing.** OneOS replaces core parts of a running system as

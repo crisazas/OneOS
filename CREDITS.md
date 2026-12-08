@@ -118,6 +118,23 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Linux guest stack (`linux/` and `devices/`)
+
+The GNU/Linux container stack on the `linux` branch builds on the following open-source projects (none of their upstream binaries are committed in this repository; sources and patches are built reproducibly via `linux/` scripts):
+
+| Project | License | Role in OneOS Linux |
+| --- | --- | --- |
+| [Mesa / Turnip & Zink](https://gitlab.freedesktop.org/mesa/mesa) | MIT | Native Qualcomm Adreno KGSL Vulkan driver (`linux/turnip/`) and Zink OpenGL-over-Vulkan translation |
+| [virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer) & [Droid-VM/virglrenderer](https://github.com/Droid-VM/virglrenderer) (pinned `7e17c8e`) | MIT | Optional VirGL/Venus Vulkan host bridge (`linux/venus/`) |
+| [libhybris](https://github.com/libhybris/libhybris) | LGPL-2.1 / Apache-2.0 | Android Bionic EGL/GLES/Vulkan bridge for Mali/Adreno (`linux/hybris/`). **LGPL-2.1 notice:** if you distribute compiled binaries linked against libhybris, you must provide corresponding source and relinking ability per LGPL-2.1. |
+| [FFmpeg](https://ffmpeg.org/) | LGPL-2.1+ / GPL | Hardware V4L2-M2M DRM_PRIME zero-copy video decoding patches (`linux/vpu/`) |
+| [KDE Plasma, Plasma Mobile & KWin](https://kde.org/) | GPL-2.0+ / LGPL-2.1+ | Direct DRM/KMS Wayland compositor, mobile shell, and isolated nested Plasma Desktop (DeX) |
+| [wlroots](https://gitlab.freedesktop.org/wlroots/wlroots) & [labwc](https://github.com/labwc/labwc) | MIT / GPL-2.0 | Wayland compositor for Omarchy A |
+| [Quickshell](https://github.com/quickshell-mirror/quickshell) | LGPL-3.0 | Qt Quick shell used by Omarchy A |
+| [OrchardLinux / omarchy-a](https://github.com/OrchardLinux/omarchy-a) | MIT | Tablet-oriented Arch + labwc + Quickshell configuration (`linux/distros/omarchy/`) |
+| [postmarketOS mobile-config-firefox](https://gitlab.postmarketos.org/postmarketOS/mobile-config-firefox) | MPL-2.0 | Compact mobile touch UI for Firefox (`linux/distros/plasma-mobile/build-rootfs.sh`) |
+| [System76 COSMIC](https://github.com/pop-os/cosmic-epoch) | GPL-3.0 | Optional desktop environment (`linux/session/cosmic.sh`) |
+
 ## Works with (not bundled)
 
 OneOS needs root on the phone and uses the root manager's own tools at run

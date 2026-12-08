@@ -1,5 +1,12 @@
 # x400: Ubuntu 26.04 + KDE Plasma 6 on the Galaxy Tab S10 Lite (SM-X400), next to One UI
 
+> [!NOTE]
+> **Post-refactor path map:** The bring-up log below keeps historical 2026-11 paths verbatim. Current entrypoints live under the multi-device layout (see [docs/linux/README.md](../../docs/linux/README.md) and [SECURITY.md](../../SECURITY.md)):
+> - `x400/oneos/deploy.sh` → `sh linux/common/deploy.sh --device x400 --distro <ubuntu|debian|arch|omarchy>`
+> - `x400/build-rootfs-plasma.sh` → `linux/distros/ubuntu/build-rootfs-plasma.sh`
+> - `x400/venus/` → `linux/venus/` · `x400/display/` → `linux/display/` · `x400/<group>/` → `linux/services/<group>/`
+> - `session-inner.sh` → `linux/common/session-inner.sh` + `linux/session/{common,kde,omarchy,cosmic}.sh`
+
 A Linux desktop that runs as a chroot on One UI's own kernel (5.15), with One UI still running. Nothing is flashed.
 Root is KernelSU/DFroot (lives in RAM: a reboot loses it). Everything the session mounts lives in a private mount namespace
 (`busybox unshare -m`), so One UI never sees it and it disappears when the session ends.
@@ -97,7 +104,7 @@ OneOS's own scripts (`switcher/assets/`, `oneos_switch.sh`) do the preflight, st
   It refuses to run while a session is mounted.
 - Start, on the tablet as root: `cd /data/local/tmp/oneos && ONEOS_RETURN_MODE=inplace sh oneos_switch.sh`. The log is where you redirect it; the desktop's is `/data/local/tmp/oneos/data/takeover.log`.
   `guest_prepare.sh` attaches `system.raw` read-only on a loop device and builds the guest's root over it (next item); `guest_start.sh` mounts a 32 MB tmpfs for `fb.bin`, starts `x400vt`, then `session-inner.sh` (KWin, Plasma), `capture` and the display helper.
-- **One UI's files and the way back, from the desktop (`x400/shortcuts`).** `guest_start.sh` binds One UI's shared storage (`/mnt/pass_through/0/emulated/0`) at `/mnt/oneui`, **read and write** (`X400_SHARE=ro` or `0` change it): a `rm` in Linux deletes the phone's file
+- **One UI's files and the way back, from the desktop (`linux/services/shortcuts`).** `guest_start.sh` binds One UI's shared storage (`/mnt/pass_through/0/emulated/0`) at `/mnt/oneui`, **read-only by default** (`X400_SHARE=ro`; pass `X400_SHARE=rw` for read-write or `X400_SHARE=0` to disable): a `rm` in Linux under `rw` deletes the phone's file
   (OneOS shares six folders only on request because in its run 25 the guest's cleanup deleted photos; nothing here runs `chown`/`chmod`/`rm -r` over it). Files made from Linux are `root:media_rw` 660. The group `shortcuts` puts on the desktop "One UI" (Dolphin on `/mnt/oneui`)
   and "Volver a One UI" (asks with `kdialog`, then writes `oneos_return`: the file OneOS's own guest app writes for "Back to One UI", which its session watcher turns into the same request as Volume Up + Volume Down), and a "One UI" entry in Dolphin's Places.
   Seen on the panel on 2026-11-23: both icons, Dolphin listing `/mnt/oneui` (DCIM, Download, ...), and the confirmation dialog (cancelled: pressing Yes was **not** tested). Also in that session: the display helper now sets the display projection to ROTATION_90, because our surfaceflinger

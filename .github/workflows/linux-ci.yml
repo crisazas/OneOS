@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: Apache-2.0
+name: OneOS Linux CI
+
+on:
+  push:
+    branches: [linux]
+    paths:
+      - 'linux/**'
+      - 'devices/**'
+      - 'switcher/assets/**'
+      - 'docs/linux/**'
+      - 'SECURITY.md'
+      - '.github/workflows/linux-ci.yml'
+  pull_request:
+    paths:
+      - 'linux/**'
+      - 'devices/**'
+      - 'switcher/assets/**'
+      - 'docs/linux/**'
+      - 'SECURITY.md'
+      - '.github/workflows/linux-ci.yml'
+
+jobs:
+  shell-and-contracts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install shellcheck and aarch64 cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck gcc-aarch64-linux-gnu
+
+      - name: POSIX sh -n syntax check across linux/ and devices/
+        run: |
+          set -e
+          for f in $(find linux devices -type f \( -name '*.sh' -o -name 'oneos-dex-session' -o -name 'oneos-display-ctl' -o -name 'oneos-dex-pad' -o -name 'oneos-settings' \)); do
+            shebang=$(head -n 1 "$f" 2>/dev/null || true)
+            case "$shebang" in
+              '#!/bin/bash'*|'#!/usr/bin/env bash'*) bash -n "$f" ;;
+              '#!/usr/bin/env python'*|'#!/usr/bin/python'*) python3 -m py_compile "$f" ;;
+              *) sh -n "$f" ;;
+            esac
+          done
+
+      - name: ShellCheck (errors) on core linux scripts
+        run: |
+          shellcheck -S error -s sh \
+            linux/common/check-device.sh \
+            linux/common/stamp-bins.sh \
+            linux/common/deploy.sh \
+            linux/common/guest_prepare.sh \
+            linux/common/guest_start.sh \
+            linux/common/session-inner.sh \
+            linux/session/apply-qml-patches.sh \
+            linux/session/common.sh \
+            linux/session/kde.sh \
+            linux/session/omarchy.sh \
+            linux/session/cosmic.sh \
+            linux/test/check-switcher-contract.sh \
+            devices/s25/sensors/stage/oneos-dex-session \
+            devices/s25/sensors/stage/oneos-display-ctl
+
+      - name: Validate all device profiles
+        run: sh linux/common/check-device.sh --all
+
+      - name: Verify switcher contract, security defaults & QML patcher
+        run: sh linux/test/check-switcher-contract.sh
+
+      - name: Cross-compile standalone C helpers (aarch64-linux-gnu-gcc)
+        run: |
+          set -e
+          mkdir -p /tmp/ci-bins
+          aarch64-linux-gnu-gcc -O2 -Wall -Wextra -shared -fPIC linux/vpu/v4l2_msm_vidc.c -o /tmp/ci-bins/libv4l2_msm_vidc.so -ldl -lpthread
+          aarch64-linux-gnu-gcc -O2 -Wall -shared -fPIC linux/common/kwin-input-shim.c -o /tmp/ci-bins/x400_kwin_input.so -ldl
+          aarch64-linux-gnu-gcc -O2 -Wall -shared -fPIC linux/common/wlr-rgba-shim.c -o /tmp/ci-bins/x400_wlr_rgba.so -ldl
+          aarch64-linux-gnu-gcc -O2 -Wall linux/services/input/keys.c -o /tmp/ci-bins/keys
+          aarch64-linux-gnu-gcc -O2 -Wall linux/services/input/pend.c -o /tmp/ci-bins/pend -lm
+          aarch64-linux-gnu-gcc -O2 -Wall linux/common/x400-loopdio.c -o /tmp/ci-bins/x400-loopdio
+          sh linux/common/stamp-bins.sh write ci /tmp/ci-bins aarch64-linux-gnu-gcc
+          sh linux/common/stamp-bins.sh verify /tmp/ci-bins

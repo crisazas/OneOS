@@ -19,5 +19,13 @@ The app uses the OneUIProject libraries (SESL, oneui-design, oneui-icons, MIT
 License) and other open-source libraries listed with their licenses in
 CREDITS.md.
 
+The `linux/` and `devices/` Linux-guest stack additionally builds on open-source
+projects that retain their own licenses (see CREDITS.md for details), including
+Mesa / Turnip (MIT), virglrenderer / Droid-VM (MIT), wlroots and labwc (MIT),
+Quickshell (LGPL-3.0), OrchardLinux/omarchy-a, postmarketOS mobile-config-firefox
+(MPL-2.0), FFmpeg (LGPL-2.1+ / GPL), KDE Plasma (GPL / LGPL), and libhybris
+(LGPL-2.1 / Apache-2.0 — any distributed binaries linked against libhybris must
+comply with LGPL-2.1 source and relinking obligations).
+
 Galaxy and One UI are trademarks of Samsung Electronics; Android and Pixel of
 Google LLC; ColorOS of OPPO. OneOS is not affiliated with any of them.
