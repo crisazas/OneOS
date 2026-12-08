@@ -78,6 +78,7 @@ for old in oneos-security.desktop oneos-sim-manager.desktop; do
 done
 [ -f "$G/oneos-display-ctl" ] && install -m 755 "$G/oneos-display-ctl" /usr/local/bin/oneos-display-ctl 2>/dev/null || true
 [ -f "$G/oneos-security-ctl" ] && install -m 755 "$G/oneos-security-ctl" /usr/local/bin/oneos-security-ctl 2>/dev/null || true
+[ -f "$G/oneos-dex-session" ] && install -m 755 "$G/oneos-dex-session" /usr/local/bin/oneos-dex-session 2>/dev/null || true
 [ -f "$G/oneos-dex-dock" ] && install -m 755 "$G/oneos-dex-dock" /usr/local/bin/oneos-dex-dock 2>/dev/null || true
 [ -f "$G/oneos-dex-dock-helper" ] && install -m 755 "$G/oneos-dex-dock-helper" /usr/local/bin/oneos-dex-dock-helper 2>/dev/null || true
 [ -f "$G/oneos-dex-dock.qml" ] && install -m 644 "$G/oneos-dex-dock.qml" /usr/local/share/oneos/oneos-dex-dock.qml 2>/dev/null || true

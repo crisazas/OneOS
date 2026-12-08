@@ -172,19 +172,19 @@ Controls.ApplicationWindow {
                 Text { anchors.centerIn: parent; text: "🖱"; font.pixelSize: 26 }
             }
             Text {
-                text: "Touchpad DeX activo"
+                text: "Touchpad nativo libinput activo"
                 color: "#f8fafc"
                 font.pixelSize: 18; font.bold: true
                 anchors.horizontalCenter: parent.horizontalCenter
             }
             Text {
-                text: "Cursor 100% visible en el monitor externo"
+                text: "Gestos nativos de portátil en el monitor"
                 color: "#60a5fa"
                 font.pixelSize: 13; font.bold: true
                 anchors.horizontalCenter: parent.horizontalCenter
             }
             Text {
-                text: "1 dedo: mover · toque: clic izq.\nDoble toque sin soltar: arrastrar\n2 dedos: scroll · toque: clic der.\nBotón Power o \"✕ Salir\" abajo para volver"
+                text: "1 dedo: mover · toque: clic izq.\nDoble toque sin soltar: arrastrar\n2 dedos: scroll suave · toque: clic der.\nBotón Power o \"✕ Salir\" abajo para volver"
                 color: "#94a3b8"
                 font.pixelSize: 12
                 lineHeight: 1.35
@@ -323,11 +323,11 @@ Controls.ApplicationWindow {
                         spacing: 8
 
                         PadBtn {
-                            label: "Reiniciar barra DeX (Monitor)"
+                            label: "Reiniciar escritorio DeX (Monitor)"
                             Layout.fillWidth: true
                             implicitHeight: 38
                             onClicked: {
-                                win.runDisp("dock-restart");
+                                win.runDisp("dex-restart");
                             }
                         }
                         RowLayout {

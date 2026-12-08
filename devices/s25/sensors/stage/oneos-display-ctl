@@ -1,9 +1,60 @@
 #!/bin/sh
-# OneOS Linux (Galaxy S25): External USB-C DisplayPort (DP-1) controller for oneos-dex-pad, oneos-hwd & oneos-settings.
-# Guarantees DSI-1 (phone) NEVER changes resolution/scale (1080x2340@120 scale 3 primary, non-overlapping)
-# while DP-1 runs as a completely independent Docked Desktop monitor with its own LayerShell taskbar.
+# OneOS Linux (Galaxy S25): External USB-C DisplayPort (DP-1) & DeX Desktop Session Controller.
+# - Binds sec_touchscreen strictly to DSI-1 (so phone touches/gestures/multitasking NEVER bleed onto DP-1!)
+# - Configures OneOS DeX Touchpad via KWin's native libinput backend (tap-to-click, tap-and-drag, 2-finger scroll!)
+# - Launches a 100% isolated real KDE Plasma Desktop inside nested fullscreen kwin_wayland on DP-1!
 export QT_QPA_PLATFORM=wayland
 export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-x400}
+
+configure_input_devices() {
+  # 1. Persist kcminputrc bindings for sec_touchscreen -> DSI-1 and OneOS DeX Touchpad -> native libinput gestures
+  python3 - <<'PY' >/dev/null 2>&1 || true
+import configparser, os
+cfg = os.path.expanduser("~/.config/kcminputrc")
+os.makedirs(os.path.dirname(cfg), exist_ok=True)
+cp = configparser.RawConfigParser()
+cp.optionxform = str
+if os.path.isfile(cfg):
+    cp.read(cfg)
+
+ts = "Libinput][0][0][sec_touchscreen"
+if not cp.has_section(ts):
+    cp.add_section(ts)
+cp.set(ts, "OutputName", "DSI-1")
+
+tp = "Libinput][6353][20304][OneOS DeX Touchpad"
+if not cp.has_section(tp):
+    cp.add_section(tp)
+cp.set(tp, "Enabled", "true")
+cp.set(tp, "TapToClick", "true")
+cp.set(tp, "TapAndDrag", "true")
+cp.set(tp, "TapDragLock", "false")
+cp.set(tp, "LmrTapButtonMap", "false")
+cp.set(tp, "NaturalScroll", "true")
+cp.set(tp, "ScrollMethod", "TwoFinger")
+cp.set(tp, "PointerAcceleration", "0.25")
+
+with open(cfg, "w") as f:
+    cp.write(f, space_around_delimiters=False)
+PY
+
+  # 2. Apply live immediately via KWin InputDevice D-Bus (zero restart needed!)
+  for nf in /sys/class/input/event*/device/name; do
+    [ -r "$nf" ] || continue
+    nm=$(cat "$nf" 2>/dev/null || true)
+    ev=${nf#/sys/class/input/}; ev=${ev%%/*}
+    if [ "$nm" = "sec_touchscreen" ]; then
+      qdbus6 org.kde.KWin "/org/kde/KWin/InputDevice/$ev" org.freedesktop.DBus.Properties.Set org.kde.KWin.InputDevice outputName DSI-1 >/dev/null 2>&1 || true
+    elif [ "$nm" = "OneOS DeX Touchpad" ]; then
+      qdbus6 org.kde.KWin "/org/kde/KWin/InputDevice/$ev" org.freedesktop.DBus.Properties.Set org.kde.KWin.InputDevice tapToClick true >/dev/null 2>&1 || true
+      qdbus6 org.kde.KWin "/org/kde/KWin/InputDevice/$ev" org.freedesktop.DBus.Properties.Set org.kde.KWin.InputDevice tapAndDrag true >/dev/null 2>&1 || true
+      qdbus6 org.kde.KWin "/org/kde/KWin/InputDevice/$ev" org.freedesktop.DBus.Properties.Set org.kde.KWin.InputDevice tapDragLock false >/dev/null 2>&1 || true
+      qdbus6 org.kde.KWin "/org/kde/KWin/InputDevice/$ev" org.freedesktop.DBus.Properties.Set org.kde.KWin.InputDevice scrollTwoFinger true >/dev/null 2>&1 || true
+      qdbus6 org.kde.KWin "/org/kde/KWin/InputDevice/$ev" org.freedesktop.DBus.Properties.Set org.kde.KWin.InputDevice naturalScroll true >/dev/null 2>&1 || true
+      qdbus6 org.kde.KWin "/org/kde/KWin/InputDevice/$ev" org.freedesktop.DBus.Properties.Set org.kde.KWin.InputDevice pointerAcceleration 0.25 >/dev/null 2>&1 || true
+    fi
+  done
+}
 
 ensure_kwin_multiscreen() {
   # Disable kded6 kscreen auto-config daemon so it never mirrors or rescales DSI-1 on DP-1 hotplug
@@ -42,22 +93,8 @@ for fname in ("kwinrc", os.path.join("plasma-mobile", "kwinrc")):
     cp.set("Plugins", "convergentwindowsEnabled", "true")
     with open(p, "w") as f:
         cp.write(f, space_around_delimiters=False)
-
-# Remove legacy screen=0 kwinrule if present (convergentwindows pins Touchpad DeX to DSI-1 by name)
-kr = os.path.join(cfg_dir, "kwinrulesrc")
-if os.path.isfile(kr):
-    rp = configparser.RawConfigParser()
-    rp.optionxform = str
-    rp.read(kr)
-    if rp.has_section("oneos-dex-pad"):
-        rp.remove_section("oneos-dex-pad")
-        if rp.has_section("General"):
-            existing = [s for s in rp.get("General", "rules", fallback="").split(",") if s and s != "oneos-dex-pad"]
-            rp.set("General", "count", str(len(existing)))
-            rp.set("General", "rules", ",".join(existing))
-        with open(kr, "w") as f:
-            rp.write(f, space_around_delimiters=False)
 PY
+  configure_input_devices
   qdbus6 org.kde.KWin /KWin reconfigure >/dev/null 2>&1 || true
 }
 
@@ -81,6 +118,7 @@ apply_dp_left() {
     output.DSI-1.enable output.DSI-1.mirror.none output.DSI-1.mode.1080x2340@120 \
     output.DSI-1.scale.3 output.DSI-1.position."$dp_w",0 output.DSI-1.primary >/dev/null 2>&1 || true
   printf 'L\n' > /tmp/oneos-dp-side 2>/dev/null || true
+  configure_input_devices
 }
 
 apply_dp_right() {
@@ -92,16 +130,22 @@ apply_dp_right() {
     output.DSI-1.scale.3 output.DSI-1.position.0,0 output.DSI-1.primary \
     output.DP-1.enable output.DP-1.mirror.none output.DP-1.position."$dsi_w",0 $sc_arg >/dev/null 2>&1 || true
   printf 'R\n' > /tmp/oneos-dp-side 2>/dev/null || true
+  configure_input_devices
 }
 
-start_dex_dock() {
-  if [ -x /usr/local/bin/oneos-dex-dock ]; then
-    nohup /usr/local/bin/oneos-dex-dock >/tmp/oneos-dex-dock.log 2>&1 </dev/null &
+start_dex_desktop() {
+  # Stop legacy custom dock if left running
+  pkill -f 'qml6.*oneos-dex-dock\.qml' >/dev/null 2>&1 || true
+  if [ -x /usr/local/bin/oneos-dex-session ]; then
+    setsid /usr/local/bin/oneos-dex-session start </dev/null >/dev/null 2>&1 &
   fi
 }
 
-stop_dex_dock() {
+stop_dex_desktop() {
   pkill -f 'qml6.*oneos-dex-dock\.qml' >/dev/null 2>&1 || true
+  if [ -x /usr/local/bin/oneos-dex-session ]; then
+    /usr/local/bin/oneos-dex-session stop >/dev/null 2>&1 || true
+  fi
 }
 
 cmd=${1:-status}
@@ -117,9 +161,13 @@ case "$cmd" in
       "$([ "$ioff" = 1 ] && echo true || echo false)" \
       "$([ "$dgrab" = 1 ] && echo true || echo false)" "$side"
     ;;
+  configure-input)
+    configure_input_devices
+    echo "ok"
+    ;;
   auto-dp)
     ensure_kwin_multiscreen
-    # Wait up to 6s for KWin's DRM backend (via udevd) to register DP-1 before laying out outputs & dock
+    # Wait up to 6s for KWin's DRM backend (via udevd) to register DP-1 before laying out outputs & DeX
     i=0
     while [ $i -lt 20 ]; do
       if kscreen-doctor -o 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -q ' DP-1 '; then
@@ -130,19 +178,19 @@ case "$cmd" in
     done
     apply_dp_left
     sleep 0.6
-    # Re-apply once after DRM/KWin finishes output negotiation so DSI-1 stays locked at 1080x2340@120 3x
     apply_dp_left
     qdbus6 org.kde.KWin /Scripting start >/dev/null 2>&1 || true
-    stop_dex_dock
-    sleep 0.2
-    start_dex_dock
+    stop_dex_desktop
+    sleep 0.3
+    start_dex_desktop
     echo "ok"
     ;;
   auto-dp-off)
-    stop_dex_dock
+    stop_dex_desktop
     kscreen-doctor \
       output.DSI-1.enable output.DSI-1.mirror.none output.DSI-1.mode.1080x2340@120 \
       output.DSI-1.scale.3 output.DSI-1.position.0,0 output.DSI-1.primary >/dev/null 2>&1 || true
+    configure_input_devices
     echo "ok"
     ;;
   dex-only|phone-off)
@@ -162,34 +210,34 @@ case "$cmd" in
     ensure_kwin_multiscreen
     DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket /tmp/x400/sensors/oneos-hwd --internal-screen on >/dev/null 2>&1
     apply_dp_left
-    stop_dex_dock
-    sleep 0.2
-    start_dex_dock
+    stop_dex_desktop
+    sleep 0.3
+    start_dex_desktop
     echo "ok"
     ;;
   extend-right)
     ensure_kwin_multiscreen
     DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket /tmp/x400/sensors/oneos-hwd --internal-screen on >/dev/null 2>&1
     apply_dp_right
-    stop_dex_dock
-    sleep 0.2
-    start_dex_dock
-    echo "ok"
-    ;;
-  dock-start)
-    ensure_kwin_multiscreen
-    start_dex_dock
-    echo "ok"
-    ;;
-  dock-stop)
-    stop_dex_dock
-    echo "ok"
-    ;;
-  dock-restart)
-    ensure_kwin_multiscreen
-    stop_dex_dock
+    stop_dex_desktop
     sleep 0.3
-    start_dex_dock
+    start_dex_desktop
+    echo "ok"
+    ;;
+  dock-start|dex-start)
+    ensure_kwin_multiscreen
+    start_dex_desktop
+    echo "ok"
+    ;;
+  dock-stop|dex-stop)
+    stop_dex_desktop
+    echo "ok"
+    ;;
+  dock-restart|dex-restart)
+    ensure_kwin_multiscreen
+    stop_dex_desktop
+    sleep 0.3
+    start_dex_desktop
     echo "ok"
     ;;
   scale)
@@ -200,9 +248,9 @@ case "$cmd" in
     else
       apply_dp_left "$sc"
     fi
-    stop_dex_dock
-    sleep 0.2
-    start_dex_dock
+    stop_dex_desktop
+    sleep 0.3
+    start_dex_desktop
     echo "ok"
     ;;
   open-kcm)
@@ -210,7 +258,7 @@ case "$cmd" in
     echo "ok"
     ;;
   *)
-    echo "usage: oneos-display-ctl status|auto-dp|auto-dp-off|dex-only|dex-dual|extend-left|extend-right|dock-start|dock-stop|dock-restart|phone-off|phone-on|phone-toggle|scale <S>|open-kcm" >&2
+    echo "usage: oneos-display-ctl status|configure-input|auto-dp|auto-dp-off|dex-only|dex-dual|extend-left|extend-right|dex-start|dex-stop|dex-restart|phone-off|phone-on|phone-toggle|scale <S>|open-kcm" >&2
     exit 2
     ;;
 esac

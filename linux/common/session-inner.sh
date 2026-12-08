@@ -645,8 +645,32 @@ if not cp.has_section("Plugins"):
 cp.set("Plugins", "convergentwindowsEnabled", "true")
 with open(usr_kw, "w") as f:
     cp.write(f, space_around_delimiters=False)
+
+# Bind phone touchscreen strictly to DSI-1 (never DP-1) and enable native libinput touchpad gestures
+kci = os.path.join(os.path.dirname(usr_kw), "kcminputrc")
+ip = configparser.RawConfigParser()
+ip.optionxform = str
+if os.path.isfile(kci):
+    ip.read(kci)
+ts = "Libinput][0][0][sec_touchscreen"
+if not ip.has_section(ts):
+    ip.add_section(ts)
+ip.set(ts, "OutputName", "DSI-1")
+tp = "Libinput][6353][20304][OneOS DeX Touchpad"
+if not ip.has_section(tp):
+    ip.add_section(tp)
+ip.set(tp, "Enabled", "true")
+ip.set(tp, "TapToClick", "true")
+ip.set(tp, "TapAndDrag", "true")
+ip.set(tp, "TapDragLock", "false")
+ip.set(tp, "LmrTapButtonMap", "false")
+ip.set(tp, "NaturalScroll", "true")
+ip.set(tp, "ScrollMethod", "TwoFinger")
+ip.set(tp, "PointerAcceleration", "0.25")
+with open(kci, "w") as f:
+    ip.write(f, space_around_delimiters=False)
 KWINPY
-  [ "$U" != root ] && chown "$UIDN:$UIDN" "$UH/.config/plasma-mobile/kwinrc" "$UH/.config/kwinrc" 2>/dev/null || true
+  [ "$U" != root ] && chown "$UIDN:$UIDN" "$UH/.config/plasma-mobile/kwinrc" "$UH/.config/kwinrc" "$UH/.config/kcminputrc" 2>/dev/null || true
   # Prevent KScreenOSDProvider from forcing global convergenceModeEnabled onto DSI-1 when DP-1 is connected
   # (and fix upstream Plasma Mobile 6.8.3 stray '-' before console.log).
   KS_OSD=/usr/lib/qt6/qml/org/kde/plasma/private/mobileshell/KScreenOSDProvider.qml
@@ -847,7 +871,8 @@ if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
     cat > /run/udev/rules.d/10-oneos-seat.rules <<'UDEVR'
 SUBSYSTEM=="drm", ENV{ID_SEAT}="seat0"
 SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_SEAT}="seat0", IMPORT{builtin}="input_id"
-SUBSYSTEM=="input", ATTRS{name}=="sec_touchscreen", ENV{ID_SEAT}="seat0", ENV{ID_INPUT}="1", ENV{ID_INPUT_TOUCHSCREEN}="1"
+SUBSYSTEM=="input", ATTRS{name}=="sec_touchscreen", ENV{ID_SEAT}="seat0", ENV{ID_INPUT}="1", ENV{ID_INPUT_TOUCHSCREEN}="1", ENV{WL_OUTPUT}="DSI-1"
+SUBSYSTEM=="input", ATTRS{name}=="OneOS DeX Touchpad", ENV{ID_SEAT}="seat0", ENV{ID_INPUT}="1", ENV{ID_INPUT_TOUCHPAD}="1"
 UDEVR
     /usr/lib/systemd/systemd-udevd --daemon > /tmp/udevd.log 2>&1 || true
     udevadm trigger --action=add --subsystem-match=drm --subsystem-match=input 2>/dev/null || true

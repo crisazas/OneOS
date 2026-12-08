@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2023 Plata Hill <plata.hill@kdemail.net>
 // SPDX-FileCopyrightText: 2023 Devin Lin <devin@kde.org>
-// SPDX-FileCopyrightText: 2026 OneOS Linux (per-output independent docked mode)
+// SPDX-FileCopyrightText: 2026 OneOS Linux (isolated nested DeX on DP-1, pure Plasma Mobile on DSI-1)
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 import QtQuick
@@ -10,10 +10,7 @@ import org.kde.plasma.private.mobileshell.shellsettingsplugin as ShellSettings
 Loader {
     id: root
 
-    property int cascadeStep: 0
-    // Track per-window state in JS maps (never assign expando properties onto C++ KWin::Window QObjects!)
     property var watchedMap: ({})
-    property var dockedOutMap: ({})
 
     function winKey(window) {
         if (!window) return "";
@@ -21,6 +18,22 @@ Loader {
             return String(window.internalId);
         }
         return String(window.resourceClass || "") + ":" + String(window.caption || "");
+    }
+
+    function findScreenByPredicate(fn) {
+        const screens = KWinComponents.Workspace.screens;
+        for (let i = 0; i < screens.length; i++) {
+            if (screens[i] && fn(screens[i])) return screens[i];
+        }
+        return null;
+    }
+
+    function isNestedDexWindow(window) {
+        if (!window) return false;
+        const rc = String(window.resourceClass || "").toLowerCase();
+        const rn = String(window.resourceName || "").toLowerCase();
+        const cap = String(window.caption || "");
+        return rc === "kwin_wayland" || rn === "kwin_wayland" || rc.indexOf("kwin") === 0 || cap.indexOf("KWin") >= 0;
     }
 
     function isExternalOutput(window) {
@@ -34,29 +47,6 @@ Loader {
         return ShellSettings.Settings.convergenceModeEnabled || isExternalOutput(window);
     }
 
-    function applyDesktopGeometry(window) {
-        if (!window || window.fullScreen) return;
-        const output = window.output;
-        const desktop = (window.desktops && window.desktops.length > 0)
-            ? window.desktops[0]
-            : KWinComponents.Workspace.currentDesktop;
-        if (!output || !desktop) return;
-        const area = KWinComponents.Workspace.clientArea(KWinComponents.Workspace.MaximizeArea, output, desktop);
-        if (!area || area.width < 200 || area.height < 200) return;
-
-        window.setMaximize(false, false);
-        window.noBorder = false;
-
-        const targetW = Math.max(540, Math.min(1260, Math.round(area.width * 0.76)));
-        const targetH = Math.max(380, Math.min(820, Math.round(area.height * 0.80)));
-        const offset = (root.cascadeStep % 5) * 28;
-        root.cascadeStep = (root.cascadeStep + 1) % 5;
-
-        const x = Math.max(area.x + 12, Math.min(area.x + area.width - targetW - 12, area.x + Math.round((area.width - targetW) / 2) + offset - 40));
-        const y = Math.max(area.y + 12, Math.min(area.y + area.height - targetH - 12, area.y + Math.round((area.height - targetH) / 2) + offset - 30));
-        window.frameGeometry = Qt.rect(x, y, targetW, targetH);
-    }
-
     function run(window, fromOutputChange) {
         if (!window || !window.normalWindow) {
             return;
@@ -64,50 +54,38 @@ Loader {
         if (window.resourceClass === 'xwaylandvideobridge') {
             return;
         }
-        const key = winKey(window);
 
-        // Always keep Touchpad DeX on the phone screen (DSI-1), never on DP-1
-        if (window.caption && window.caption.indexOf("Touchpad DeX") >= 0 && isExternalOutput(window)) {
-            const screens = KWinComponents.Workspace.screens;
-            for (let i = 0; i < screens.length; i++) {
-                if (screens[i] && screens[i].name === "DSI-1") {
-                    const desktop = (window.desktops && window.desktops.length > 0)
-                        ? window.desktops[0]
-                        : KWinComponents.Workspace.currentDesktop;
-                    if (desktop) {
-                        window.noBorder = true;
-                        window.frameGeometry = KWinComponents.Workspace.clientArea(KWinComponents.Workspace.MaximizeArea, screens[i], desktop);
-                        window.setMaximize(true, true);
-                    }
-                    return;
-                }
+        // 1. Nested KDE Plasma Desktop (kwin_wayland DeX): ALWAYS pin fullscreen onto external monitor (DP-1)!
+        if (isNestedDexWindow(window)) {
+            const extOut = findScreenByPredicate(s => s.name && s.name !== "DSI-1");
+            if (extOut) {
+                window.noBorder = true;
+                window.frameGeometry = extOut.geometry;
+                window.fullScreen = true;
+                return;
             }
         }
 
-        if (isDocked(window)) {
-            const outName = (window.output && window.output.name) ? window.output.name : "EXT";
-            window.noBorder = false;
-            const prevOut = key ? root.dockedOutMap[key] : "";
-            if (!prevOut || prevOut !== outName) {
-                if (key) root.dockedOutMap[key] = outName;
-                if (!window.fullScreen) {
-                    const desktop = (window.desktops && window.desktops.length > 0)
-                        ? window.desktops[0]
-                        : KWinComponents.Workspace.currentDesktop;
-                    const area = (window.output && desktop)
-                        ? KWinComponents.Workspace.clientArea(KWinComponents.Workspace.MaximizeArea, window.output, desktop)
-                        : null;
-                    const looksMobileOrMax = (window.frameGeometry.width <= 420) ||
-                        (area && window.frameGeometry.width >= area.width - 8 && window.frameGeometry.height >= area.height - 8);
-                    if (fromOutputChange || looksMobileOrMax || !prevOut) {
-                        applyDesktopGeometry(window);
-                    }
+        // 2. Touchpad DeX: ALWAYS stay on phone screen (DSI-1), never migrate to DP-1!
+        if (window.caption && window.caption.indexOf("Touchpad DeX") >= 0 && isExternalOutput(window)) {
+            const dsiOut = findScreenByPredicate(s => s.name === "DSI-1");
+            if (dsiOut) {
+                const desktop = (window.desktops && window.desktops.length > 0)
+                    ? window.desktops[0]
+                    : KWinComponents.Workspace.currentDesktop;
+                if (desktop) {
+                    window.noBorder = true;
+                    window.frameGeometry = KWinComponents.Workspace.clientArea(KWinComponents.Workspace.MaximizeArea, dsiOut, desktop);
+                    window.setMaximize(true, true);
                 }
+                return;
             }
+        }
+
+        // 3. Any other window: external screen gets desktop borders; DSI-1 stays 100% native Plasma Mobile
+        if (isDocked(window)) {
+            window.noBorder = false;
         } else {
-            if (key && root.dockedOutMap[key]) {
-                delete root.dockedOutMap[key];
-            }
             if (!window.fullScreen) {
                 const output = window.output;
                 const desktop = (window.desktops && window.desktops.length > 0)
@@ -141,12 +119,12 @@ Loader {
             root.run(window, true);
         });
         window.interactiveMoveResizeFinished.connect(() => {
-            if (!root.isDocked(window)) {
+            if (!root.isDocked(window) && !root.isNestedDexWindow(window)) {
                 root.run(window, false);
             }
         });
         window.fullScreenChanged.connect(() => {
-            if (!root.isDocked(window)) {
+            if (!root.isDocked(window) && !root.isNestedDexWindow(window)) {
                 root.run(window, false);
             }
         });
@@ -186,17 +164,16 @@ Loader {
             const key = root.winKey(window);
             if (key) {
                 delete root.watchedMap[key];
-                delete root.dockedOutMap[key];
             }
         }
 
         function onWindowActivated(window) {
             if (window && window.normalWindow) {
                 root.watchWindow(window);
-                if (!root.isDocked(window)) {
+                if (root.isNestedDexWindow(window)) {
                     root.run(window, false);
-                } else {
-                    window.noBorder = false;
+                } else if (!root.isDocked(window)) {
+                    root.run(window, false);
                 }
             }
         }

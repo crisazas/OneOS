@@ -1844,7 +1844,33 @@ static void b64_encode(const uint8_t *in, size_t len, char *out) {
 }
 
 static int g_uinput_fd = -1;
+static int g_tpad_fd = -1;
 static pthread_mutex_t g_uinput_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void uinput_chmod_and_uevent(const char *dev_name) {
+    // Eliminate the Android ueventd 0600 -> 0660 permission race so KWin ALWAYS opens our virtual device!
+    for (int tries = 0; tries < 14; tries++) {
+        usleep(30000);
+        for (int i = 0; i < 32; i++) {
+            char sp[96], nm[128] = "";
+            snprintf(sp, sizeof(sp), "/sys/class/input/event%d/device/name", i);
+            int nfd = open(sp, O_RDONLY | O_CLOEXEC);
+            if (nfd < 0) continue;
+            ssize_t nr = read(nfd, nm, sizeof(nm) - 1);
+            close(nfd);
+            if (nr > 0 && strstr(nm, dev_name)) {
+                char dp[64], up[96];
+                snprintf(dp, sizeof(dp), "/dev/input/event%d", i);
+                snprintf(up, sizeof(up), "/sys/class/input/event%d/uevent", i);
+                chmod(dp, 0666);
+                usleep(20000);
+                write_small_file(up, "add\n");
+                hwlog("dex-pad: '%s' ready at %s (0666 + uevent add)", dev_name, dp);
+                return;
+            }
+        }
+    }
+}
 
 static bool uinput_ensure_open(void) {
     if (g_uinput_fd >= 0) return true;
@@ -1869,41 +1895,96 @@ static bool uinput_ensure_open(void) {
     memset(&us, 0, sizeof(us));
     us.id.bustype = BUS_VIRTUAL;
     us.id.vendor  = 0x18d1;
-    us.id.product = 0x4f50;
+    us.id.product = 0x4f51;
     us.id.version = 1;
-    snprintf(us.name, sizeof(us.name), "OneOS DeX Touchpad");
+    snprintf(us.name, sizeof(us.name), "OneOS DeX Pointer");
     if (ioctl(fd, UI_DEV_SETUP, &us) < 0 || ioctl(fd, UI_DEV_CREATE) < 0) {
-        hwlog("dex-pad: UI_DEV_CREATE failed: %s", strerror(errno));
+        hwlog("dex-pad: UI_DEV_CREATE (pointer) failed: %s", strerror(errno));
         close(fd);
         return false;
     }
     g_uinput_fd = fd;
-    // Eliminate the Android ueventd 0600 -> 0660 permission race so KWin ALWAYS opens our virtual pointer!
-    for (int tries = 0; tries < 12; tries++) {
-        usleep(30000);
-        bool found = false;
-        for (int i = 0; i < 32; i++) {
-            char sp[96], nm[128] = "";
-            snprintf(sp, sizeof(sp), "/sys/class/input/event%d/device/name", i);
-            int nfd = open(sp, O_RDONLY | O_CLOEXEC);
-            if (nfd < 0) continue;
-            ssize_t nr = read(nfd, nm, sizeof(nm) - 1);
-            close(nfd);
-            if (nr > 0 && strstr(nm, "OneOS DeX Touchpad")) {
-                char dp[64], up[96];
-                snprintf(dp, sizeof(dp), "/dev/input/event%d", i);
-                snprintf(up, sizeof(up), "/sys/class/input/event%d/uevent", i);
-                chmod(dp, 0666);
-                usleep(20000);
-                write_small_file(up, "add\n");
-                hwlog("dex-pad: virtual mouse 'OneOS DeX Touchpad' ready at %s (0666 + uevent add)", dp);
-                found = true;
-                break;
-            }
-        }
-        if (found) break;
-    }
+    uinput_chmod_and_uevent("OneOS DeX Pointer");
     return true;
+}
+
+static bool uinput_touchpad_ensure_open(int max_x, int max_y) {
+    if (g_tpad_fd >= 0) return true;
+    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        hwlog("dex-tpad: open(/dev/uinput) failed: %s", strerror(errno));
+        return false;
+    }
+    if (max_x < 100) max_x = 4095;
+    if (max_y < 100) max_y = 4095;
+    // Galaxy S25 active digitizer dimensions: ~65 mm x 142 mm -> accurate units/mm so libinput physics are exact!
+    int res_x = max_x / 65;  if (res_x < 1) res_x = 1;
+    int res_y = max_y / 142; if (res_y < 1) res_y = 1;
+
+    ioctl(fd, UI_SET_EVBIT, EV_KEY);
+    ioctl(fd, UI_SET_KEYBIT, BTN_LEFT);
+    ioctl(fd, UI_SET_KEYBIT, BTN_RIGHT);
+    ioctl(fd, UI_SET_KEYBIT, BTN_MIDDLE);
+    ioctl(fd, UI_SET_KEYBIT, BTN_TOUCH);
+    ioctl(fd, UI_SET_KEYBIT, BTN_TOOL_FINGER);
+    ioctl(fd, UI_SET_KEYBIT, BTN_TOOL_DOUBLETAP);
+    ioctl(fd, UI_SET_KEYBIT, BTN_TOOL_TRIPLETAP);
+    ioctl(fd, UI_SET_KEYBIT, BTN_TOOL_QUADTAP);
+
+    ioctl(fd, UI_SET_EVBIT, EV_ABS);
+    ioctl(fd, UI_SET_ABSBIT, ABS_X);
+    ioctl(fd, UI_SET_ABSBIT, ABS_Y);
+    ioctl(fd, UI_SET_ABSBIT, ABS_MT_SLOT);
+    ioctl(fd, UI_SET_ABSBIT, ABS_MT_TRACKING_ID);
+    ioctl(fd, UI_SET_ABSBIT, ABS_MT_POSITION_X);
+    ioctl(fd, UI_SET_ABSBIT, ABS_MT_POSITION_Y);
+
+    // INPUT_PROP_POINTER (NOT DIRECT!) + BUTTONPAD tells libinput this is a real multitouch laptop touchpad!
+    ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_POINTER);
+    ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_BUTTONPAD);
+
+    struct uinput_abs_setup abs_cfg;
+    memset(&abs_cfg, 0, sizeof(abs_cfg));
+    abs_cfg.code = ABS_X; abs_cfg.absinfo.minimum = 0; abs_cfg.absinfo.maximum = max_x; abs_cfg.absinfo.resolution = res_x;
+    ioctl(fd, UI_ABS_SETUP, &abs_cfg);
+    abs_cfg.code = ABS_Y; abs_cfg.absinfo.minimum = 0; abs_cfg.absinfo.maximum = max_y; abs_cfg.absinfo.resolution = res_y;
+    ioctl(fd, UI_ABS_SETUP, &abs_cfg);
+    abs_cfg.code = ABS_MT_SLOT; abs_cfg.absinfo.minimum = 0; abs_cfg.absinfo.maximum = 9; abs_cfg.absinfo.resolution = 0;
+    ioctl(fd, UI_ABS_SETUP, &abs_cfg);
+    abs_cfg.code = ABS_MT_TRACKING_ID; abs_cfg.absinfo.minimum = 0; abs_cfg.absinfo.maximum = 65535; abs_cfg.absinfo.resolution = 0;
+    ioctl(fd, UI_ABS_SETUP, &abs_cfg);
+    abs_cfg.code = ABS_MT_POSITION_X; abs_cfg.absinfo.minimum = 0; abs_cfg.absinfo.maximum = max_x; abs_cfg.absinfo.resolution = res_x;
+    ioctl(fd, UI_ABS_SETUP, &abs_cfg);
+    abs_cfg.code = ABS_MT_POSITION_Y; abs_cfg.absinfo.minimum = 0; abs_cfg.absinfo.maximum = max_y; abs_cfg.absinfo.resolution = res_y;
+    ioctl(fd, UI_ABS_SETUP, &abs_cfg);
+
+    struct uinput_setup us;
+    memset(&us, 0, sizeof(us));
+    us.id.bustype = BUS_VIRTUAL;
+    us.id.vendor  = 0x18d1;
+    us.id.product = 0x4f50;
+    us.id.version = 1;
+    snprintf(us.name, sizeof(us.name), "OneOS DeX Touchpad");
+    if (ioctl(fd, UI_DEV_SETUP, &us) < 0 || ioctl(fd, UI_DEV_CREATE) < 0) {
+        hwlog("dex-tpad: UI_DEV_CREATE (touchpad) failed: %s", strerror(errno));
+        close(fd);
+        return false;
+    }
+    g_tpad_fd = fd;
+    uinput_chmod_and_uevent("OneOS DeX Touchpad");
+    // Apply KWin libinput touchpad defaults (tap-to-click, tap-and-drag, 2-finger smooth scroll)
+    spawn_user_bg("/usr/local/bin/oneos-display-ctl", "configure-input");
+    return true;
+}
+
+static void tpad_emit(uint16_t type, uint16_t code, int32_t val) {
+    if (g_tpad_fd < 0) return;
+    struct input_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = type;
+    ev.code = code;
+    ev.value = val;
+    (void)write(g_tpad_fd, &ev, sizeof(ev));
 }
 
 static void uinput_emit(uint16_t type, uint16_t code, int32_t val) {
@@ -2188,53 +2269,32 @@ static void *dex_raw_trackpad_thread(void *arg) {
         atomic_store(&g_dex_grab_active, true);
         hwlog("dex-raw: grabbed sec_touchscreen (%dx%d) — KWin cursor stays 100%% visible!", max_x, max_y);
 
-        // Immediately jump pointer onto DP-1 so cursor is visible right away
+        // Ensure native libinput uinput multitouch touchpad exists (exact sec_touchscreen bounds)
+        // and immediately jump pointer onto DP-1 so cursor is visible right away
         pthread_mutex_lock(&g_uinput_mu);
+        uinput_touchpad_ensure_open(max_x, max_y);
         if (uinput_ensure_open()) {
             uinput_jump_external(read_dp_side_dir());
-            // Tiny nudge guarantees KWin unhides pointer even if already on DP-1
             uinput_emit(EV_REL, REL_X, 2);
             uinput_emit(EV_SYN, SYN_REPORT, 0);
         }
         pthread_mutex_unlock(&g_uinput_mu);
 
-        // Multitouch Protocol B state (up to 10 slots)
-        struct { bool active; int x, y; } sl[10];
+        // 1:1 Multitouch Protocol B pass-through to KWin's native libinput touchpad driver!
+        // ZERO custom gesture math: libinput natively handles acceleration, tap-to-click,
+        // double-tap-and-drag, 2-finger smooth scrolling, 2-finger right-click, 3-finger middle-click!
+        struct { bool active; int tid; int x, y; } sl[10], prev[10];
         memset(sl, 0, sizeof(sl));
+        memset(prev, 0, sizeof(prev));
+        for (int k = 0; k < 10; k++) { sl[k].tid = -1; prev[k].tid = -1; }
         int cur_slot = 0;
-        int primary = -1;
-        int last_x = 0, last_y = 0, start_x = 0, start_y = 0;
-        double frac_x = 0.0, frac_y = 0.0, scr_y = 0.0, scr_x = 0.0;
-        uint64_t press_ms = 0;
-        int max_pts = 0;
-        bool moved = false, tap_drag = false;
-        // Native libinput-style tap-and-drag:
-        // Tap #1 waits up to 195ms before emitting single click; if Tap #2 lands within 195ms near Tap #1,
-        // BTN_LEFT is held down immediately (drag without lifting, ZERO accidental double-click!).
-        bool pending_tap = false;
-        uint64_t pending_tap_deadline = 0;
-        int pending_tap_x = 0, pending_tap_y = 0;
+        int prev_cnt = 0;
         int held_zone_btn = 0; // 1=left, 2=right, 9=exit zone
-
-        // Scale raw coordinates (0..4095) into logical trackpad units (~360x780)
-        double sx_scale = 360.0 / (double)max_x;
-        double sy_scale = 780.0 / (double)max_y;
-        int bar_y = (max_y * 90) / 100; // bottom 10% = [Izq. | Salir Touchpad | Der.]
+        int bar_y = (max_y * 90) / 100; // bottom 10% = [Izq. | Salir | Der.]
 
         while (!g_stop && atomic_load(&g_dex_grab_want)) {
-            int pto = pending_tap ? 15 : 50;
             struct pollfd pf = { .fd = tfd, .events = POLLIN };
-            int pr = poll(&pf, 1, pto);
-            if (pending_tap && now_ms_mono() >= pending_tap_deadline) {
-                pending_tap = false;
-                pthread_mutex_lock(&g_uinput_mu);
-                uinput_emit(EV_KEY, BTN_LEFT, 1);
-                uinput_emit(EV_SYN, SYN_REPORT, 0);
-                usleep(10000);
-                uinput_emit(EV_KEY, BTN_LEFT, 0);
-                uinput_emit(EV_SYN, SYN_REPORT, 0);
-                pthread_mutex_unlock(&g_uinput_mu);
-            }
+            int pr = poll(&pf, 1, 50);
             if (pr <= 0) continue;
             struct input_event evs[64];
             ssize_t r = read(tfd, evs, sizeof(evs));
@@ -2246,6 +2306,7 @@ static void *dex_raw_trackpad_thread(void *arg) {
                     if (e->code == ABS_MT_SLOT) {
                         if (e->value >= 0 && e->value < 10) cur_slot = e->value;
                     } else if (e->code == ABS_MT_TRACKING_ID) {
+                        sl[cur_slot].tid = e->value;
                         sl[cur_slot].active = (e->value >= 0);
                     } else if (e->code == ABS_MT_POSITION_X) {
                         sl[cur_slot].x = e->value;
@@ -2257,183 +2318,97 @@ static void *dex_raw_trackpad_thread(void *arg) {
                     for (int k = 0; k < 10; k++) {
                         if (sl[k].active) { cnt++; if (first_s < 0) first_s = k; }
                     }
-                    uint64_t now = now_ms_mono();
 
-                    if (cnt == 0) {
-                        // All fingers lifted
-                        if (held_zone_btn == 1 || held_zone_btn == 2) {
-                            uint16_t code = (held_zone_btn == 2) ? BTN_RIGHT : BTN_LEFT;
+                    // Bottom 10% zone [Clic Izq. | Salir | Clic Der.] when starting fresh touch
+                    if (prev_cnt == 0 && cnt == 1 && sl[first_s].y > bar_y) {
+                        if (sl[first_s].x < max_x / 3) {
+                            held_zone_btn = 1;
                             pthread_mutex_lock(&g_uinput_mu);
-                            uinput_emit(EV_KEY, code, 0);
-                            uinput_emit(EV_SYN, SYN_REPORT, 0);
+                            tpad_emit(EV_KEY, BTN_LEFT, 1);
+                            tpad_emit(EV_SYN, SYN_REPORT, 0);
                             pthread_mutex_unlock(&g_uinput_mu);
-                        } else if (held_zone_btn == 9) {
-                            // Bottom-center zone tapped -> EXIT trackpad grab cleanly!
-                            atomic_store(&g_dex_grab_want, false);
-                            write_small_file("/run/x400-hw/dex_grab", "0\n");
-                        } else if (tap_drag) {
-                            tap_drag = false;
+                        } else if (sl[first_s].x > (max_x * 2) / 3) {
+                            held_zone_btn = 2;
                             pthread_mutex_lock(&g_uinput_mu);
-                            uinput_emit(EV_KEY, BTN_LEFT, 0);
-                            uinput_emit(EV_SYN, SYN_REPORT, 0);
-                            if (!moved && (now - press_ms) < 230) {
-                                // Quick second tap without dragging -> complete genuine double-click!
-                                usleep(12000);
-                                uinput_emit(EV_KEY, BTN_LEFT, 1);
-                                uinput_emit(EV_SYN, SYN_REPORT, 0);
-                                usleep(10000);
-                                uinput_emit(EV_KEY, BTN_LEFT, 0);
-                                uinput_emit(EV_SYN, SYN_REPORT, 0);
-                            }
+                            tpad_emit(EV_KEY, BTN_RIGHT, 1);
+                            tpad_emit(EV_SYN, SYN_REPORT, 0);
                             pthread_mutex_unlock(&g_uinput_mu);
-                        } else if (primary >= 0 && !moved && (now - press_ms) < 250) {
-                            if (max_pts == 1) {
-                                // Defer single-click 195ms so double-tap-and-drag holds BTN_LEFT seamlessly
-                                pending_tap = true;
-                                pending_tap_deadline = now + 195;
-                                pending_tap_x = start_x;
-                                pending_tap_y = start_y;
-                            } else {
-                                uint16_t code = (max_pts >= 3) ? BTN_MIDDLE : BTN_RIGHT;
-                                pthread_mutex_lock(&g_uinput_mu);
-                                uinput_emit(EV_KEY, code, 1);
-                                uinput_emit(EV_SYN, SYN_REPORT, 0);
-                                usleep(10000);
-                                uinput_emit(EV_KEY, code, 0);
-                                uinput_emit(EV_SYN, SYN_REPORT, 0);
-                                pthread_mutex_unlock(&g_uinput_mu);
-                            }
+                        } else {
+                            held_zone_btn = 9;
                         }
-                        held_zone_btn = 0;
-                        primary = -1;
-                        max_pts = 0;
-                        moved = false;
+                        prev_cnt = cnt;
+                        continue;
+                    }
+                    if (held_zone_btn) {
+                        if (cnt == 0) {
+                            if (held_zone_btn == 1 || held_zone_btn == 2) {
+                                uint16_t code = (held_zone_btn == 2) ? BTN_RIGHT : BTN_LEFT;
+                                pthread_mutex_lock(&g_uinput_mu);
+                                tpad_emit(EV_KEY, code, 0);
+                                tpad_emit(EV_SYN, SYN_REPORT, 0);
+                                pthread_mutex_unlock(&g_uinput_mu);
+                            } else if (held_zone_btn == 9) {
+                                atomic_store(&g_dex_grab_want, false);
+                                write_small_file("/run/x400-hw/dex_grab", "0\n");
+                            }
+                            held_zone_btn = 0;
+                        }
+                        prev_cnt = cnt;
                         continue;
                     }
 
-                    if (primary < 0) {
-                        primary = first_s;
-                        last_x = start_x = sl[primary].x;
-                        last_y = start_y = sl[primary].y;
-                        press_ms = now;
-                        max_pts = cnt;
-                        moved = false;
-                        frac_x = frac_y = scr_x = scr_y = 0.0;
-
-                        // Check bottom 10% tactile button bar [Izq. | Salir Touchpad | Der.]
-                        if (cnt == 1 && start_y > bar_y) {
-                            if (pending_tap) {
-                                pending_tap = false;
-                                pthread_mutex_lock(&g_uinput_mu);
-                                uinput_emit(EV_KEY, BTN_LEFT, 1); uinput_emit(EV_SYN, SYN_REPORT, 0);
-                                usleep(10000);
-                                uinput_emit(EV_KEY, BTN_LEFT, 0); uinput_emit(EV_SYN, SYN_REPORT, 0);
-                                pthread_mutex_unlock(&g_uinput_mu);
-                            }
-                            if (start_x < max_x / 3) {
-                                held_zone_btn = 1;
-                                pthread_mutex_lock(&g_uinput_mu);
-                                uinput_emit(EV_KEY, BTN_LEFT, 1);
-                                uinput_emit(EV_SYN, SYN_REPORT, 0);
-                                pthread_mutex_unlock(&g_uinput_mu);
-                            } else if (start_x > (max_x * 2) / 3) {
-                                held_zone_btn = 2;
-                                pthread_mutex_lock(&g_uinput_mu);
-                                uinput_emit(EV_KEY, BTN_RIGHT, 1);
-                                uinput_emit(EV_SYN, SYN_REPORT, 0);
-                                pthread_mutex_unlock(&g_uinput_mu);
-                            } else {
-                                held_zone_btn = 9; // Exit grab on release!
-                            }
-                            continue;
+                    // Forward exact MT Protocol B state + single-touch + BTN_TOOL_* to libinput touchpad!
+                    pthread_mutex_lock(&g_uinput_mu);
+                    for (int k = 0; k < 10; k++) {
+                        bool ch_tid = (sl[k].tid != prev[k].tid);
+                        bool ch_x = sl[k].active && (ch_tid || sl[k].x != prev[k].x);
+                        bool ch_y = sl[k].active && (ch_tid || sl[k].y != prev[k].y);
+                        if (ch_tid || ch_x || ch_y) {
+                            tpad_emit(EV_ABS, ABS_MT_SLOT, k);
+                            if (ch_tid) tpad_emit(EV_ABS, ABS_MT_TRACKING_ID, sl[k].tid);
+                            if (ch_x)   tpad_emit(EV_ABS, ABS_MT_POSITION_X, sl[k].x);
+                            if (ch_y)   tpad_emit(EV_ABS, ABS_MT_POSITION_Y, sl[k].y);
                         }
-
-                        // Native trackpad double-tap-and-drag: second touch within 195ms near tap #1
-                        if (pending_tap) {
-                            pending_tap = false;
-                            if (cnt == 1 && now <= pending_tap_deadline + 30 &&
-                                abs(start_x - pending_tap_x) <= 450 && abs(start_y - pending_tap_y) <= 450) {
-                                tap_drag = true;
-                                pthread_mutex_lock(&g_uinput_mu);
-                                uinput_emit(EV_KEY, BTN_LEFT, 1);
-                                uinput_emit(EV_SYN, SYN_REPORT, 0);
-                                pthread_mutex_unlock(&g_uinput_mu);
-                            } else {
-                                // Flush tap #1 click immediately before starting an unrelated gesture
-                                pthread_mutex_lock(&g_uinput_mu);
-                                uinput_emit(EV_KEY, BTN_LEFT, 1); uinput_emit(EV_SYN, SYN_REPORT, 0);
-                                usleep(10000);
-                                uinput_emit(EV_KEY, BTN_LEFT, 0); uinput_emit(EV_SYN, SYN_REPORT, 0);
-                                pthread_mutex_unlock(&g_uinput_mu);
-                            }
-                        }
-                        continue;
+                        prev[k] = sl[k];
                     }
-
-                    if (held_zone_btn) continue;
-
-                    if (!sl[primary].active) {
-                        primary = first_s;
-                        last_x = sl[primary].x;
-                        last_y = sl[primary].y;
-                        continue;
+                    if (first_s >= 0) {
+                        tpad_emit(EV_ABS, ABS_X, sl[first_s].x);
+                        tpad_emit(EV_ABS, ABS_Y, sl[first_s].y);
                     }
-                    if (cnt > max_pts) max_pts = cnt;
-
-                    int rdx = sl[primary].x - last_x;
-                    int rdy = sl[primary].y - last_y;
-                    last_x = sl[primary].x;
-                    last_y = sl[primary].y;
-                    if (rdx == 0 && rdy == 0) continue;
-
-                    double dx = (double)rdx * sx_scale;
-                    double dy = (double)rdy * sy_scale;
-                    if (fabs((sl[primary].x - start_x) * sx_scale) > 5.0 ||
-                        fabs((sl[primary].y - start_y) * sy_scale) > 5.0)
-                        moved = true;
-
-                    if (cnt >= 2) {
-                        scr_y += dy;
-                        scr_x += dx;
-                        int wy = 0, wx = 0;
-                        if (fabs(scr_y) >= 16.0) { wy = (int)(scr_y / 16.0); scr_y -= wy * 16.0; }
-                        if (fabs(scr_x) >= 22.0) { wx = (int)(scr_x / 22.0); scr_x -= wx * 22.0; }
-                        if (wy || wx) {
-                            pthread_mutex_lock(&g_uinput_mu);
-                            if (wy) uinput_emit(EV_REL, REL_WHEEL, wy);
-                            if (wx) uinput_emit(EV_REL, REL_HWHEEL, -wx);
-                            uinput_emit(EV_SYN, SYN_REPORT, 0);
-                            pthread_mutex_unlock(&g_uinput_mu);
-                        }
-                    } else {
-                        double spd = hypot(dx, dy);
-                        double gain = g_dex_sens * (1.0 + fmin(spd / 18.0, 1.8));
-                        frac_x += dx * gain;
-                        frac_y += dy * gain;
-                        int ix = (int)frac_x;
-                        int iy = (int)frac_y;
-                        frac_x -= ix;
-                        frac_y -= iy;
-                        if (ix || iy) {
-                            pthread_mutex_lock(&g_uinput_mu);
-                            if (ix) uinput_emit(EV_REL, REL_X, ix);
-                            if (iy) uinput_emit(EV_REL, REL_Y, iy);
-                            uinput_emit(EV_SYN, SYN_REPORT, 0);
-                            pthread_mutex_unlock(&g_uinput_mu);
-                        }
-                    }
+                    if ((cnt > 0) != (prev_cnt > 0))
+                        tpad_emit(EV_KEY, BTN_TOUCH, cnt > 0 ? 1 : 0);
+                    if ((cnt == 1) != (prev_cnt == 1))
+                        tpad_emit(EV_KEY, BTN_TOOL_FINGER, cnt == 1 ? 1 : 0);
+                    if ((cnt == 2) != (prev_cnt == 2))
+                        tpad_emit(EV_KEY, BTN_TOOL_DOUBLETAP, cnt == 2 ? 1 : 0);
+                    if ((cnt == 3) != (prev_cnt == 3))
+                        tpad_emit(EV_KEY, BTN_TOOL_TRIPLETAP, cnt == 3 ? 1 : 0);
+                    if ((cnt >= 4) != (prev_cnt >= 4))
+                        tpad_emit(EV_KEY, BTN_TOOL_QUADTAP, cnt >= 4 ? 1 : 0);
+                    tpad_emit(EV_SYN, SYN_REPORT, 0);
+                    pthread_mutex_unlock(&g_uinput_mu);
+                    prev_cnt = cnt;
                 }
             }
         }
 
-        // Clean release of any held buttons + EVIOCGRAB
-        if (tap_drag || held_zone_btn == 1 || held_zone_btn == 2) {
-            pthread_mutex_lock(&g_uinput_mu);
-            uinput_emit(EV_KEY, BTN_LEFT, 0);
-            uinput_emit(EV_KEY, BTN_RIGHT, 0);
-            uinput_emit(EV_SYN, SYN_REPORT, 0);
-            pthread_mutex_unlock(&g_uinput_mu);
+        // Cleanly release any active slots & buttons on the virtual libinput touchpad
+        pthread_mutex_lock(&g_uinput_mu);
+        for (int k = 0; k < 10; k++) {
+            if (prev[k].active) {
+                tpad_emit(EV_ABS, ABS_MT_SLOT, k);
+                tpad_emit(EV_ABS, ABS_MT_TRACKING_ID, -1);
+            }
         }
+        tpad_emit(EV_KEY, BTN_TOUCH, 0);
+        tpad_emit(EV_KEY, BTN_TOOL_FINGER, 0);
+        tpad_emit(EV_KEY, BTN_TOOL_DOUBLETAP, 0);
+        tpad_emit(EV_KEY, BTN_TOOL_TRIPLETAP, 0);
+        tpad_emit(EV_KEY, BTN_TOOL_QUADTAP, 0);
+        tpad_emit(EV_KEY, BTN_LEFT, 0);
+        tpad_emit(EV_KEY, BTN_RIGHT, 0);
+        tpad_emit(EV_SYN, SYN_REPORT, 0);
+        pthread_mutex_unlock(&g_uinput_mu);
         ioctl(tfd, EVIOCGRAB, 0);
         close(tfd);
         atomic_store(&g_dex_grab_active, false);
@@ -2471,9 +2446,15 @@ static void *dex_pad_thread(void *arg) {
         return NULL;
     }
     hwlog("dex-pad: WebSocket touchpad bridge listening on ws://127.0.0.1:47471");
-    // Pre-create OneOS DeX Touchpad right at startup (0666 + uevent add) so KWin ALWAYS has it open!
+    // Pre-create OneOS DeX Pointer + native libinput OneOS DeX Touchpad right at startup (0666 + uevent add)!
     pthread_mutex_lock(&g_uinput_mu);
     uinput_ensure_open();
+    {
+        int mx = 4095, my = 4095;
+        int tfd = open_sec_touchscreen(&mx, &my);
+        if (tfd >= 0) close(tfd);
+        uinput_touchpad_ensure_open(mx, my);
+    }
     pthread_mutex_unlock(&g_uinput_mu);
     while (!g_stop) {
         struct pollfd pf = { .fd = ls, .events = POLLIN };
@@ -2489,6 +2470,11 @@ static void *dex_pad_thread(void *arg) {
     }
     close(ls);
     pthread_mutex_lock(&g_uinput_mu);
+    if (g_tpad_fd >= 0) {
+        ioctl(g_tpad_fd, UI_DEV_DESTROY);
+        close(g_tpad_fd);
+        g_tpad_fd = -1;
+    }
     if (g_uinput_fd >= 0) {
         ioctl(g_uinput_fd, UI_DEV_DESTROY);
         close(g_uinput_fd);

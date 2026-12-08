@@ -26,6 +26,7 @@ xorg-xwayland
 kwin
 plasma-workspace
 plasma-mobile
+plasma-desktop
 plasma-settings
 powerdevil
 bluedevil
