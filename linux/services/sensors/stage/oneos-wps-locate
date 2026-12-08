@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""OneOS Linux: Precision Wi-Fi Positioning (Apple WPS) with IP fallback.
+Scans nearby Wi-Fi BSSIDs via NetworkManager (nmcli), queries gs-loc.apple.com
+for AP coordinates, computes an RSSI-weighted median-filtered centroid (~15-30m
+indoors), and prints a single JSON line:
+  {"ok":true,"lat":...,"lon":...,"acc":...,"source":"Wi-Fi"}
+"""
+
+import json
+import math
+import statistics
+import struct
+import subprocess
+import sys
+import urllib.request
+
+
+def varint(n: int) -> bytes:
+    out = bytearray()
+    while n > 0x7F:
+        out.append((n & 0x7F) | 0x80)
+        n >>= 7
+    out.append(n)
+    return bytes(out)
+
+
+def pb_bytes(field: int, data: bytes) -> bytes:
+    return varint((field << 3) | 2) + varint(len(data)) + data
+
+
+def pb_varint(field: int, val: int) -> bytes:
+    return varint((field << 3) | 0) + varint(val)
+
+
+def read_varint(buf: bytes, i: int):
+    shift = 0
+    val = 0
+    while i < len(buf):
+        b = buf[i]
+        i += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            break
+        shift += 7
+    return val, i
+
+
+def parse_pb(buf: bytes):
+    i = 0
+    fields = []
+    n = len(buf)
+    while i < n:
+        tag, i = read_varint(buf, i)
+        fn, wt = tag >> 3, tag & 7
+        if wt == 0:
+            v, i = read_varint(buf, i)
+            fields.append((fn, v))
+        elif wt == 2:
+            ln, i = read_varint(buf, i)
+            fields.append((fn, buf[i : i + ln]))
+            i += ln
+        elif wt == 1:
+            fields.append((fn, buf[i : i + 8]))
+            i += 8
+        elif wt == 5:
+            fields.append((fn, buf[i : i + 4]))
+            i += 4
+        else:
+            break
+    return fields
+
+
+def scan_wifi_aps():
+    try:
+        out = subprocess.check_output(
+            ["nmcli", "-t", "-f", "BSSID,SIGNAL", "dev", "wifi", "list", "--rescan", "no"],
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        ).decode("utf-8", errors="ignore")
+    except Exception:
+        return {}
+    aps = {}
+    for line in out.splitlines():
+        parts = line.replace("\\:", "_").split(":")
+        if len(parts) >= 2:
+            mac = parts[0].replace("_", ":").strip().lower()
+            if len(mac) == 17 and mac.count(":") == 5:
+                try:
+                    sig = max(1, min(100, int(parts[1])))
+                except ValueError:
+                    sig = 50
+                if mac not in aps or sig > aps[mac]:
+                    aps[mac] = sig
+    return aps
+
+
+def norm_mac(mac: str) -> str:
+    return ":".join(p.zfill(2) for p in mac.lower().split(":"))
+
+
+def query_apple_wps(aps: dict):
+    if not aps:
+        return None
+    # Query strongest 12 visible BSSIDs
+    ranked = sorted(aps.items(), key=lambda kv: kv[1], reverse=True)[:12]
+    body = b""
+    for mac, _ in ranked:
+        body += pb_bytes(2, pb_bytes(1, mac.encode("ascii")))
+    body += pb_varint(3, 0) + pb_varint(4, 100)
+
+    hdr = (
+        b"\x00\x01\x00\x05en_US\x00\x13com.apple.locationd\x00\x0a8.1.12B411"
+        b"\x00\x00\x00\x01\x00\x00"
+        + struct.pack(">H", len(body))
+    )
+    req = urllib.request.Request(
+        "https://gs-loc.apple.com/clls/wloc",
+        data=hdr + body,
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": "locationd/1753.17 CFNetwork/889.9 Darwin/17.2.0",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=5) as r:
+        resp = r.read()
+    if len(resp) <= 10:
+        return None
+
+    direct = []
+    nearby = []
+    for fn, val in parse_pb(resp[10:]):
+        if fn != 2 or not isinstance(val, bytes):
+            continue
+        mac = ""
+        lat = lon = acc = None
+        for f2, v2 in parse_pb(val):
+            if f2 == 1:
+                mac = norm_mac(v2.decode("ascii", errors="ignore"))
+            elif f2 == 2 and isinstance(v2, bytes):
+                for f3, v3 in parse_pb(v2):
+                    if f3 == 1:
+                        if v3 >= (1 << 63):
+                            v3 -= 1 << 64
+                        lat = v3 * 1e-8
+                    elif f3 == 2:
+                        if v3 >= (1 << 63):
+                            v3 -= 1 << 64
+                        lon = v3 * 1e-8
+                    elif f3 == 3:
+                        acc = float(v3)
+        if lat is None or lon is None or abs(lat) > 90.0 or abs(lon) > 180.0 or lat == -180.0:
+            continue
+        if acc is None or acc <= 0 or acc > 500:
+            acc = 35.0
+        if mac in aps:
+            # Weight quadratically by signal strength (1..100) / accuracy
+            sig = aps[mac]
+            w = ((sig / 20.0) ** 2) / max(10.0, acc)
+            direct.append((lat, lon, acc, w))
+        else:
+            nearby.append((lat, lon, acc, 1.0 / max(20.0, acc)))
+
+    pts = direct if direct else nearby
+    if not pts:
+        return None
+
+    med_lat = statistics.median(p[0] for p in pts)
+    med_lon = statistics.median(p[1] for p in pts)
+    cos_lat = max(0.1, math.cos(math.radians(med_lat)))
+
+    # Reject outliers > 250 m from median
+    inliers = []
+    for lat, lon, acc, w in pts:
+        dy = (lat - med_lat) * 111320.0
+        dx = (lon - med_lon) * 111320.0 * cos_lat
+        if math.hypot(dx, dy) <= 250.0:
+            inliers.append((lat, lon, acc, w))
+    if not inliers:
+        inliers = pts
+
+    tw = sum(p[3] for p in inliers)
+    lat = sum(p[0] * p[3] for p in inliers) / tw
+    lon = sum(p[1] * p[3] for p in inliers) / tw
+    acc = min(p[2] for p in inliers) if direct else max(35.0, min(p[2] for p in inliers))
+    return {"ok": True, "lat": round(lat, 7), "lon": round(lon, 7), "acc": round(acc, 1), "source": "Wi-Fi"}
+
+
+def query_ip_fallback():
+    req = urllib.request.Request(
+        "http://ip-api.com/json/?fields=status,lat,lon",
+        headers={"User-Agent": "OneOS-Linux/1.0"},
+    )
+    with urllib.request.urlopen(req, timeout=4) as r:
+        j = json.loads(r.read().decode("utf-8", errors="ignore"))
+    if j.get("status") == "success" and "lat" in j and "lon" in j:
+        return {"ok": True, "lat": j["lat"], "lon": j["lon"], "acc": 3000.0, "source": "IP"}
+    return None
+
+
+def main():
+    try:
+        res = query_apple_wps(scan_wifi_aps())
+        if res:
+            print(json.dumps(res, separators=(",", ":")))
+            return 0
+    except Exception:
+        pass
+    try:
+        res = query_ip_fallback()
+        if res:
+            print(json.dumps(res, separators=(",", ":")))
+            return 0
+    except Exception:
+        pass
+    print('{"ok":false}')
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

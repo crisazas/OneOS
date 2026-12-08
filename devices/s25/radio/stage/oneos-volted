@@ -1,0 +1,1459 @@
+#!/usr/bin/env python3
+"""OneOS Linux: Native 3GPP VoLTE / IMS daemon (oneos-volted).
+
+Connects to Android host oneos_ril (/run/x400-radio/ril.sock) for:
+  - Dedicated IMS PDN (IRadioData setupDataCall apn="ims", type=IMS) -> IPv6 + P-CSCF
+  - Hardware eSIM/SIM ISIM-AKA auth (IRadioSim requestIccSimAuthentication)
+
+Establishes kernel IPsec ESP transport-mode SAs (ip xfrm) with the carrier P-CSCF,
+maintains SIP REGISTER (RFC 3261 + 3GPP TS 24.229), handles outgoing & incoming
+VoLTE voice calls (INVITE / 183 / PRACK / 180 / 200 OK / ACK / BYE / CANCEL),
+and bridges full-duplex AMR-NB / PCMU / PCMA RTP audio directly to PipeWire (pw-cat).
+
+Exposes a JSON-lines Unix socket (/run/x400-radio/volte.sock) consumed by oneos-mm
+so GNOME Calls places and receives native VoLTE calls transparently.
+"""
+
+import argparse
+import base64
+import ctypes
+import hashlib
+import json
+import os
+import random
+import re
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+# AMR-NB speech frame bit counts per Frame Type (3GPP TS 26.101 Table 2)
+AMR_NB_BITS = {
+    0: 95,   # 4.75 kbps
+    1: 103,  # 5.15 kbps
+    2: 118,  # 5.90 kbps
+    3: 134,  # 6.70 kbps
+    4: 148,  # 7.40 kbps
+    5: 159,  # 7.95 kbps
+    6: 204,  # 10.2 kbps
+    7: 244,  # 12.2 kbps
+    8: 39,   # SID
+}
+
+# G.711 mu-law / A-law lookup tables (pure Python, zero deps)
+_ULAW_DEC = [0] * 256
+_ALAW_DEC = [0] * 256
+for _i in range(256):
+    _u = (~_i) & 0xFF
+    _t = (((_u & 0x0F) << 3) + 0x84) << ((_u & 0x70) >> 4)
+    _ULAW_DEC[_i] = (0x84 - _t) if (_u & 0x80) else (_t - 0x84)
+    _a = _i ^ 0x55
+    _t = (_a & 0x0F) << 4
+    _seg = (_a & 0x70) >> 4
+    if _seg == 0:
+        _t += 8
+    elif _seg == 1:
+        _t += 0x108
+    else:
+        _t = (_t + 0x108) << (_seg - 1)
+    _ALAW_DEC[_i] = _t if (_a & 0x80) else -_t
+
+
+def _lin2ulaw(s: int) -> int:
+    sign = 0x80 if s < 0 else 0
+    if s < 0:
+        s = -s
+    if s > 32635:
+        s = 32635
+    s += 0x84
+    exp = 7
+    mask = 0x4000
+    while exp > 0 and not (s & mask):
+        exp -= 1
+        mask >>= 1
+    mant = (s >> (exp + 3)) & 0x0F
+    return (~(sign | (exp << 4) | mant)) & 0xFF
+
+
+def _lin2alaw(s: int) -> int:
+    sign = 0x00 if s < 0 else 0x80
+    if s < 0:
+        s = -s - 1
+    if s > 32767:
+        s = 32767
+    if s >= 256:
+        exp = 7
+        mask = 0x4000
+        while exp > 1 and not (s & mask):
+            exp -= 1
+            mask >>= 1
+        mant = (s >> (exp + 3)) & 0x0F
+        val = (exp << 4) | mant
+    else:
+        val = s >> 4
+    return (sign | val) ^ 0x55
+
+
+def vlog(msg: str):
+    ts = time.strftime("%H:%M:%S")
+    sys.stderr.write(f"{ts} oneos-volted: {msg}\n")
+    sys.stderr.flush()
+
+
+def run_cmd(cmd: str) -> bool:
+    p = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if p.returncode != 0 and p.stderr.strip():
+        vlog(f"cmd warn ({cmd}): {p.stderr.strip()}")
+    return p.returncode == 0
+
+
+def parse_sip(raw: str):
+    sep = "\r\n\r\n"
+    if sep in raw:
+        head, body = raw.split(sep, 1)
+    else:
+        head, body = raw, ""
+    lines = head.split("\r\n")
+    first = lines[0] if lines else ""
+    hdrs = {}
+    for ln in lines[1:]:
+        if ":" in ln:
+            k, v = ln.split(":", 1)
+            kl = k.strip().lower()
+            # Map compact SIP header forms (RFC 3261 §7.3.3)
+            compact = {"v": "via", "f": "from", "t": "to", "i": "call-id", "m": "contact", "c": "content-type", "l": "content-length"}
+            kl = compact.get(kl, kl)
+            hdrs.setdefault(kl, []).append(v.strip())
+    return first, hdrs, body
+
+
+def parse_params(val: str) -> dict:
+    out = {}
+    for m in re.finditer(r'([a-zA-Z0-9_-]+)=("([^"]*)"|([^,\s;]+))', val):
+        k = m.group(1).lower()
+        v = m.group(3) if m.group(3) is not None else m.group(4)
+        out[k] = v
+    return out
+
+
+def extract_tag(val: str) -> str:
+    m = re.search(r";\s*tag=([^;\s,]+)", val, re.IGNORECASE)
+    return m.group(1) if m else ""
+
+
+def extract_uri(val: str) -> str:
+    m = re.search(r"<([^>]+)>", val)
+    return m.group(1) if m else val.split(";")[0].strip()
+
+
+def extract_number(val: str) -> str:
+    uri = extract_uri(val)
+    m = re.search(r"(?:tel:|sip:)([+\d*#]+)", uri)
+    return m.group(1) if m else uri
+
+
+def md5hex(b: bytes) -> str:
+    return hashlib.md5(b).hexdigest()
+
+
+def digest_response(username, realm, res_bytes, method, uri, nonce, qop=None, nc="00000001", cnonce="deadbeef"):
+    ha1 = md5hex(f"{username}:{realm}:".encode() + res_bytes)
+    ha2 = md5hex(f"{method}:{uri}".encode())
+    if qop:
+        return md5hex(f"{ha1}:{nonce}:{nc}:{cnonce}:{qop}:{ha2}".encode())
+    return md5hex(f"{ha1}:{nonce}:{ha2}".encode())
+
+
+# ---- AMR-NB RTP Codec + PipeWire full-duplex media engine ----
+
+class AmrNbCodec:
+    def __init__(self):
+        self.lib = None
+        self.enc = None
+        self.dec = None
+        try:
+            lib = ctypes.CDLL("libopencore-amrnb.so.0")
+            lib.Encoder_Interface_init.argtypes = [ctypes.c_int]
+            lib.Encoder_Interface_init.restype = ctypes.c_void_p
+            lib.Encoder_Interface_exit.argtypes = [ctypes.c_void_p]
+            lib.Encoder_Interface_Encode.argtypes = [
+                ctypes.c_void_p, ctypes.c_int,
+                ctypes.POINTER(ctypes.c_int16), ctypes.POINTER(ctypes.c_uint8), ctypes.c_int
+            ]
+            lib.Encoder_Interface_Encode.restype = ctypes.c_int
+            lib.Decoder_Interface_init.argtypes = []
+            lib.Decoder_Interface_init.restype = ctypes.c_void_p
+            lib.Decoder_Interface_exit.argtypes = [ctypes.c_void_p]
+            lib.Decoder_Interface_Decode.argtypes = [
+                ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(ctypes.c_int16), ctypes.c_int
+            ]
+            self.lib = lib
+            self.enc = lib.Encoder_Interface_init(0)
+            self.dec = lib.Decoder_Interface_init()
+        except Exception as e:
+            vlog(f"AMR-NB init failed (will use PCMU/PCMA): {e}")
+
+    def close(self):
+        if self.lib:
+            if self.enc:
+                self.lib.Encoder_Interface_exit(self.enc)
+                self.enc = None
+            if self.dec:
+                self.lib.Decoder_Interface_exit(self.dec)
+                self.dec = None
+
+    def encode_rtp(self, pcm_bytes: bytes, octet_align: bool) -> bytes:
+        if not self.enc or len(pcm_bytes) < 320:
+            return b""
+        pcm = (ctypes.c_int16 * 160).from_buffer_copy(pcm_bytes[:320])
+        out = (ctypes.c_uint8 * 64)()
+        n = self.lib.Encoder_Interface_Encode(self.enc, 7, pcm, out, 0)  # Mode 7 = 12.2 kbps
+        if n <= 1:
+            return b""
+        raw = bytes(out[:n])  # raw[0] = TOC ((FT<<3)|(Q<<2)), raw[1:] = speech bytes
+        if octet_align:
+            # RFC 4867 octet-aligned: 1-byte CMR (0xF0) + TOC + speech
+            return bytes([0xF0, raw[0] & 0x7C]) + raw[1:]
+        # RFC 4867 bandwidth-efficient: 4b CMR (0xF) + 6b TOC (F=0, FT, Q) + speech bits
+        ft = (raw[0] >> 3) & 0x0F
+        q = (raw[0] >> 2) & 0x01
+        nbits = AMR_NB_BITS.get(ft, 0)
+        val = (0xF << 6) | (ft << 1) | q  # 10 bits
+        total_bits = 10 + nbits
+        speech = raw[1:]
+        for bi in range(nbits):
+            bit = (speech[bi >> 3] >> (7 - (bi & 7))) & 1
+            val = (val << 1) | bit
+        pad = (8 - (total_bits % 8)) % 8
+        val <<= pad
+        return val.to_bytes((total_bits + pad) // 8, "big")
+
+    def decode_rtp(self, payload: bytes, octet_align: bool) -> bytes:
+        if not self.dec or len(payload) < 2:
+            return b""
+        if octet_align:
+            # Skip 1-byte CMR; pass TOC + speech directly to Decoder_Interface_Decode
+            toc = payload[1] & 0x7C
+            ft = (toc >> 3) & 0x0F
+            if ft not in AMR_NB_BITS:
+                return b"\x00" * 320
+            need = 1 + (AMR_NB_BITS[ft] + 7) // 8
+            frame = bytes([toc]) + payload[2 : 1 + need]
+            if len(frame) < need:
+                frame += b"\x00" * (need - len(frame))
+        else:
+            # Bandwidth-efficient: 4b CMR + 6b TOC (F, FT(4b), Q) + speech bits
+            bits_int = int.from_bytes(payload, "big")
+            tot = len(payload) * 8
+            if tot < 10:
+                return b""
+            toc6 = (bits_int >> (tot - 10)) & 0x3F
+            ft = (toc6 >> 1) & 0x0F
+            q = toc6 & 0x01
+            if ft not in AMR_NB_BITS:
+                return b"\x00" * 320
+            nbits = AMR_NB_BITS[ft]
+            if tot < 10 + nbits:
+                return b"\x00" * 320
+            speech_int = (bits_int >> (tot - 10 - nbits)) & ((1 << nbits) - 1)
+            pad = (8 - (nbits % 8)) % 8
+            speech_bytes = (speech_int << pad).to_bytes((nbits + pad) // 8, "big")
+            frame = bytes([(ft << 3) | (q << 2)]) + speech_bytes
+
+        buf = (ctypes.c_uint8 * len(frame)).from_buffer_copy(frame)
+        pcm = (ctypes.c_int16 * 160)()
+        self.lib.Decoder_Interface_Decode(self.dec, buf, pcm, 0)
+        return bytes(pcm)
+
+
+class RtpSession:
+    def __init__(self, rtp_sock: socket.socket, remote_ip: str, remote_port: int,
+                 codec: str, pt: int, octet_align: bool, dtmf_pt: int = 101):
+        self.sock = rtp_sock
+        self.remote = (remote_ip, remote_port)
+        self.codec = codec        # "AMR", "PCMU", "PCMA"
+        self.pt = pt
+        self.octet_align = octet_align
+        self.dtmf_pt = dtmf_pt
+        self.stop_ev = threading.Event()
+        self.ssrc = random.randint(0x10000000, 0x7FFFFFFF)
+        self.seq = random.randint(1, 30000)
+        self.ts = random.randint(1000, 100000)
+        self.amr = AmrNbCodec() if codec == "AMR" else None
+        self.pw_play = None
+        self.pw_rec = None
+        self.rx_thread = None
+        self.tx_thread = None
+        self.tx_lock = threading.Lock()
+        self.tx_started = False
+
+    def _pw_env(self):
+        env = os.environ.copy()
+        env["HOME"] = "/home/x400"
+        env["XDG_RUNTIME_DIR"] = "/run/user/12000"
+        return env
+
+    def start(self, send_tx: bool = True):
+        if self.rx_thread is None:
+            try:
+                self.pw_play = subprocess.Popen(
+                    ["setpriv", "--reuid=12000", "--regid=12000", "--init-groups",
+                     "pw-cat", "--playback", "--raw", "--rate=8000", "--channels=1",
+                     "--format=s16", "--media-role=Communication", "--latency=40ms", "-"],
+                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    env=self._pw_env(),
+                )
+            except Exception as e:
+                vlog(f"pw-cat playback start failed: {e}")
+            self.rx_thread = threading.Thread(target=self._rx_loop, daemon=True)
+            self.rx_thread.start()
+
+        if send_tx and not self.tx_started:
+            self.tx_started = True
+            try:
+                self.pw_rec = subprocess.Popen(
+                    ["setpriv", "--reuid=12000", "--regid=12000", "--init-groups",
+                     "pw-cat", "--record", "--raw", "--rate=8000", "--channels=1",
+                     "--format=s16", "--media-role=Communication", "--latency=40ms", "-"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    env=self._pw_env(),
+                )
+            except Exception as e:
+                vlog(f"pw-cat record start failed: {e}")
+            self.tx_thread = threading.Thread(target=self._tx_loop, daemon=True)
+            self.tx_thread.start()
+        vlog(f"RTP started -> [{self.remote[0]}]:{self.remote[1]} codec={self.codec} pt={self.pt} oa={int(self.octet_align)} tx={int(send_tx)}")
+
+    def send_dtmf(self, digit: str):
+        dmap = {str(i): i for i in range(10)}
+        dmap.update({"*": 10, "#": 11, "A": 12, "B": 13, "C": 14, "D": 15})
+        ev = dmap.get(digit.upper())
+        if ev is None:
+            return
+        with self.tx_lock:
+            ts0 = self.ts
+            for dur, end in ((160, 0), (320, 0), (480, 0), (640, 0x80), (640, 0x80)):
+                hdr = struct.pack("!BBHII", 0x80, self.dtmf_pt | (0x80 if dur == 160 else 0),
+                                  self.seq & 0xFFFF, ts0 & 0xFFFFFFFF, self.ssrc)
+                self.seq = (self.seq + 1) & 0xFFFF
+                body = struct.pack("!BBH", ev, end | 10, dur)
+                try:
+                    self.sock.sendto(hdr + body, self.remote)
+                except Exception:
+                    pass
+                time.sleep(0.02)
+
+    def _rx_loop(self):
+        self.sock.settimeout(0.25)
+        rx_pkts = 0
+        while not self.stop_ev.is_set():
+            try:
+                data, _ = self.sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except Exception:
+                break
+            if len(data) < 13:
+                continue
+            b0, b1 = data[0], data[1]
+            csrc = b0 & 0x0F
+            has_ext = (b0 & 0x10) != 0
+            has_pad = (b0 & 0x20) != 0
+            off = 12 + csrc * 4
+            if has_ext and off + 4 <= len(data):
+                ext_len = struct.unpack("!H", data[off + 2 : off + 4])[0]
+                off += 4 + ext_len * 4
+            end = len(data)
+            if has_pad and end > off:
+                end -= data[-1]
+            if off >= end:
+                continue
+            pt = b1 & 0x7F
+            payload = data[off:end]
+            pcm = b""
+            if self.codec == "AMR" and pt == self.pt and self.amr:
+                pcm = self.amr.decode_rtp(payload, self.octet_align)
+            elif self.codec == "PCMU" and pt == 0:
+                pcm = struct.pack(f"<{len(payload)}h", *(_ULAW_DEC[b] for b in payload))
+            elif self.codec == "PCMA" and pt == 8:
+                pcm = struct.pack(f"<{len(payload)}h", *(_ALAW_DEC[b] for b in payload))
+            if pcm and self.pw_play and self.pw_play.stdin:
+                try:
+                    self.pw_play.stdin.write(pcm)
+                    self.pw_play.stdin.flush()
+                    rx_pkts += 1
+                    if rx_pkts == 1:
+                        vlog("RTP RX: first voice audio packet decoded -> PipeWire!")
+                except Exception:
+                    break
+
+    def _tx_loop(self):
+        first = True
+        tx_pkts = 0
+        while not self.stop_ev.is_set() and self.pw_rec and self.pw_rec.stdout:
+            pcm = self.pw_rec.stdout.read(320)  # 20ms @ 8kHz s16le mono
+            if not pcm or len(pcm) < 320:
+                if self.stop_ev.is_set():
+                    break
+                time.sleep(0.01)
+                continue
+            if self.codec == "AMR" and self.amr:
+                pay = self.amr.encode_rtp(pcm, self.octet_align)
+            elif self.codec == "PCMU":
+                samples = struct.unpack("<160h", pcm)
+                pay = bytes(_lin2ulaw(s) for s in samples)
+            elif self.codec == "PCMA":
+                samples = struct.unpack("<160h", pcm)
+                pay = bytes(_lin2alaw(s) for s in samples)
+            else:
+                pay = b""
+            if not pay:
+                continue
+            with self.tx_lock:
+                pt_b = self.pt | (0x80 if first else 0)
+                first = False
+                hdr = struct.pack("!BBHII", 0x80, pt_b, self.seq & 0xFFFF, self.ts & 0xFFFFFFFF, self.ssrc)
+                self.seq = (self.seq + 1) & 0xFFFF
+                self.ts = (self.ts + 160) & 0xFFFFFFFF
+                try:
+                    self.sock.sendto(hdr + pay, self.remote)
+                    tx_pkts += 1
+                    if tx_pkts == 1:
+                        vlog("RTP TX: first mic voice packet encoded -> carrier!")
+                except Exception:
+                    pass
+
+    def stop(self):
+        self.stop_ev.set()
+        for p in (self.pw_play, self.pw_rec):
+            if p:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+                try:
+                    p.wait(timeout=1.0)
+                except Exception:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+        self.pw_play = self.pw_rec = None
+        if self.amr:
+            self.amr.close()
+            self.amr = None
+
+
+# ---- Main VoLTE IMS SIP Engine ----
+
+def parse_sdp(sdp: str):
+    ip = ""
+    port = 0
+    codecs = {}  # pt -> (name, rate, fmtp)
+    fmtps = {}
+    pt_order = []
+    for ln in sdp.replace("\r\n", "\n").split("\n"):
+        ln = ln.strip()
+        if ln.startswith("c=IN IP6 "):
+            ip = ln.split()[2].split("/")[0]
+        elif ln.startswith("c=IN IP4 ") and not ip:
+            ip = ln.split()[2].split("/")[0]
+        elif ln.startswith("m=audio "):
+            parts = ln.split()
+            if len(parts) >= 4:
+                port = int(parts[1])
+                pt_order = [int(x) for x in parts[3:] if x.isdigit()]
+        elif ln.startswith("a=rtpmap:"):
+            m = re.match(r"a=rtpmap:(\d+)\s+([^/\s]+)/(\d+)", ln)
+            if m:
+                codecs[int(m.group(1))] = (m.group(2).upper(), int(m.group(3)))
+        elif ln.startswith("a=fmtp:"):
+            m = re.match(r"a=fmtp:(\d+)\s+(.*)", ln)
+            if m:
+                fmtps[int(m.group(1))] = m.group(2)
+
+    dtmf_pt = 101
+    for pt, (name, rate) in codecs.items():
+        if name == "TELEPHONE-EVENT" and rate == 8000:
+            dtmf_pt = pt
+            break
+
+    # Prefer AMR/8000 (supported natively by libopencore-amrnb), then PCMU, then PCMA
+    for pt in pt_order:
+        if pt in codecs:
+            name, rate = codecs[pt]
+            if name == "AMR" and rate == 8000:
+                oa = "octet-align=1" in fmtps.get(pt, "").replace(" ", "").lower()
+                return ip, port, "AMR", pt, oa, dtmf_pt
+        if pt == 0:
+            return ip, port, "PCMU", 0, False, dtmf_pt
+        if pt == 8:
+            return ip, port, "PCMA", 8, False, dtmf_pt
+    for pt in pt_order:
+        if pt in codecs and codecs[pt][0] in ("PCMU", "PCMA"):
+            return ip, port, codecs[pt][0], pt, False, dtmf_pt
+    return ip, port, "PCMU", 0, False, dtmf_pt
+
+
+class ActiveCall:
+    def __init__(self, index: int, number: str, is_mt: bool, call_id: str, local_tag: str, remote_tag: str = ""):
+        self.index = index
+        self.number = number
+        self.is_mt = is_mt
+        self.state = 4 if is_mt else 2  # Android states: 0=ACTIVE, 2=DIALING, 3=ALERTING, 4=INCOMING
+        self.call_id = call_id
+        self.local_tag = local_tag
+        self.remote_tag = remote_tag
+        self.cseq = 1
+        self.remote_uri = ""
+        self.remote_contact = ""
+        self.record_routes = []
+        self.inv_vias = []
+        self.inv_from = ""
+        self.inv_to = ""
+        self.inv_cseq = ""
+        self.rtp_sock = None
+        self.rtp_port = 0
+        self.rtp = None
+        self.offer_codec = ("AMR", 96, True, 101)
+
+
+class VolteDaemon:
+    def __init__(self, ril_sock: str, sock_path: str, slot: int = 0):
+        self.ril_sock = ril_sock
+        self.sock_path = sock_path
+        self.slot = slot
+        self.stop_ev = threading.Event()
+        self.lock = threading.Lock()
+        self.clients = []
+
+        # IMS / SIP state
+        self.registered = False
+        self.ifname = ""
+        self.local_ip = ""
+        self.pcscf = ""
+        self.domain = ""
+        self.imsi = ""
+        self.imei = ""
+        self.imei_urn = ""
+        self.op_code = "334020"
+        self.impi = ""
+        self.impu = ""
+        self.p_assoc_uri = ""
+        self.own_number = ""
+        self.service_route = ""
+        self.sec_client = ""
+        self.sec_verify = ""
+        self.port_c = 6100
+        self.port_s = 6102
+        self.s_port_c = 9950
+        self.s_port_s = 9900
+        self.reg_call_id = ""
+        self.reg_tag = ""
+        self.reg_cseq = 1
+        self.reg_expires = 3600
+        self.next_rereg = 0.0
+        self.last_auth_hdr = ""
+
+        self.sock_c = None
+        self.sock_s = None
+        self.call = None  # single active/ringing call per slot
+
+    def ril_cmd(self, cmd: str, timeout: float = 15.0) -> dict:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        try:
+            s.connect(self.ril_sock)
+            s.sendall((cmd + "\n").encode())
+            buf = b""
+            while True:
+                chunk = s.recv(8192)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    txt = line.decode("utf-8", errors="ignore").strip()
+                    if not txt or '"event":' in txt:
+                        continue
+                    return json.loads(txt)
+        except Exception as e:
+            vlog(f"ril_cmd({cmd}) error: {e}")
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
+        return {}
+
+    def broadcast(self, obj: dict):
+        line = (json.dumps(obj, separators=(",", ":")) + "\n").encode()
+        dead = []
+        with self.lock:
+            for c in self.clients:
+                try:
+                    c.sendall(line)
+                except Exception:
+                    dead.append(c)
+            for c in dead:
+                if c in self.clients:
+                    self.clients.remove(c)
+
+    def push_calls_event(self):
+        calls = []
+        if self.call:
+            calls.append({
+                "index": self.call.index,
+                "state": self.call.state,
+                "mt": self.call.is_mt,
+                "number": self.call.number,
+            })
+        self.broadcast({"event": "calls", "slot": self.slot, "calls": calls})
+
+    def push_state_event(self):
+        self.broadcast({
+            "event": "volte_state",
+            "slot": self.slot,
+            "registered": self.registered,
+            "number": self.own_number,
+        })
+
+    def _close_sip_sockets(self):
+        for s in (self.sock_c, self.sock_s):
+            if s:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+        self.sock_c = self.sock_s = None
+
+    def _setup_ims_net(self, ims: dict) -> bool:
+        self.ifname = ims.get("ifname", "")
+        v6s = [a for a in ims.get("addresses", []) if ":" in a]
+        pcscfs = [p for p in ims.get("pcscf", []) if ":" in p]
+        if not self.ifname or not v6s or not pcscfs:
+            return False
+        addr_cidr = v6s[0]
+        self.local_ip = addr_cidr.split("/")[0]
+        self.pcscf = pcscfs[0]
+        self.imsi = ims.get("imsi", "")
+        self.imei = ims.get("imei", "")
+        self.op_code = ims.get("op_code", "") or self.imsi[:6]
+        if len(self.imsi) < 10:
+            return False
+        mcc, mnc = self.imsi[:3], self.imsi[3:6]
+        self.domain = f"ims.mnc{mnc}.mcc{mcc}.3gppnetwork.org"
+        self.impi = f"{self.imsi}@{self.domain}"
+        self.impu = f"sip:{self.imsi}@{self.domain}"
+        self.imei_urn = (
+            f"urn:gsma:imei:{self.imei[:8]}-{self.imei[8:14]}-0"
+            if len(self.imei) >= 14 else "urn:gsma:imei:00000000-000000-0"
+        )
+
+        mtu = int(ims.get("mtu_v6", 1280) or 1280)
+        run_cmd(f"ip link set {self.ifname} up mtu {mtu}")
+        run_cmd(f"ip -6 addr replace {addr_cidr} dev {self.ifname} nodad")
+        run_cmd(f"ip -6 rule del from {self.local_ip}/128 table 1055 2>/dev/null || true")
+        run_cmd(f"ip -6 rule add from {self.local_ip}/128 pref 500 table 1055")
+        run_cmd(f"ip -6 route replace default dev {self.ifname} table 1055")
+        run_cmd(f"ip -6 route replace {self.pcscf}/128 dev {self.ifname} table main")
+        return True
+
+    def _install_xfrm(self, spi_c: int, spi_s: int, ss: dict, ck: bytes, ik: bytes):
+        self.s_port_c = int(ss["port-c"])
+        self.s_port_s = int(ss["port-s"])
+        s_spi_c = int(ss["spi-c"])
+        s_spi_s = int(ss["spi-s"])
+        alg = ss.get("alg", "hmac-md5-96").lower()
+        ealg = ss.get("ealg", "null").lower()
+
+        if "sha-1" in alg:
+            ik20 = (ik + b"\x00" * 4)[:20]
+            auth_arg = f"auth-trunc 'hmac(sha1)' 0x{ik20.hex()} 96"
+        else:
+            auth_arg = f"auth-trunc 'hmac(md5)' 0x{ik.hex()} 96"
+
+        if "aes" in ealg:
+            enc_arg = f"enc 'cbc(aes)' 0x{ck.hex()}"
+        else:
+            enc_arg = "enc 'ecb(cipher_null)' ''"
+
+        run_cmd("ip xfrm state flush")
+        run_cmd("ip xfrm policy flush")
+        sas = [
+            (self.local_ip, self.pcscf, s_spi_s, f"sport {self.port_c} dport {self.s_port_s}", 10, "out"),
+            (self.local_ip, self.pcscf, s_spi_c, f"sport {self.port_s} dport {self.s_port_c}", 13, "out"),
+            (self.pcscf, self.local_ip, spi_c, f"dport {self.port_c}", 11, "in"),
+            (self.pcscf, self.local_ip, spi_s, f"dport {self.port_s}", 12, "in"),
+        ]
+        for src, dst, spi, sel, reqid, d in sas:
+            run_cmd(f"ip xfrm state add src {src} dst {dst} proto esp spi {spi} reqid {reqid} mode transport {auth_arg} {enc_arg} sel src {src}/128 dst {dst}/128 {sel}")
+            run_cmd(f"ip xfrm policy add src {src}/128 dst {dst}/128 {sel} dir {d} tmpl src {src} dst {dst} proto esp reqid {reqid} mode transport")
+
+    def _build_register(self, via_port: int, cseq: int, auth_hdr: str, sec_verify: str = "", expires: int = 600000) -> str:
+        branch = f"z9hG4bK{random.randint(10000000, 99999999)}"
+        lines = [
+            f"REGISTER sip:{self.domain} SIP/2.0",
+            f"Via: SIP/2.0/UDP [{self.local_ip}]:{via_port};branch={branch};rport",
+            "Max-Forwards: 70",
+            f"From: <{self.impu}>;tag={self.reg_tag}",
+            f"To: <{self.impu}>",
+            f"Call-ID: {self.reg_call_id}",
+            f"CSeq: {cseq} REGISTER",
+            f'Contact: <sip:{self.imsi}@[{self.local_ip}]:{self.port_s};transport=udp>;+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel";audio;+sip.instance="<{self.imei_urn}>"',
+            f"Expires: {expires}",
+            f"Authorization: {auth_hdr}",
+            f"Security-Client: {self.sec_client}",
+        ]
+        if sec_verify:
+            lines.append(f"Security-Verify: {sec_verify}")
+        lines += [
+            "Require: sec-agree",
+            "Proxy-Require: sec-agree",
+            "Supported: path, sec-agree",
+            "Allow: INVITE, ACK, CANCEL, BYE, PRACK, UPDATE, OPTIONS, MESSAGE",
+            "User-Agent: OneOS-VoLTE/1.0",
+            "Content-Length: 0",
+            "", "",
+        ]
+        return "\r\n".join(lines)
+
+    def _send_and_recv(self, sock_send: socket.socket, dst, msg: str, timeout: float = 6.0):
+        sock_send.sendto(msg.encode(), dst)
+        socks = [s for s in (self.sock_c, self.sock_s) if s is not None]
+        if sock_send not in socks:
+            socks.append(sock_send)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            rd, _, _ = select.select(socks, [], [], max(0.1, deadline - time.time()))
+            for r in rd:
+                data, addr = r.recvfrom(8192)
+                txt = data.decode("utf-8", errors="ignore")
+                first, hdrs, body = parse_sip(txt)
+                if first.startswith("SIP/2.0"):
+                    return first, hdrs, body
+        return "", {}, ""
+
+    def register_ims(self) -> bool:
+        st = self.ril_cmd(f"IMS_STATUS {self.slot}")
+        ims = st.get("ims", {})
+        if not ims.get("active") or not ims.get("pcscf"):
+            vlog("bringing up IMS PDN (apn=ims)...")
+            st = self.ril_cmd(f"IMS_UP {self.slot}")
+            ims = st.get("ims", {})
+        if not ims.get("active") or not ims.get("pcscf"):
+            vlog(f"IMS PDN unavailable: {st}")
+            return False
+        if not self._setup_ims_net(ims):
+            vlog("failed to configure IMS IPv6 interface")
+            return False
+
+        self._close_sip_sockets()
+        run_cmd("ip xfrm state flush")
+        run_cmd("ip xfrm policy flush")
+
+        spi_c = random.randint(0x20000, 0x90000)
+        spi_s = spi_c + 1
+        self.reg_call_id = f"{random.randint(100000, 9999999)}@{self.local_ip}"
+        self.reg_tag = f"oneos{random.randint(10000, 99999)}"
+        self.reg_cseq = 1
+        self.sec_client = (
+            f"ipsec-3gpp;prot=esp;mod=trans;alg=hmac-md5-96;ealg=aes-cbc;spi-c={spi_c};spi-s={spi_s};port-c={self.port_c};port-s={self.port_s}, "
+            f"ipsec-3gpp;prot=esp;mod=trans;alg=hmac-md5-96;ealg=null;spi-c={spi_c};spi-s={spi_s};port-c={self.port_c};port-s={self.port_s}, "
+            f"ipsec-3gpp;prot=esp;mod=trans;alg=hmac-sha-1-96;ealg=aes-cbc;spi-c={spi_c};spi-s={spi_s};port-c={self.port_c};port-s={self.port_s}, "
+            f"ipsec-3gpp;prot=esp;mod=trans;alg=hmac-sha-1-96;ealg=null;spi-c={spi_c};spi-s={spi_s};port-c={self.port_c};port-s={self.port_s}"
+        )
+
+        # Bind UDP6 sockets on port_c and port_s
+        self.sock_s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        self.sock_s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock_s.bind((self.local_ip, self.port_s))
+
+        self.sock_c = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        self.sock_c.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock_c.bind((self.local_ip, self.port_c))
+
+        auth1 = f'Digest username="{self.impi}", realm="{self.domain}", nonce="", uri="sip:{self.domain}", response="", algorithm=AKAv1-MD5'
+        reg1 = self._build_register(self.port_s, self.reg_cseq, auth1)
+        vlog(f"sending REGISTER #1 -> [{self.pcscf}]:5060")
+        first1, hdrs1, _ = self._send_and_recv(self.sock_s, (self.pcscf, 5060), reg1, timeout=6.0)
+        if "401" not in first1:
+            vlog(f"REGISTER #1 unexpected: {first1 or 'timeout'}")
+            return False
+
+        # Handle up to 2 auth attempts (in case of 0xDC SQN resync -> AUTS)
+        for attempt in range(2):
+            wa = parse_params(hdrs1["www-authenticate"][0])
+            ss_raw = ", ".join(hdrs1.get("security-server", []))
+            ss_list = [e.strip() for e in ss_raw.split(",") if "ipsec-3gpp" in e.lower()]
+            if not ss_list:
+                vlog("missing Security-Server in 401")
+                return False
+            ss = parse_params(ss_list[0])
+            nonce_b = base64.b64decode(wa["nonce"])
+            aka_in = bytes([16]) + nonce_b[:16] + bytes([16]) + nonce_b[16:32]
+            auth = self.ril_cmd(f"SIM_AUTH {self.slot} {base64.b64encode(aka_in).decode()}")
+            if not auth.get("ok") or not auth.get("response"):
+                vlog(f"SIM_AUTH failed: {auth}")
+                return False
+            raw_aka = base64.b64decode(auth["response"])
+            if raw_aka[0] == 0xDC and attempt == 0:
+                auts_len = raw_aka[1]
+                auts_b64 = base64.b64encode(raw_aka[2 : 2 + auts_len]).decode()
+                vlog("AKA SQN resync (0xDC) -> sending AUTS")
+                self.reg_cseq += 1
+                resync_auth = (
+                    f'Digest username="{self.impi}", realm="{wa.get("realm", self.domain)}", '
+                    f'nonce="{wa["nonce"]}", uri="sip:{self.domain}", response="", '
+                    f'algorithm={wa.get("algorithm", "AKAv1-MD5")}, auts="{auts_b64}"'
+                )
+                reg_rs = self._build_register(self.port_s, self.reg_cseq, resync_auth)
+                first1, hdrs1, _ = self._send_and_recv(self.sock_s, (self.pcscf, 5060), reg_rs, timeout=6.0)
+                if "401" not in first1:
+                    vlog(f"AUTS resync failed: {first1}")
+                    return False
+                continue
+            if raw_aka[0] != 0xDB:
+                vlog(f"unexpected AKA tag: {hex(raw_aka[0])}")
+                return False
+
+            pos = 1
+            rlen = raw_aka[pos]; pos += 1
+            res = raw_aka[pos : pos + rlen]; pos += rlen
+            clen = raw_aka[pos]; pos += 1
+            ck = raw_aka[pos : pos + clen]; pos += clen
+            ilen = raw_aka[pos]; pos += 1
+            ik = raw_aka[pos : pos + ilen]; pos += ilen
+
+            self._install_xfrm(spi_c, spi_s, ss, ck, ik)
+            self.sec_verify = ss_raw
+            qop = wa.get("qop", "").split(",")[0].strip() if wa.get("qop") else ""
+            realm = wa.get("realm", self.domain)
+            cnonce = f"{random.randint(10000000, 99999999):x}"
+            resp_hex = digest_response(self.impi, realm, res, "REGISTER", f"sip:{self.domain}",
+                                       wa["nonce"], qop=qop or None, nc="00000001", cnonce=cnonce)
+            auth2 = (
+                f'Digest username="{self.impi}", realm="{realm}", nonce="{wa["nonce"]}", '
+                f'uri="sip:{self.domain}", response="{resp_hex}", algorithm={wa.get("algorithm", "AKAv1-MD5")}'
+            )
+            if qop:
+                auth2 += f', qop={qop}, nc=00000001, cnonce="{cnonce}"'
+            if "opaque" in wa:
+                auth2 += f', opaque="{wa["opaque"]}"'
+            self.last_auth_hdr = auth2
+
+            self.reg_cseq += 1
+            reg2 = self._build_register(self.port_c, self.reg_cseq, auth2, sec_verify=self.sec_verify)
+            vlog(f"sending protected REGISTER #2 -> [{self.pcscf}]:{self.s_port_s}")
+            first2, hdrs2, _ = self._send_and_recv(self.sock_c, (self.pcscf, self.s_port_s), reg2, timeout=6.0)
+            if "200" in first2:
+                self.registered = True
+                # Extract P-Associated-URI & Service-Route
+                pau = ", ".join(hdrs2.get("p-associated-uri", []))
+                uris = re.findall(r"<([^>]+)>", pau)
+                if uris:
+                    self.p_assoc_uri = uris[0]
+                    self.own_number = extract_number(self.p_assoc_uri)
+                else:
+                    self.p_assoc_uri = self.impu
+                self.service_route = ", ".join(hdrs2.get("service-route", []))
+                exp_m = re.search(r"expires=(\d+)", " ".join(hdrs2.get("contact", [])), re.IGNORECASE)
+                self.reg_expires = int(exp_m.group(1)) if exp_m else 3600
+                self.next_rereg = time.time() + max(300, min(self.reg_expires // 2, 1800))
+                vlog(f"VoLTE REGISTERED (200 OK)! number={self.own_number} uri={self.p_assoc_uri} expires={self.reg_expires}s")
+                self.push_state_event()
+                return True
+            vlog(f"REGISTER #2 failed: {first2 or 'timeout'}")
+            return False
+        return False
+
+    def _build_sdp(self, rtp_port: int, answer_codec=None) -> str:
+        sid = int(time.time())
+        lines = [
+            "v=0",
+            f"o=- {sid} {sid} IN IP6 {self.local_ip}",
+            "s=OneOS VoLTE",
+            f"c=IN IP6 {self.local_ip}",
+            "b=AS:38",
+            "t=0 0",
+        ]
+        if answer_codec:
+            cname, pt, oa, dtmf_pt = answer_codec
+            if cname == "AMR":
+                lines += [
+                    f"m=audio {rtp_port} RTP/AVP {pt} {dtmf_pt}",
+                    "b=AS:38",
+                    f"a=rtpmap:{pt} AMR/8000/1",
+                    f"a=fmtp:{pt} mode-set=0,1,2,3,4,5,6,7; octet-align={1 if oa else 0}",
+                    f"a=rtpmap:{dtmf_pt} telephone-event/8000",
+                    f"a=fmtp:{dtmf_pt} 0-15",
+                ]
+            else:
+                lines += [
+                    f"m=audio {rtp_port} RTP/AVP {pt} {dtmf_pt}",
+                    f"a=rtpmap:{pt} {cname}/8000",
+                    f"a=rtpmap:{dtmf_pt} telephone-event/8000",
+                    f"a=fmtp:{dtmf_pt} 0-15",
+                ]
+        else:
+            lines += [
+                f"m=audio {rtp_port} RTP/AVP 96 97 0 8 101",
+                "b=AS:38",
+                "a=rtpmap:96 AMR/8000/1",
+                "a=fmtp:96 mode-set=0,1,2,3,4,5,6,7; octet-align=1",
+                "a=rtpmap:97 AMR/8000/1",
+                "a=fmtp:97 mode-set=0,1,2,3,4,5,6,7; octet-align=0",
+                "a=rtpmap:0 PCMU/8000",
+                "a=rtpmap:8 PCMA/8000",
+                "a=rtpmap:101 telephone-event/8000",
+                "a=fmtp:101 0-15",
+            ]
+        lines += ["a=ptime:20", "a=maxptime:240", "a=sendrecv", ""]
+        return "\r\n".join(lines)
+
+    def _open_rtp_sock(self):
+        rs = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        rs.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        rs.bind((self.local_ip, 0))
+        return rs, rs.getsockname()[1]
+
+    def _send_sip(self, msg: str):
+        if self.sock_c:
+            self.sock_c.sendto(msg.encode(), (self.pcscf, self.s_port_s))
+
+    def _send_sip_reply(self, msg: str, dst):
+        if self.sock_s:
+            self.sock_s.sendto(msg.encode(), dst)
+
+    def dial(self, number: str) -> bool:
+        if not self.registered or not self.sock_c:
+            return False
+        if self.call:
+            self.hangup()
+        clean = re.sub(r"[\s\-()]", "", number)
+        if not clean:
+            return False
+        rs, rtp_port = self._open_rtp_sock()
+        cid = f"call-{random.randint(100000, 9999999)}@{self.local_ip}"
+        ltag = f"oc{random.randint(10000, 99999)}"
+        c = ActiveCall(1, clean, False, cid, ltag)
+        c.rtp_sock = rs
+        c.rtp_port = rtp_port
+        c.remote_uri = f"sip:{clean}@{self.domain};user=phone"
+        c.cseq = 1
+        self.call = c
+
+        sdp = self._build_sdp(rtp_port)
+        branch = f"z9hG4bK{random.randint(10000000, 99999999)}"
+        routes = [f"<sip:[{self.pcscf}]:{self.s_port_s};lr>"]
+        if self.service_route:
+            routes.append(self.service_route)
+        from_uri = self.p_assoc_uri or self.impu
+
+        lines = [
+            f"INVITE {c.remote_uri} SIP/2.0",
+            f"Via: SIP/2.0/UDP [{self.local_ip}]:{self.port_c};branch={branch};rport",
+            "Max-Forwards: 70",
+            f"Route: {', '.join(routes)}",
+            f"From: <{from_uri}>;tag={ltag}",
+            f"To: <{c.remote_uri}>",
+            f"Call-ID: {cid}",
+            f"CSeq: {c.cseq} INVITE",
+            f'Contact: <sip:{self.imsi}@[{self.local_ip}]:{self.port_s};transport=udp>;+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel";audio;+sip.instance="<{self.imei_urn}>"',
+            f"P-Preferred-Identity: <{from_uri}>",
+            f"P-Access-Network-Info: 3GPP-E-UTRAN-FDD;utran-cell-id-3gpp={self.op_code}00010000001",
+            'Accept-Contact: *;+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"',
+            "Supported: 100rel, timer",
+            "Session-Expires: 1800",
+            "Allow: INVITE, ACK, CANCEL, BYE, PRACK, UPDATE, OPTIONS",
+            f"Security-Verify: {self.sec_verify}",
+            "User-Agent: OneOS-VoLTE/1.0",
+            "Content-Type: application/sdp",
+            f"Content-Length: {len(sdp.encode())}",
+            "",
+            sdp,
+        ]
+        c.inv_branch = branch
+        vlog(f"VoLTE INVITE -> {c.remote_uri} (rtp_port={rtp_port})")
+        self._send_sip("\r\n".join(lines))
+        self.push_calls_event()
+        return True
+
+    def accept(self) -> bool:
+        c = self.call
+        if not c or not c.is_mt or c.state != 4:
+            return False
+        if not c.rtp_sock:
+            c.rtp_sock, c.rtp_port = self._open_rtp_sock()
+        sdp = self._build_sdp(c.rtp_port, answer_codec=c.offer_codec)
+        lines = ["SIP/2.0 200 OK"]
+        for v in c.inv_vias:
+            lines.append(f"Via: {v}")
+        for rr in c.record_routes:
+            lines.append(f"Record-Route: {rr}")
+        lines += [
+            f"From: {c.inv_from}",
+            f"To: {c.inv_to};tag={c.local_tag}",
+            f"Call-ID: {c.call_id}",
+            f"CSeq: {c.inv_cseq}",
+            f'Contact: <sip:{self.imsi}@[{self.local_ip}]:{self.port_s};transport=udp>;+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel";audio',
+            "Content-Type: application/sdp",
+            f"Content-Length: {len(sdp.encode())}",
+            "",
+            sdp,
+        ]
+        self._send_sip_reply("\r\n".join(lines), (self.pcscf, self.s_port_c))
+        c.state = 0  # ACTIVE
+        if c.rtp:
+            c.rtp.start(send_tx=True)
+        vlog(f"VoLTE answered incoming call from {c.number}")
+        self.push_calls_event()
+        return True
+
+    def hangup(self) -> bool:
+        c = self.call
+        if not c:
+            return True
+        from_uri = self.p_assoc_uri or self.impu
+        if c.is_mt and c.state == 4:
+            # Reject unanswered incoming call
+            lines = ["SIP/2.0 486 Busy Here"]
+            for v in c.inv_vias:
+                lines.append(f"Via: {v}")
+            lines += [
+                f"From: {c.inv_from}",
+                f"To: {c.inv_to};tag={c.local_tag}",
+                f"Call-ID: {c.call_id}",
+                f"CSeq: {c.inv_cseq}",
+                "Content-Length: 0", "", "",
+            ]
+            self._send_sip_reply("\r\n".join(lines), (self.pcscf, self.s_port_c))
+        elif not c.is_mt and c.state in (2, 3):
+            # Cancel outgoing ringing/dialing call
+            routes = [f"<sip:[{self.pcscf}]:{self.s_port_s};lr>"]
+            if self.service_route:
+                routes.append(self.service_route)
+            lines = [
+                f"CANCEL {c.remote_uri} SIP/2.0",
+                f"Via: SIP/2.0/UDP [{self.local_ip}]:{self.port_c};branch={getattr(c, 'inv_branch', 'z9hG4bKcancel')};rport",
+                "Max-Forwards: 70",
+                f"Route: {', '.join(routes)}",
+                f"From: <{from_uri}>;tag={c.local_tag}",
+                f"To: <{c.remote_uri}>",
+                f"Call-ID: {c.call_id}",
+                f"CSeq: {c.cseq} CANCEL",
+                f"Security-Verify: {self.sec_verify}",
+                "Content-Length: 0", "", "",
+            ]
+            self._send_sip("\r\n".join(lines))
+        else:
+            # Send BYE on active dialog
+            c.cseq += 1
+            branch = f"z9hG4bK{random.randint(10000000, 99999999)}"
+            target = c.remote_contact or c.remote_uri
+            routes = [f"<sip:[{self.pcscf}]:{self.s_port_s};lr>"] + c.record_routes
+            from_h = f"<{from_uri}>;tag={c.local_tag}" if not c.is_mt else f"{c.inv_to};tag={c.local_tag}"
+            to_h = f"<{c.remote_uri}>;tag={c.remote_tag}" if not c.is_mt else c.inv_from
+            lines = [
+                f"BYE {target} SIP/2.0",
+                f"Via: SIP/2.0/UDP [{self.local_ip}]:{self.port_c};branch={branch};rport",
+                "Max-Forwards: 70",
+                f"Route: {', '.join(routes)}",
+                f"From: {from_h}",
+                f"To: {to_h}",
+                f"Call-ID: {c.call_id}",
+                f"CSeq: {c.cseq} BYE",
+                f"Security-Verify: {self.sec_verify}",
+                "Content-Length: 0", "", "",
+            ]
+            self._send_sip("\r\n".join(lines))
+
+        self._teardown_call()
+        return True
+
+    def _teardown_call(self):
+        c = self.call
+        self.call = None
+        if c:
+            if c.rtp:
+                c.rtp.stop()
+                c.rtp = None
+            if c.rtp_sock:
+                try:
+                    c.rtp_sock.close()
+                except Exception:
+                    pass
+                c.rtp_sock = None
+        self.push_calls_event()
+
+    def _send_ack(self, c: ActiveCall, cseq_num: int):
+        branch = f"z9hG4bK{random.randint(10000000, 99999999)}"
+        target = c.remote_contact or c.remote_uri
+        routes = [f"<sip:[{self.pcscf}]:{self.s_port_s};lr>"] + c.record_routes
+        from_uri = self.p_assoc_uri or self.impu
+        to_h = f"<{c.remote_uri}>" + (f";tag={c.remote_tag}" if c.remote_tag else "")
+        lines = [
+            f"ACK {target} SIP/2.0",
+            f"Via: SIP/2.0/UDP [{self.local_ip}]:{self.port_c};branch={branch};rport",
+            "Max-Forwards: 70",
+            f"Route: {', '.join(routes)}",
+            f"From: <{from_uri}>;tag={c.local_tag}",
+            f"To: {to_h}",
+            f"Call-ID: {c.call_id}",
+            f"CSeq: {cseq_num} ACK",
+            f"Security-Verify: {self.sec_verify}",
+            "Content-Length: 0", "", "",
+        ]
+        self._send_sip("\r\n".join(lines))
+
+    def _send_prack(self, c: ActiveCall, rseq: str, inv_cseq: str):
+        c.cseq += 1
+        branch = f"z9hG4bK{random.randint(10000000, 99999999)}"
+        target = c.remote_contact or c.remote_uri
+        routes = [f"<sip:[{self.pcscf}]:{self.s_port_s};lr>"] + c.record_routes
+        from_uri = self.p_assoc_uri or self.impu
+        to_h = f"<{c.remote_uri}>" + (f";tag={c.remote_tag}" if c.remote_tag else "")
+        lines = [
+            f"PRACK {target} SIP/2.0",
+            f"Via: SIP/2.0/UDP [{self.local_ip}]:{self.port_c};branch={branch};rport",
+            "Max-Forwards: 70",
+            f"Route: {', '.join(routes)}",
+            f"From: <{from_uri}>;tag={c.local_tag}",
+            f"To: {to_h}",
+            f"Call-ID: {c.call_id}",
+            f"CSeq: {c.cseq} PRACK",
+            f"RAck: {rseq} {inv_cseq}",
+            f"Security-Verify: {self.sec_verify}",
+            "Content-Length: 0", "", "",
+        ]
+        self._send_sip("\r\n".join(lines))
+
+    def _start_or_update_rtp(self, c: ActiveCall, sdp: str, send_tx: bool):
+        if not sdp or not c.rtp_sock:
+            return
+        rip, rport, cname, pt, oa, dtmf_pt = parse_sdp(sdp)
+        if not rip or rport <= 0:
+            return
+        if not c.rtp:
+            c.rtp = RtpSession(c.rtp_sock, rip, rport, cname, pt, oa, dtmf_pt)
+        c.rtp.start(send_tx=send_tx)
+
+    def _handle_sip_packet(self, raw: str, addr):
+        first, hdrs, body = parse_sip(raw)
+        if not first:
+            return
+
+        # 1. SIP Response
+        if first.startswith("SIP/2.0"):
+            parts = first.split(" ", 2)
+            code = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+            cseq_h = hdrs.get("cseq", [""])[0]
+            cseq_parts = cseq_h.split()
+            cseq_num = int(cseq_parts[0]) if cseq_parts and cseq_parts[0].isdigit() else 1
+            method = cseq_parts[1].upper() if len(cseq_parts) > 1 else ""
+            call_id = hdrs.get("call-id", [""])[0]
+
+            if method == "REGISTER" and code == 200:
+                exp_m = re.search(r"expires=(\d+)", " ".join(hdrs.get("contact", [])), re.IGNORECASE)
+                self.reg_expires = int(exp_m.group(1)) if exp_m else 3600
+                self.next_rereg = time.time() + max(300, min(self.reg_expires // 2, 1800))
+                vlog(f"VoLTE re-REGISTER 200 OK (expires={self.reg_expires}s)")
+                return
+
+            c = self.call
+            if not c or call_id != c.call_id:
+                return
+
+            if "to" in hdrs:
+                rt = extract_tag(hdrs["to"][0])
+                if rt:
+                    c.remote_tag = rt
+            if "contact" in hdrs:
+                c.remote_contact = extract_uri(hdrs["contact"][0])
+            if "record-route" in hdrs and not c.record_routes:
+                rr_all = []
+                for rr in hdrs["record-route"]:
+                    rr_all.extend([x.strip() for x in rr.split(",") if x.strip()])
+                c.record_routes = list(reversed(rr_all))
+
+            if method == "INVITE":
+                vlog(f"INVITE response: {first}")
+                if code == 100:
+                    return
+                if code in (180, 183):
+                    if "rseq" in hdrs:
+                        self._send_prack(c, hdrs["rseq"][0].strip(), cseq_h)
+                    if body:
+                        self._start_or_update_rtp(c, body, send_tx=False)
+                    if c.state != 3:
+                        c.state = 3  # ALERTING
+                        self.push_calls_event()
+                elif code == 200:
+                    self._send_ack(c, cseq_num)
+                    if body:
+                        self._start_or_update_rtp(c, body, send_tx=True)
+                    elif c.rtp:
+                        c.rtp.start(send_tx=True)
+                    c.state = 0  # ACTIVE
+                    self.push_calls_event()
+                elif code >= 300:
+                    self._send_ack(c, cseq_num)
+                    vlog(f"VoLTE call ended by network: {first}")
+                    self._teardown_call()
+            return
+
+        # 2. Incoming SIP Request
+        method = first.split(" ", 1)[0].upper()
+        call_id = hdrs.get("call-id", [""])[0]
+        vias = hdrs.get("via", [])
+        from_h = hdrs.get("from", [""])[0]
+        to_h = hdrs.get("to", [""])[0]
+        cseq_h = hdrs.get("cseq", [""])[0]
+        reply_dst = (self.pcscf, self.s_port_c)
+
+        if method in ("OPTIONS", "NOTIFY"):
+            lines = ["SIP/2.0 200 OK"] + [f"Via: {v}" for v in vias] + [
+                f"From: {from_h}",
+                f"To: {to_h}" + ("" if ";tag=" in to_h.lower() else f";tag=o{random.randint(1000,9999)}"),
+                f"Call-ID: {call_id}", f"CSeq: {cseq_h}", "Content-Length: 0", "", "",
+            ]
+            self._send_sip_reply("\r\n".join(lines), reply_dst)
+            return
+
+        if method == "INVITE":
+            if self.call and self.call.call_id == call_id:
+                # Re-INVITE on active call: reply 200 OK with current SDP
+                sdp = self._build_sdp(self.call.rtp_port, answer_codec=self.call.offer_codec)
+                lines = ["SIP/2.0 200 OK"] + [f"Via: {v}" for v in vias] + [
+                    f"From: {from_h}", f"To: {to_h}", f"Call-ID: {call_id}", f"CSeq: {cseq_h}",
+                    "Content-Type: application/sdp", f"Content-Length: {len(sdp.encode())}", "", sdp,
+                ]
+                self._send_sip_reply("\r\n".join(lines), reply_dst)
+                return
+
+            caller = extract_number(hdrs.get("p-asserted-identity", [from_h])[0])
+            vlog(f"INCOMING VoLTE INVITE from {caller} (call-id={call_id})")
+            if self.call:
+                lines = ["SIP/2.0 486 Busy Here"] + [f"Via: {v}" for v in vias] + [
+                    f"From: {from_h}", f"To: {to_h};tag=busy1", f"Call-ID: {call_id}", f"CSeq: {cseq_h}",
+                    "Content-Length: 0", "", "",
+                ]
+                self._send_sip_reply("\r\n".join(lines), reply_dst)
+                return
+
+            ltag = f"in{random.randint(10000, 99999)}"
+            c = ActiveCall(1, caller, True, call_id, ltag, extract_tag(from_h))
+            c.inv_vias = vias
+            c.inv_from = from_h
+            c.inv_to = to_h
+            c.inv_cseq = cseq_h
+            c.remote_contact = extract_uri(hdrs.get("contact", [from_h])[0])
+            rr_all = []
+            for rr in hdrs.get("record-route", []):
+                rr_all.extend([x.strip() for x in rr.split(",") if x.strip()])
+            c.record_routes = rr_all
+            c.rtp_sock, c.rtp_port = self._open_rtp_sock()
+            if body:
+                rip, rport, cname, pt, oa, dtmf_pt = parse_sdp(body)
+                c.offer_codec = (cname, pt, oa, dtmf_pt)
+                if rip and rport > 0:
+                    c.rtp = RtpSession(c.rtp_sock, rip, rport, cname, pt, oa, dtmf_pt)
+            self.call = c
+
+            # Reply 100 Trying + 180 Ringing
+            for st_line, add_tag in (("SIP/2.0 100 Trying", False), ("SIP/2.0 180 Ringing", True)):
+                lines = [st_line] + [f"Via: {v}" for v in vias] + [
+                    f"From: {from_h}",
+                    f"To: {to_h}" + (f";tag={ltag}" if add_tag else ""),
+                    f"Call-ID: {call_id}", f"CSeq: {cseq_h}",
+                ]
+                if add_tag:
+                    lines.append(f"Contact: <sip:{self.imsi}@[{self.local_ip}]:{self.port_s};transport=udp>")
+                lines += ["Content-Length: 0", "", ""]
+                self._send_sip_reply("\r\n".join(lines), reply_dst)
+            self.push_calls_event()
+            return
+
+        if method == "UPDATE" and self.call and self.call.call_id == call_id:
+            sdp = self._build_sdp(self.call.rtp_port, answer_codec=self.call.offer_codec) if body else ""
+            lines = ["SIP/2.0 200 OK"] + [f"Via: {v}" for v in vias] + [
+                f"From: {from_h}", f"To: {to_h}", f"Call-ID: {call_id}", f"CSeq: {cseq_h}",
+            ]
+            if sdp:
+                lines += ["Content-Type: application/sdp", f"Content-Length: {len(sdp.encode())}", "", sdp]
+            else:
+                lines += ["Content-Length: 0", "", ""]
+            self._send_sip_reply("\r\n".join(lines), reply_dst)
+            return
+
+        if method in ("BYE", "CANCEL") and self.call and self.call.call_id == call_id:
+            vlog(f"Remote {method} received -> ending call")
+            lines = ["SIP/2.0 200 OK"] + [f"Via: {v}" for v in vias] + [
+                f"From: {from_h}", f"To: {to_h}", f"Call-ID: {call_id}", f"CSeq: {cseq_h}",
+                "Content-Length: 0", "", "",
+            ]
+            self._send_sip_reply("\r\n".join(lines), reply_dst)
+            self._teardown_call()
+            return
+
+        if method == "ACK":
+            return
+
+    def handle_client_cmd(self, line: str) -> str:
+        parts = line.strip().split()
+        if not parts:
+            return '{"ok":false}'
+        cmd = parts[0]
+        if cmd == "STATUS":
+            return json.dumps({
+                "ok": True,
+                "slot": self.slot,
+                "registered": self.registered,
+                "number": self.own_number,
+                "domain": self.domain,
+                "pcscf": self.pcscf,
+                "local_ip": self.local_ip,
+                "ifname": self.ifname,
+            }, separators=(",", ":"))
+        if cmd == "CALL_DIAL" and len(parts) >= 3:
+            slot = int(parts[1])
+            if slot != self.slot or not self.registered:
+                return '{"ok":false,"error":"not_registered"}'
+            ok = self.dial(parts[2])
+            return '{"ok":true}' if ok else '{"ok":false,"error":"dial_failed"}'
+        if cmd == "CALL_ACCEPT":
+            ok = self.accept()
+            return '{"ok":true}' if ok else '{"ok":false}'
+        if cmd == "CALL_HANGUP":
+            self.hangup()
+            return '{"ok":true}'
+        if cmd == "CALL_DTMF" and len(parts) >= 3:
+            if self.call and self.call.rtp:
+                self.call.rtp.send_dtmf(parts[2])
+            return '{"ok":true}'
+        if cmd == "CALL_LIST":
+            calls = []
+            if self.call:
+                calls.append({"index": self.call.index, "state": self.call.state,
+                              "mt": self.call.is_mt, "number": self.call.number})
+            return json.dumps({"ok": True, "calls": calls}, separators=(",", ":"))
+        return '{"ok":false,"error":"unknown_cmd"}'
+
+    def _client_worker(self, conn: socket.socket):
+        with self.lock:
+            self.clients.append(conn)
+        # Immediately inform new client (e.g. oneos-mm) of current registration state
+        try:
+            st = json.dumps({"event": "volte_state", "slot": self.slot,
+                             "registered": self.registered, "number": self.own_number}, separators=(",", ":")) + "\n"
+            conn.sendall(st.encode())
+        except Exception:
+            pass
+        buf = b""
+        try:
+            while not self.stop_ev.is_set():
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    ln, buf = buf.split(b"\n", 1)
+                    txt = ln.decode("utf-8", errors="ignore").strip()
+                    if not txt:
+                        continue
+                    rep = self.handle_client_cmd(txt) + "\n"
+                    conn.sendall(rep.encode())
+        except Exception:
+            pass
+        finally:
+            with self.lock:
+                if conn in self.clients:
+                    self.clients.remove(conn)
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _server_loop(self):
+        if os.path.exists(self.sock_path):
+            os.unlink(self.sock_path)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(self.sock_path)
+        os.chmod(self.sock_path, 0o660)
+        srv.listen(8)
+        srv.settimeout(0.5)
+        vlog(f"listening on {self.sock_path}")
+        while not self.stop_ev.is_set():
+            try:
+                conn, _ = srv.accept()
+                threading.Thread(target=self._client_worker, args=(conn,), daemon=True).start()
+            except socket.timeout:
+                continue
+            except Exception:
+                break
+        srv.close()
+        if os.path.exists(self.sock_path):
+            os.unlink(self.sock_path)
+
+    def run(self):
+        threading.Thread(target=self._server_loop, daemon=True).start()
+        retry_at = 0.0
+        while not self.stop_ev.is_set():
+            now = time.time()
+            if not self.registered and now >= retry_at:
+                if not self.register_ims():
+                    retry_at = time.time() + 15.0
+                else:
+                    retry_at = 0.0
+            elif self.registered and now >= self.next_rereg:
+                self.reg_cseq += 1
+                reg = self._build_register(self.port_c, self.reg_cseq, self.last_auth_hdr, sec_verify=self.sec_verify)
+                self._send_sip(reg)
+                self.next_rereg = now + 60.0  # retry in 60s if 200 OK doesn't push it out
+
+            socks = [s for s in (self.sock_c, self.sock_s) if s is not None]
+            if not socks:
+                time.sleep(0.5)
+                continue
+            try:
+                rd, _, _ = select.select(socks, [], [], 0.5)
+                for r in rd:
+                    data, addr = r.recvfrom(8192)
+                    self._handle_sip_packet(data.decode("utf-8", errors="ignore"), addr)
+            except Exception as e:
+                if not self.stop_ev.is_set():
+                    vlog(f"SIP loop err: {e}")
+                    time.sleep(0.5)
+
+        vlog("shutting down cleanly")
+        if self.call:
+            self.hangup()
+        self._close_sip_sockets()
+        run_cmd("ip xfrm state flush")
+        run_cmd("ip xfrm policy flush")
+        if self.local_ip:
+            run_cmd(f"ip -6 rule del from {self.local_ip}/128 table 1055 2>/dev/null || true")
+        self.ril_cmd(f"IMS_DOWN {self.slot}", timeout=3.0)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ril-socket", default="/run/x400-radio/ril.sock")
+    ap.add_argument("--socket", default="/run/x400-radio/volte.sock")
+    ap.add_argument("--slot", type=int, default=0)
+    args = ap.parse_args()
+
+    d = VolteDaemon(args.ril_socket, args.socket, args.slot)
+    signal.signal(signal.SIGTERM, lambda *_: d.stop_ev.set())
+    signal.signal(signal.SIGINT, lambda *_: d.stop_ev.set())
+    d.run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

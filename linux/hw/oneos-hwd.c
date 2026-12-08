@@ -220,8 +220,8 @@ static GeoClient g_gc[MAX_CLIENTS];
 static uint32_t g_next_gc = 1;
 static GeoLoc g_loc;
 static bool g_gnss_running = false;
-static time_t g_gnss_start_ts = 0;
-static bool g_net_fallback_tried = false;
+static time_t g_last_gnss_fix_ts = 0;
+static time_t g_last_wps_ts = 0;
 
 static int gc_active_count(void) {
     int n = 0;
@@ -236,14 +236,12 @@ static void gc_sync_gnss(void) {
     if (want) {
         if (hw_cmd("GNSS_START", rep, sizeof(rep), 3000) && strstr(rep, "\"ok\":true")) {
             g_gnss_running = true;
-            g_gnss_start_ts = time(NULL);
-            g_net_fallback_tried = false;
+            g_last_wps_ts = 0; // trigger immediate Wi-Fi WPS fix + GNSS warm-start injection
             hwlog("GNSS started for GeoClue2 client(s)");
         }
     } else {
         hw_cmd("GNSS_STOP", rep, sizeof(rep), 2000);
         g_gnss_running = false;
-        g_gnss_start_ts = 0;
         hwlog("GNSS stopped (no active GeoClue2 clients)");
     }
     if (g_bus)
@@ -315,17 +313,32 @@ static void publish_location(double lat, double lon, double alt, double acc,
 }
 
 static void try_network_location_fallback(void) {
-    if (g_loc.valid && g_loc.is_gnss) return;
-    FILE *fp = popen("curl -fsS --max-time 4 http://ip-api.com/json/?fields=status,lat,lon,city 2>/dev/null", "r");
+    time_t now = time(NULL);
+    // If real hardware GNSS delivered a fresh fix in the last 12s, prefer hardware GNSS!
+    if (g_loc.valid && g_loc.is_gnss && (now - g_last_gnss_fix_ts) < 12) return;
+    const char *helper = "/usr/local/bin/oneos-wps-locate";
+    if (access(helper, X_OK) != 0) helper = "/tmp/x400/sensors/oneos-wps-locate";
+    FILE *fp = popen(access(helper, X_OK) == 0 ? helper :
+                     "curl -fsS --max-time 4 http://ip-api.com/json/?fields=status,lat,lon 2>/dev/null", "r");
     if (!fp) return;
     char buf[512];
     size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
     pclose(fp);
     buf[n] = '\0';
-    double lat = 0, lon = 0;
-    if (strstr(buf, "\"success\"") && json_dbl(buf, "lat", &lat) && json_dbl(buf, "lon", &lon)) {
-        hwlog("coarse network fallback fix: lat=%.4f lon=%.4f (awaiting GNSS lock)", lat, lon);
-        publish_location(lat, lon, -1.7976931348623157e+308, 3000.0, -1.0, -1.0, 0, false, "Network (awaiting GNSS)");
+    double lat = 0, lon = 0, acc = 3000.0;
+    bool ok = (strstr(buf, "\"ok\":true") || strstr(buf, "\"ok\": true") || strstr(buf, "\"success\"")) &&
+              json_dbl(buf, "lat", &lat) && json_dbl(buf, "lon", &lon);
+    if (!ok) return;
+    json_dbl(buf, "acc", &acc);
+    bool is_wifi = strstr(buf, "\"Wi-Fi\"") != NULL;
+    const char *desc = is_wifi ? "Wi-Fi Positioning (awaiting GNSS)" : "Network IP (awaiting GNSS)";
+    hwlog("%s fix: lat=%.6f lon=%.6f acc=%.0fm", is_wifi ? "Wi-Fi WPS" : "IP fallback", lat, lon, acc);
+    publish_location(lat, lon, -1.7976931348623157e+308, acc, -1.0, -1.0, 0, false, desc);
+    // Inject into Qualcomm IGnss so hardware satellite cold-start becomes a fast warm-start
+    if (is_wifi) {
+        char cmd[128], rep[128];
+        snprintf(cmd, sizeof(cmd), "GNSS_INJECT_LOC %.7f %.7f %.1f", lat, lon, acc);
+        hw_cmd(cmd, rep, sizeof(rep), 1500);
     }
 }
 
@@ -339,6 +352,7 @@ static void handle_hw_event(const char *line) {
     json_dbl(line, "speed", &spd);
     json_dbl(line, "bearing", &brg);
     json_i64(line, "ts", &ts_ms);
+    g_last_gnss_fix_ts = time(NULL);
     publish_location(lat, lon, alt, acc, spd, brg, ts_ms, true, "Hardware GNSS");
 }
 
@@ -348,8 +362,7 @@ static int gc_start(sd_bus_message *msg, void *ud, sd_bus_error *err) {
     c->active = true;
     gc_sync_gnss();
     if (g_gnss_running && !g_loc.valid) {
-        g_gnss_start_ts = time(NULL);
-        g_net_fallback_tried = false;
+        g_last_wps_ts = 0;
     }
     sd_bus_emit_properties_changed(g_bus, c->path, "org.freedesktop.GeoClue2.Client", "Active", NULL);
     if (g_loc.valid) {
@@ -548,10 +561,13 @@ static int run_system_daemon(void) {
             char line[1024];
             while (hw_read_line(line, sizeof(line), 0)) handle_hw_event(line);
         }
-        if (g_gnss_running && !g_net_fallback_tried && !g_loc.is_gnss &&
-            g_gnss_start_ts > 0 && (time(NULL) - g_gnss_start_ts) >= 2) {
-            g_net_fallback_tried = true;
-            try_network_location_fallback();
+        if (g_gnss_running) {
+            time_t now = time(NULL);
+            bool fresh_gnss = g_loc.valid && g_loc.is_gnss && (now - g_last_gnss_fix_ts) < 12;
+            if (!fresh_gnss && (g_last_wps_ts == 0 || (now - g_last_wps_ts) >= 15)) {
+                g_last_wps_ts = now;
+                try_network_location_fallback();
+            }
         }
     }
 

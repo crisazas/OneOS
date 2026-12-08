@@ -18,6 +18,8 @@ if [ "$1" = stop ]; then
   stop_pid bthci-pty -TERM
   stop_pid nm -TERM
   sleep 1
+  stop_pid volted -TERM
+  n=0; while [ $n -lt 20 ] && alive volted; do n=$((n + 1)); sleep 0.1; done
   stop_pid mm -TERM
   n=0; while [ $n -lt 20 ] && alive mm; do n=$((n + 1)); sleep 0.1; done
   stop_pid wpa -TERM
@@ -69,10 +71,15 @@ elif on wifi; then
     fi
     n=0; while [ $n -lt 50 ] && [ ! -S "$RUN/ril.sock" ]; do n=$((n + 1)); sleep 0.1; done
     if [ -S "$RUN/ril.sock" ] && [ -x "$G/oneos-mm" ]; then
-      "$G/oneos-mm" --socket "$RUN/ril.sock" </dev/null >> /tmp/oneos-mm.log 2>&1 &
+      "$G/oneos-mm" --socket "$RUN/ril.sock" --volte-socket "$RUN/volte.sock" </dev/null >> /tmp/oneos-mm.log 2>&1 &
       echo $! > "$RUN/mm.pid"
       sleep 0.8
       log "cellular: oneos-mm $(cat "$RUN/mm.pid") on $RUN/ril.sock"
+      if [ -x "$G/oneos-volted" ] && command -v python3 >/dev/null 2>&1; then
+        python3 "$G/oneos-volted" --ril-socket "$RUN/ril.sock" --socket "$RUN/volte.sock" --slot 0 </dev/null >> /tmp/oneos-volted.log 2>&1 &
+        echo $! > "$RUN/volted.pid"
+        log "cellular: oneos-volted $(cat "$RUN/volted.pid") started (VoLTE IMS)"
+      fi
     else
       log "cellular: ril.sock or oneos-mm missing"
     fi

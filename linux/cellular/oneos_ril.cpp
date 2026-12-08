@@ -66,8 +66,10 @@ struct RadioAbi {
     static constexpr uint32_t kSimSetResp       = 28;
     static constexpr uint32_t kSimGetStatus     = 9;
     static constexpr uint32_t kSimGetImsi       = 10;
+    static constexpr uint32_t kSimAuth          = 19; // requestIccSimAuthentication
     static constexpr uint32_t kSimRespStatus    = 10;
     static constexpr uint32_t kSimRespImsi      = 11;
+    static constexpr uint32_t kSimRespAuth      = 20; // requestIccSimAuthenticationResponse
 
     static constexpr const char *kNetDesc       = "android.hardware.radio.network.IRadioNetwork";
     static constexpr const char *kNetRespDesc   = "android.hardware.radio.network.IRadioNetworkResponse";
@@ -283,6 +285,7 @@ struct DataCallInfo {
     std::vector<std::string> addresses;
     std::vector<std::string> dnses;
     std::vector<std::string> gateways;
+    std::vector<std::string> pcscf;
     int32_t mtu_v4 = 1500;
     int32_t mtu_v6 = 1500;
 };
@@ -320,6 +323,7 @@ struct SlotState {
     std::string iccid;
     std::string eid;
     std::string aid;
+    std::string isim_aid;
     std::string imsi;
     std::string op_long;
     std::string op_short;
@@ -333,12 +337,22 @@ struct SlotState {
 
     bool has_data_call = false;
     DataCallInfo data_call;
+    bool has_ims_call = false;
+    DataCallInfo ims_call;
+    bool pending_is_ims = false;
     std::vector<int32_t> owned_cids;
 
     // Pending synchronous wait state
     int32_t last_data_serial = 0;
     int32_t last_data_error = -1;
     bool    last_data_done = false;
+
+    int32_t last_auth_serial = 0;
+    int32_t last_auth_error = -1;
+    int32_t last_auth_sw1 = 0;
+    int32_t last_auth_sw2 = 0;
+    std::string last_auth_resp;
+    bool    last_auth_done = false;
 
     int32_t last_sms_serial = 0;
     int32_t last_sms_error = -1;
@@ -402,8 +416,7 @@ static bool parse_data_call_result(const AParcel *p, DataCallInfo &dc, bool has_
     }
     read_string_vec(p, dc.dnses);
     read_string_vec(p, dc.gateways);
-    std::vector<std::string> pcscf;
-    read_string_vec(p, pcscf);
+    read_string_vec(p, dc.pcscf);
     if (g.has_more()) AParcel_readInt32(p, &dc.mtu_v4);
     if (g.has_more()) AParcel_readInt32(p, &dc.mtu_v6);
     return true;
@@ -574,7 +587,7 @@ static binder_status_t on_sim_tx(AIBinder *b, transaction_code_t code, const APa
             AParcel_readInt32(in, &cdmaIdx);
             AParcel_readInt32(in, &imsIdx);
 
-            std::string chosen_aid;
+            std::string chosen_aid, chosen_isim_aid;
             int32_t napps = 0;
             if (AParcel_readInt32(in, &napps) == STATUS_OK && napps > 0 && napps <= 32) {
                 for (int32_t i = 0; i < napps; i++) {
@@ -588,6 +601,8 @@ static binder_status_t on_sim_tx(AIBinder *b, transaction_code_t code, const APa
                     read_string(in, aid);
                     if (i == gsmIdx || (chosen_aid.empty() && !aid.empty() && (appType == 1 || appType == 2)))
                         chosen_aid = aid;
+                    if (i == imsIdx || (chosen_isim_aid.empty() && !aid.empty() && appType == 5))
+                        chosen_isim_aid = aid;
                 }
             }
             std::string atr, iccid, eid;
@@ -601,6 +616,7 @@ static binder_status_t on_sim_tx(AIBinder *b, transaction_code_t code, const APa
                 s->iccid = iccid;
                 s->eid = eid;
                 s->aid = chosen_aid;
+                s->isim_aid = chosen_isim_aid;
                 s->info_updates++;
                 s->cv.notify_all();
             }
@@ -615,6 +631,28 @@ static binder_status_t on_sim_tx(AIBinder *b, transaction_code_t code, const APa
             s->info_updates++;
             s->cv.notify_all();
         }
+    } else if (code == RadioAbi::kSimRespAuth) {
+        int32_t sw1 = 0, sw2 = 0;
+        std::string sim_resp;
+        if (ri.error == 0) {
+            ParcelableGuard ig(in, true);
+            if (ig.valid) {
+                AParcel_readInt32(in, &sw1);
+                AParcel_readInt32(in, &sw2);
+                read_string(in, sim_resp);
+            }
+        }
+        std::lock_guard<std::mutex> lk(s->mtx);
+        if (ri.serial == s->last_auth_serial) {
+            s->last_auth_error = ri.error;
+            s->last_auth_sw1 = sw1;
+            s->last_auth_sw2 = sw2;
+            s->last_auth_resp = sim_resp;
+            s->last_auth_done = true;
+            s->cv.notify_all();
+        }
+        logi("slot%d simAuth resp serial=%d err=%d sw=%02x%02x len=%zu",
+             s->slot + 1, ri.serial, ri.error, sw1 & 0xff, sw2 & 0xff, sim_resp.size());
     }
     return STATUS_OK;
 }
@@ -703,24 +741,28 @@ static binder_status_t on_data_tx(AIBinder *b, transaction_code_t code, const AP
             int32_t itype = 0, n = 0;
             AParcel_readInt32(in, &itype);
             AParcel_readInt32(in, &n);
-            bool found = false;
-            DataCallInfo best;
+            bool found_net = false, found_ims = false;
+            DataCallInfo best_net, best_ims;
             for (int32_t i = 0; i < n && i < 16; i++) {
                 DataCallInfo dc;
                 if (parse_data_call_result(in, dc, true) && dc.active > 0 && !dc.ifname.empty()) {
-                    best = dc;
-                    found = true;
+                    bool is_ims = !dc.pcscf.empty() || (s->has_ims_call && dc.cid == s->ims_call.cid);
+                    if (is_ims) { best_ims = dc; found_ims = true; }
+                    else { best_net = dc; found_net = true; }
                 }
             }
             {
                 std::lock_guard<std::mutex> lk(s->mtx);
-                s->has_data_call = found;
-                if (found) s->data_call = best;
+                s->has_data_call = found_net;
+                if (found_net) s->data_call = best_net;
                 else s->data_call = DataCallInfo{};
+                s->has_ims_call = found_ims;
+                if (found_ims) s->ims_call = best_ims;
+                else s->ims_call = DataCallInfo{};
             }
             char j[160];
             snprintf(j, sizeof(j), "{\"event\":\"data_changed\",\"slot\":%d,\"active\":%s,\"ifname\":\"%s\"}",
-                     s->slot, found ? "true" : "false", json_escape(found ? best.ifname : "").c_str());
+                     s->slot, found_net ? "true" : "false", json_escape(found_net ? best_net.ifname : "").c_str());
             broadcast_event(j);
         }
         return STATUS_OK;
@@ -733,42 +775,58 @@ static binder_status_t on_data_tx(AIBinder *b, transaction_code_t code, const AP
         DataCallInfo dc;
         if (ri.error == 0) parse_data_call_result(in, dc, true);
         std::lock_guard<std::mutex> lk(s->mtx);
+        bool is_ims = s->pending_is_ims || !dc.pcscf.empty();
         if (ri.error == 0 && dc.cause == 0 && !dc.ifname.empty()) {
-            s->has_data_call = true;
-            s->data_call = dc;
+            if (is_ims) {
+                s->has_ims_call = true;
+                s->ims_call = dc;
+            } else {
+                s->has_data_call = true;
+                s->data_call = dc;
+            }
             if (dc.cid >= 0) s->owned_cids.push_back(dc.cid);
         }
         if (ri.serial == s->last_data_serial) {
             s->last_data_error = (ri.error != 0) ? ri.error : dc.cause;
             s->last_data_done = true;
+            s->pending_is_ims = false;
             s->cv.notify_all();
         }
-        logi("slot%d setupDataCallResponse serial=%d err=%d cause=%d cid=%d active=%d if=%s naddr=%zu",
-             s->slot + 1, ri.serial, ri.error, dc.cause, dc.cid, dc.active, dc.ifname.c_str(), dc.addresses.size());
+        logi("slot%d setupDataCallResponse(%s) serial=%d err=%d cause=%d cid=%d active=%d if=%s naddr=%zu npcscf=%zu",
+             s->slot + 1, is_ims ? "ims" : "net", ri.serial, ri.error, dc.cause, dc.cid, dc.active,
+             dc.ifname.c_str(), dc.addresses.size(), dc.pcscf.size());
     } else if (code == RadioAbi::kDataRespDeact) {
         std::lock_guard<std::mutex> lk(s->mtx);
-        s->has_data_call = false;
-        s->data_call = DataCallInfo{};
+        if (s->pending_is_ims) {
+            s->has_ims_call = false;
+            s->ims_call = DataCallInfo{};
+        } else {
+            s->has_data_call = false;
+            s->data_call = DataCallInfo{};
+        }
         if (ri.serial == s->last_data_serial) {
             s->last_data_error = ri.error;
             s->last_data_done = true;
+            s->pending_is_ims = false;
             s->cv.notify_all();
         }
     } else if (code == RadioAbi::kDataRespList && ri.error == 0) {
         int32_t n = 0;
         AParcel_readInt32(in, &n);
-        bool found = false;
-        DataCallInfo best;
+        bool found_net = false, found_ims = false;
+        DataCallInfo best_net, best_ims;
         for (int32_t i = 0; i < n && i < 16; i++) {
             DataCallInfo dc;
             if (parse_data_call_result(in, dc, true) && dc.active > 0 && !dc.ifname.empty()) {
-                best = dc;
-                found = true;
+                bool is_ims = !dc.pcscf.empty() || (s->has_ims_call && dc.cid == s->ims_call.cid);
+                if (is_ims) { best_ims = dc; found_ims = true; }
+                else { best_net = dc; found_net = true; }
             }
         }
         std::lock_guard<std::mutex> lk(s->mtx);
-        s->has_data_call = found;
-        if (found) s->data_call = best;
+        s->has_data_call = found_net;
+        if (found_net) s->data_call = best_net;
+        if (found_ims) { s->has_ims_call = true; s->ims_call = best_ims; }
         s->info_updates++;
         s->cv.notify_all();
     }
@@ -1067,24 +1125,26 @@ static void refresh_slot(SlotState &s, int wait_ms = 600) {
 }
 
 static int32_t do_data_up(SlotState &s, const std::string &apn, const std::string &user,
-                          const std::string &pass, bool roaming, int32_t proto) {
+                          const std::string &pass, bool roaming, int32_t proto, bool is_ims = false) {
     if (!s.data_svc) return -1;
 
-    // 1. DSDS: ensure the other slot releases data allowance if idle, then allow data on this slot
-    int other = (s.slot == 0) ? 1 : 0;
-    if (g_slots[other].data_svc) {
-        bool other_active = false;
-        {
-            std::lock_guard<std::mutex> lk(g_slots[other].mtx);
-            other_active = g_slots[other].has_data_call;
-        }
-        if (!other_active) {
-            AParcel *in = nullptr, *out = nullptr;
-            if (AIBinder_prepareTransaction(g_slots[other].data_svc, &in) == STATUS_OK) {
-                AParcel_writeInt32(in, g_serial.fetch_add(1));
-                AParcel_writeBool(in, false);
-                AIBinder_transact(g_slots[other].data_svc, RadioAbi::kDataSetAllowed, &in, &out, FLAG_ONEWAY);
-                if (out) AParcel_delete(out);
+    // 1. DSDS: for default internet data, ensure other slot releases data allowance if idle
+    if (!is_ims) {
+        int other = (s.slot == 0) ? 1 : 0;
+        if (g_slots[other].data_svc) {
+            bool other_active = false;
+            {
+                std::lock_guard<std::mutex> lk(g_slots[other].mtx);
+                other_active = g_slots[other].has_data_call;
+            }
+            if (!other_active) {
+                AParcel *in = nullptr, *out = nullptr;
+                if (AIBinder_prepareTransaction(g_slots[other].data_svc, &in) == STATUS_OK) {
+                    AParcel_writeInt32(in, g_serial.fetch_add(1));
+                    AParcel_writeBool(in, false);
+                    AIBinder_transact(g_slots[other].data_svc, RadioAbi::kDataSetAllowed, &in, &out, FLAG_ONEWAY);
+                    if (out) AParcel_delete(out);
+                }
             }
         }
     }
@@ -1113,6 +1173,7 @@ static int32_t do_data_up(SlotState &s, const std::string &apn, const std::strin
         s.last_data_serial = ser;
         s.last_data_error = -1;
         s.last_data_done = false;
+        s.pending_is_ims = is_ims;
     }
 
     AParcel *in = nullptr, *out = nullptr;
@@ -1125,7 +1186,7 @@ static int32_t do_data_up(SlotState &s, const std::string &apn, const std::strin
     AParcel_writeInt32(in, 1);
     int32_t dp_start = AParcel_getDataPosition(in);
     AParcel_writeInt32(in, 0); // size placeholder
-    AParcel_writeInt32(in, 0); // profileId = DEFAULT
+    AParcel_writeInt32(in, is_ims ? 2 : 0); // profileId (0=DEFAULT, 2=IMS)
     write_string(in, apn);
     AParcel_writeInt32(in, proto); // protocol (0=IP, 1=IPV6, 2=IPV4V6)
     AParcel_writeInt32(in, proto); // roamingProtocol
@@ -1137,7 +1198,7 @@ static int32_t do_data_up(SlotState &s, const std::string &apn, const std::strin
     AParcel_writeInt32(in, 0); // maxConns
     AParcel_writeInt32(in, 0); // waitTime
     AParcel_writeBool(in, true); // enabled
-    AParcel_writeInt32(in, 17); // supportedApnTypesBitmask = DEFAULT (1) | SUPL (16)
+    AParcel_writeInt32(in, is_ims ? 64 : 17); // supportedApnTypesBitmask (64=IMS, 17=DEFAULT|SUPL)
     AParcel_writeInt32(in, 0); // bearerBitmask = ALL
     AParcel_writeInt32(in, 0); // mtuV4
     AParcel_writeInt32(in, 0); // mtuV6
@@ -1391,6 +1452,72 @@ static std::string do_voice_list(SlotState &s) {
     return calls_to_json(s.calls);
 }
 
+static int32_t do_sim_auth(SlotState &s, const std::string &auth_b64, bool use_usim,
+                           int32_t &sw1_out, int32_t &sw2_out, std::string &resp_out) {
+    if (!s.sim_svc) return -1;
+    std::string aid;
+    {
+        std::lock_guard<std::mutex> lk(s.mtx);
+        aid = (!use_usim && !s.isim_aid.empty()) ? s.isim_aid : s.aid;
+    }
+    if (aid.empty()) return -2;
+    int32_t ser = g_serial.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lk(s.mtx);
+        s.last_auth_serial = ser;
+        s.last_auth_error = -1;
+        s.last_auth_sw1 = 0;
+        s.last_auth_sw2 = 0;
+        s.last_auth_resp.clear();
+        s.last_auth_done = false;
+    }
+    AParcel *in = nullptr, *out = nullptr;
+    if (AIBinder_prepareTransaction(s.sim_svc, &in) != STATUS_OK) return -1;
+    AParcel_writeInt32(in, ser);
+    AParcel_writeInt32(in, 129); // AUTH_CONTEXT_EAP_AKA (0x81)
+    write_string(in, auth_b64);
+    write_string(in, aid);
+    binder_status_t st = AIBinder_transact(s.sim_svc, RadioAbi::kSimAuth, &in, &out, FLAG_ONEWAY);
+    if (out) AParcel_delete(out);
+    if (st != STATUS_OK) return -2;
+    std::unique_lock<std::mutex> lk(s.mtx);
+    if (!s.cv.wait_for(lk, std::chrono::seconds(8), [&] { return s.last_auth_done; }))
+        return -110;
+    sw1_out = s.last_auth_sw1;
+    sw2_out = s.last_auth_sw2;
+    resp_out = s.last_auth_resp;
+    return s.last_auth_error;
+}
+
+static std::string ims_to_json(SlotState &s) {
+    std::lock_guard<std::mutex> lk(s.mtx);
+    auto vec_j = [](const std::vector<std::string> &v) {
+        std::ostringstream o;
+        o << "[";
+        for (size_t i = 0; i < v.size(); i++) {
+            if (i) o << ",";
+            o << "\"" << json_escape(v[i]) << "\"";
+        }
+        o << "]";
+        return o.str();
+    };
+    std::ostringstream o;
+    o << "{\"active\":" << (s.has_ims_call ? "true" : "false")
+      << ",\"cid\":" << s.ims_call.cid
+      << ",\"ifname\":\"" << json_escape(s.ims_call.ifname) << "\""
+      << ",\"addresses\":" << vec_j(s.ims_call.addresses)
+      << ",\"pcscf\":" << vec_j(s.ims_call.pcscf)
+      << ",\"dnses\":" << vec_j(s.ims_call.dnses)
+      << ",\"gateways\":" << vec_j(s.ims_call.gateways)
+      << ",\"mtu_v6\":" << s.ims_call.mtu_v6
+      << ",\"imsi\":\"" << json_escape(s.imsi) << "\""
+      << ",\"imei\":\"" << json_escape(s.imei) << "\""
+      << ",\"op_code\":\"" << json_escape(s.op_numeric) << "\""
+      << ",\"isim_aid\":\"" << json_escape(s.isim_aid) << "\""
+      << ",\"usim_aid\":\"" << json_escape(s.aid) << "\"}";
+    return o.str();
+}
+
 static std::string handle_cmd(const std::string &line) {
     std::istringstream iss(line);
     std::string cmd;
@@ -1475,6 +1602,52 @@ static std::string handle_cmd(const std::string &line) {
         iss >> slot;
         if (slot < 0 || slot >= kNumSlots) return "{\"ok\":false,\"calls\":[]}";
         return "{\"ok\":true,\"calls\":" + do_voice_list(g_slots[slot]) + "}";
+    }
+    if (cmd == "IMS_UP") {
+        int slot = 0;
+        std::string apn = "ims";
+        iss >> slot;
+        if (iss >> apn) {}
+        if (slot < 0 || slot >= kNumSlots) return "{\"ok\":false,\"error\":\"bad_slot\"}";
+        int32_t err = do_data_up(g_slots[slot], apn, "", "", true, 2, true);
+        return std::string("{\"ok\":") + (err == 0 ? "true" : "false") +
+               ",\"error\":" + std::to_string(err) + ",\"ims\":" + ims_to_json(g_slots[slot]) + "}";
+    }
+    if (cmd == "IMS_STATUS") {
+        int slot = 0;
+        iss >> slot;
+        if (slot < 0 || slot >= kNumSlots) return "{\"ok\":false,\"error\":\"bad_slot\"}";
+        return "{\"ok\":true,\"ims\":" + ims_to_json(g_slots[slot]) + "}";
+    }
+    if (cmd == "IMS_DOWN") {
+        int slot = 0;
+        iss >> slot;
+        if (slot < 0 || slot >= kNumSlots) return "{\"ok\":false,\"error\":\"bad_slot\"}";
+        int32_t cid = -1;
+        {
+            std::lock_guard<std::mutex> lk(g_slots[slot].mtx);
+            if (g_slots[slot].has_ims_call) {
+                cid = g_slots[slot].ims_call.cid;
+                g_slots[slot].pending_is_ims = true;
+            }
+        }
+        int32_t err = (cid >= 0) ? do_data_down(g_slots[slot], cid) : 0;
+        return std::string("{\"ok\":") + (err == 0 ? "true" : "false") + "}";
+    }
+    if (cmd == "SIM_AUTH") {
+        int slot = 0;
+        std::string auth_b64, mode;
+        iss >> slot >> auth_b64 >> mode;
+        if (slot < 0 || slot >= kNumSlots || auth_b64.empty())
+            return "{\"ok\":false,\"error\":\"bad_args\"}";
+        int32_t sw1 = 0, sw2 = 0;
+        std::string resp;
+        int32_t err = do_sim_auth(g_slots[slot], auth_b64, mode == "usim", sw1, sw2, resp);
+        return std::string("{\"ok\":") + (err == 0 ? "true" : "false") +
+               ",\"error\":" + std::to_string(err) +
+               ",\"sw1\":" + std::to_string(sw1) +
+               ",\"sw2\":" + std::to_string(sw2) +
+               ",\"response\":\"" + json_escape(resp) + "\"}";
     }
     return "{\"ok\":false,\"error\":\"unknown_cmd\"}";
 }

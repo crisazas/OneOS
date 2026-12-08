@@ -30,6 +30,11 @@ if [ -f "$G/flashlight-main.qml" ] && [ -x "$G/oneos-hwd" ] && [ -d /usr/share/p
   chmod 644 "$FL_OVR/metadata.json" "$FL_OVR/contents/ui/main.qml" 2>/dev/null || true
 fi
 
+# Install precision Wi-Fi Positioning helper (Apple WPS + IP fallback) for oneos-hwd GeoClue2
+if [ -f "$G/oneos-wps-locate" ]; then
+  install -m 755 "$G/oneos-wps-locate" /usr/local/bin/oneos-wps-locate 2>/dev/null || true
+fi
+
 # Start guest hardware daemon (org.oneos.Hardware + org.freedesktop.GeoClue2 on system bus,
 # org.sigxcpu.Feedback + Haptic on user session bus) when host oneos_hw socket is present.
 if [ -x "$G/oneos-hwd" ]; then

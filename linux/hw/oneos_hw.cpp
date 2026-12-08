@@ -66,6 +66,7 @@ static constexpr uint32_t    kGnssClose  = 2;
 static constexpr uint32_t    kGnssStart  = 14;
 static constexpr uint32_t    kGnssStop   = 15;
 static constexpr uint32_t    kGnssInjTm  = 16;
+static constexpr uint32_t    kGnssInjLoc = 17;
 static constexpr uint32_t    kGnssSetPos = 20;
 static constexpr uint32_t    kGnssCbLoc  = 4;
 static constexpr uint32_t    kGnssCbStat = 2;
@@ -404,6 +405,56 @@ static bool gnss_start() {
     return ok;
 }
 
+static bool gnss_inject_location(double lat, double lon, double acc) {
+    std::lock_guard<std::mutex> lk(g_hw_mtx);
+    if (!g_gnss) return false;
+    AParcel *in = nullptr, *out = nullptr;
+    if (AIBinder_prepareTransaction(g_gnss, &in) != STATUS_OK) return false;
+
+    struct timespec rt {}, mt {};
+    clock_gettime(CLOCK_REALTIME, &rt);
+    clock_gettime(CLOCK_BOOTTIME, &mt);
+    int64_t utc_ms = static_cast<int64_t>(rt.tv_sec) * 1000LL + rt.tv_nsec / 1000000LL;
+    int64_t mono_ns = static_cast<int64_t>(mt.tv_sec) * 1000000000LL + mt.tv_nsec;
+
+    AParcel_writeInt32(in, 1); // non-null GnssLocation
+    int32_t loc_start = AParcel_getDataPosition(in);
+    AParcel_writeInt32(in, 0);          // size placeholder
+    AParcel_writeInt32(in, 0x01 | 0x10); // HAS_LAT_LONG | HAS_HORIZONTAL_ACCURACY
+    AParcel_writeDouble(in, lat);
+    AParcel_writeDouble(in, lon);
+    AParcel_writeDouble(in, 0.0); // alt
+    AParcel_writeDouble(in, 0.0); // speed
+    AParcel_writeDouble(in, 0.0); // bearing
+    AParcel_writeDouble(in, acc > 0.0 ? acc : 50.0);
+    AParcel_writeDouble(in, 0.0); // vert acc
+    AParcel_writeDouble(in, 0.0); // speed acc
+    AParcel_writeDouble(in, 0.0); // bearing acc
+    AParcel_writeInt64(in, utc_ms);
+    AParcel_writeInt32(in, 1); // non-null ElapsedRealtime
+    int32_t er_start = AParcel_getDataPosition(in);
+    AParcel_writeInt32(in, 0); // size placeholder
+    AParcel_writeInt32(in, 3); // HAS_TIMESTAMP_NS | HAS_TIME_UNCERTAINTY_NS
+    AParcel_writeInt64(in, mono_ns);
+    AParcel_writeDouble(in, 1000000000.0);
+    int32_t er_end = AParcel_getDataPosition(in);
+    AParcel_setDataPosition(in, er_start);
+    AParcel_writeInt32(in, er_end - er_start);
+    AParcel_setDataPosition(in, er_end);
+
+    int32_t loc_end = AParcel_getDataPosition(in);
+    AParcel_setDataPosition(in, loc_start);
+    AParcel_writeInt32(in, loc_end - loc_start);
+    AParcel_setDataPosition(in, loc_end);
+
+    binder_status_t st = AIBinder_transact(g_gnss, kGnssInjLoc, &in, &out, 0);
+    int32_t ex = -1;
+    if (st == STATUS_OK && out) AParcel_readInt32(out, &ex);
+    if (out) AParcel_delete(out);
+    logi("IGnss::injectLocation(%.5f,%.5f,%.0fm) st=%d ex=%d", lat, lon, acc, st, ex);
+    return st == STATUS_OK && ex == 0;
+}
+
 static bool gnss_stop() {
     std::lock_guard<std::mutex> lk(g_hw_mtx);
     if (!g_gnss) { g_gnss_active = false; return true; }
@@ -455,6 +506,13 @@ static std::string handle_cmd(const std::string &line) {
     if (cmd == "GNSS_STOP") {
         gnss_stop();
         return "{\"ok\":true}";
+    }
+    if (cmd == "GNSS_INJECT_LOC") {
+        double lat = 0.0, lon = 0.0, acc = 50.0;
+        if (!(ss >> lat >> lon)) return "{\"ok\":false}";
+        ss >> acc;
+        bool ok = gnss_inject_location(lat, lon, acc);
+        return std::string("{\"ok\":") + (ok ? "true" : "false") + "}";
     }
     if (cmd == "GNSS_STATUS") {
         return std::string("{\"ok\":true,\"active\":") + (g_gnss_active ? "true" : "false") +

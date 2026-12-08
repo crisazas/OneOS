@@ -224,12 +224,16 @@ typedef struct {
     sd_bus_slot *bearer_vt;
     bool is_esim_hint;
     char label_hint[64];
+    bool volte_reg;
+    char own_number[32];
 } ModemSlot;
 
 static volatile sig_atomic_t g_stop = 0;
 static sd_bus *g_bus = NULL;
 static int g_ril_fd = -1;
 static char g_sock_path[256] = "/run/x400-radio/ril.sock";
+static int g_volte_fd = -1;
+static char g_volte_sock_path[256] = "/run/x400-radio/volte.sock";
 static ModemSlot g_slots[NUM_SLOTS];
 static SmsObj g_sms[MAX_SMS];
 static uint32_t g_next_sms_id = 1;
@@ -773,6 +777,100 @@ static bool ril_request(const char *cmd, char *reply, size_t reply_sz, int timeo
     return false;
 }
 
+// ---- Optional native VoLTE daemon (oneos-volted) client ----
+
+static char g_vrx_buf[8192];
+static size_t g_vrx_len = 0;
+
+static void volte_close(void) {
+    if (g_volte_fd >= 0) {
+        close(g_volte_fd);
+        g_volte_fd = -1;
+    }
+    g_vrx_len = 0;
+    for (int i = 0; i < NUM_SLOTS; i++) g_slots[i].volte_reg = false;
+}
+
+static bool volte_connect(void) {
+    if (g_volte_fd >= 0) return true;
+    if (!g_volte_sock_path[0]) return false;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof(sa.sun_path), "%.107s", g_volte_sock_path);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        close(fd);
+        return false;
+    }
+    g_volte_fd = fd;
+    mmlog("connected to VoLTE daemon %s", g_volte_sock_path);
+    return true;
+}
+
+static bool volte_read_line(char *out, size_t out_sz, int timeout_ms) {
+    while (1) {
+        char *nl = memchr(g_vrx_buf, '\n', g_vrx_len);
+        if (nl) {
+            size_t len = (size_t)(nl - g_vrx_buf);
+            size_t copy = len < out_sz - 1 ? len : out_sz - 1;
+            memcpy(out, g_vrx_buf, copy);
+            out[copy] = '\0';
+            if (copy > 0 && out[copy - 1] == '\r') out[copy - 1] = '\0';
+            size_t rem = g_vrx_len - (len + 1);
+            if (rem > 0) memmove(g_vrx_buf, nl + 1, rem);
+            g_vrx_len = rem;
+            return true;
+        }
+        if (g_volte_fd < 0) return false;
+        struct pollfd pf = { .fd = g_volte_fd, .events = POLLIN };
+        int pr = poll(&pf, 1, timeout_ms);
+        if (pr <= 0) return false;
+        if (g_vrx_len >= sizeof(g_vrx_buf) - 1) g_vrx_len = 0;
+        ssize_t r = recv(g_volte_fd, g_vrx_buf + g_vrx_len, sizeof(g_vrx_buf) - 1 - g_vrx_len, 0);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            volte_close();
+            return false;
+        }
+        g_vrx_len += (size_t)r;
+    }
+}
+
+static bool volte_request(const char *cmd, char *reply, size_t reply_sz, int timeout_ms) {
+    if (!volte_connect()) return false;
+    char line[512];
+    int n = snprintf(line, sizeof(line), "%s\n", cmd);
+    if (n <= 0 || (size_t)n >= sizeof(line)) return false;
+    size_t sent = 0;
+    while (sent < (size_t)n) {
+        ssize_t w = send(g_volte_fd, line + sent, (size_t)n - sent, MSG_NOSIGNAL);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            volte_close();
+            return false;
+        }
+        sent += (size_t)w;
+    }
+    for (int tries = 0; tries < 16; tries++) {
+        if (!volte_read_line(reply, reply_sz, timeout_ms)) return false;
+        if (strstr(reply, "\"event\":")) {
+            handle_ril_event(reply);
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool voice_request(int slot, const char *cmd, char *reply, size_t reply_sz, int timeout_ms) {
+    if (slot >= 0 && slot < NUM_SLOTS && g_slots[slot].volte_reg && g_volte_fd >= 0) {
+        if (volte_request(cmd, reply, reply_sz, timeout_ms)) return true;
+    }
+    return ril_request(cmd, reply, reply_sz, timeout_ms);
+}
+
 // ---- D-Bus notification helpers ----
 
 static void emit_modem_state_update(ModemSlot *m, uint32_t reason) {
@@ -895,8 +993,8 @@ static CallObj *alloc_call(int slot, int gsm_index, int32_t state, int32_t reaso
                     g_calls[i].vtable_slot = NULL;
                 }
                 if (g_bus && om->registered_dbus) {
-                    sd_bus_emit_signal(g_bus, om->modem_path, MM_IFACE_VOICE, "CallDeleted", "o", g_calls[i].path);
                     sd_bus_emit_properties_changed(g_bus, om->modem_path, MM_IFACE_VOICE, "Calls", NULL);
+                    sd_bus_emit_signal(g_bus, om->modem_path, MM_IFACE_VOICE, "CallDeleted", "o", g_calls[i].path);
                 }
                 g_calls[i].used = false;
                 c = &g_calls[i];
@@ -917,8 +1015,10 @@ static CallObj *alloc_call(int slot, int gsm_index, int32_t state, int32_t reaso
     snprintf(c->number, sizeof(c->number), "%.63s", number ? number : "");
     register_call_dbus(c);
     if (g_bus && slot >= 0 && slot < NUM_SLOTS && g_slots[slot].registered_dbus) {
-        sd_bus_emit_signal(g_bus, g_slots[slot].modem_path, MM_IFACE_VOICE, "CallAdded", "o", c->path);
+        // Emit PropertiesChanged("Calls") BEFORE CallAdded so libmm-glib's cached Calls
+        // property already contains the new call when CallsMMOrigin's call-added handler runs!
         sd_bus_emit_properties_changed(g_bus, g_slots[slot].modem_path, MM_IFACE_VOICE, "Calls", NULL);
+        sd_bus_emit_signal(g_bus, g_slots[slot].modem_path, MM_IFACE_VOICE, "CallAdded", "o", c->path);
     }
     return c;
 }
@@ -1045,6 +1145,16 @@ static void handle_ril_event(const char *line) {
         }
     } else if (strcmp(ev, "calls") == 0) {
         sync_calls_from_json(slot, line);
+    } else if (strcmp(ev, "volte_state") == 0) {
+        bool reg = false;
+        char num[32] = "";
+        json_get_bool(line, "registered", &reg);
+        json_get_str(line, "number", num, sizeof(num));
+        m->volte_reg = reg;
+        if (num[0]) snprintf(m->own_number, sizeof(m->own_number), "%.31s", num);
+        mmlog("slot%d VoLTE %s (number='%s')", slot + 1, reg ? "REGISTERED" : "offline", m->own_number);
+        if (g_bus && m->registered_dbus && m->own_number[0])
+            sd_bus_emit_properties_changed(g_bus, m->modem_path, MM_IFACE_MODEM, "OwnNumbers", NULL);
     }
 }
 
@@ -1324,8 +1434,10 @@ static int modem_prop_get(sd_bus *bus, const char *path, const char *iface, cons
     }
     if (strcmp(prop, "SignalQuality") == 0)
         return sd_bus_message_append(reply, "(ub)", m->signal_pct, 1);
-    if (strcmp(prop, "OwnNumbers") == 0)
+    if (strcmp(prop, "OwnNumbers") == 0) {
+        if (m->own_number[0]) return sd_bus_message_append(reply, "as", 1, m->own_number);
         return sd_bus_message_append(reply, "as", 0);
+    }
     if (strcmp(prop, "PowerState") == 0)
         return sd_bus_message_append(reply, "u", (uint32_t)(m->enabled ? MM_POWER_ON : MM_POWER_LOW));
     if (strcmp(prop, "SupportedModes") == 0) {
@@ -1875,9 +1987,10 @@ static void call_do_hangup(CallObj *c) {
     if (idx <= 0 && c->direction == MM_CALL_DIR_OUTGOING) idx = 1;
     char cmd[64], resp[256];
     snprintf(cmd, sizeof(cmd), "CALL_HANGUP %d %d", c->slot, idx);
-    ril_request(cmd, resp, sizeof(resp), 8000);
+    voice_request(c->slot, cmd, resp, sizeof(resp), 8000);
     set_call_state(c, MM_CALL_STATE_TERMINATED, MM_CALL_REASON_TERMINATED);
-    mmlog("slot%d hangup %s (idx=%d)", c->slot + 1, c->path, idx);
+    mmlog("slot%d hangup %s (idx=%d, %s)", c->slot + 1, c->path, idx,
+          g_slots[c->slot].volte_reg ? "VoLTE" : "CS");
 }
 
 static int call_start(sd_bus_message *msg, void *ud, sd_bus_error *err) {
@@ -1901,10 +2014,11 @@ static int call_start(sd_bus_message *msg, void *ud, sd_bus_error *err) {
     }
     char cmd[128], resp[512];
     snprintf(cmd, sizeof(cmd), "CALL_DIAL %d %s", c->slot, clean);
-    mmlog("slot%d dialing %s (%s)", c->slot + 1, clean, c->path);
-    if (!ril_request(cmd, resp, sizeof(resp), 12000)) {
+    mmlog("slot%d dialing %s (%s via %s)", c->slot + 1, clean, c->path,
+          g_slots[c->slot].volte_reg ? "VoLTE" : "CS");
+    if (!voice_request(c->slot, cmd, resp, sizeof(resp), 12000)) {
         set_call_state(c, MM_CALL_STATE_TERMINATED, MM_CALL_REASON_ERROR);
-        sd_bus_error_set(err, "org.freedesktop.ModemManager1.Error.Core.Failed", "RIL dial timeout");
+        sd_bus_error_set(err, "org.freedesktop.ModemManager1.Error.Core.Failed", "Dial timeout");
         return -EIO;
     }
     bool ok = false;
@@ -1915,7 +2029,7 @@ static int call_start(sd_bus_message *msg, void *ud, sd_bus_error *err) {
         mmlog("slot%d dial failed (err=%d): %s", c->slot + 1, code, resp);
         set_call_state(c, MM_CALL_STATE_TERMINATED, MM_CALL_REASON_ERROR);
         sd_bus_error_setf(err, "org.freedesktop.ModemManager1.Error.Core.Failed",
-                          "IRadioVoice::dial failed (code=%d)", code);
+                          "Voice dial failed (code=%d)", code);
         return -EIO;
     }
     if (c->state == MM_CALL_STATE_UNKNOWN)
@@ -1927,14 +2041,14 @@ static int call_accept(sd_bus_message *msg, void *ud, sd_bus_error *err) {
     CallObj *c = ud;
     char cmd[64], resp[256];
     snprintf(cmd, sizeof(cmd), "CALL_ACCEPT %d", c->slot);
-    if (!ril_request(cmd, resp, sizeof(resp), 8000)) {
-        sd_bus_error_set(err, "org.freedesktop.ModemManager1.Error.Core.Failed", "RIL accept timeout");
+    if (!voice_request(c->slot, cmd, resp, sizeof(resp), 8000)) {
+        sd_bus_error_set(err, "org.freedesktop.ModemManager1.Error.Core.Failed", "Accept timeout");
         return -EIO;
     }
     bool ok = false;
     json_get_bool(resp, "ok", &ok);
     if (!ok) {
-        sd_bus_error_set(err, "org.freedesktop.ModemManager1.Error.Core.Failed", "IRadioVoice::acceptCall failed");
+        sd_bus_error_set(err, "org.freedesktop.ModemManager1.Error.Core.Failed", "Voice accept failed");
         return -EIO;
     }
     set_call_state(c, MM_CALL_STATE_ACTIVE, MM_CALL_REASON_ACCEPTED);
@@ -1958,7 +2072,7 @@ static int call_send_dtmf(sd_bus_message *msg, void *ud, sd_bus_error *err) {
         if ((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'D') || ch == '*' || ch == '#') {
             char cmd[64], resp[128];
             snprintf(cmd, sizeof(cmd), "CALL_DTMF %d %c", c->slot, ch);
-            ril_request(cmd, resp, sizeof(resp), 3000);
+            voice_request(c->slot, cmd, resp, sizeof(resp), 3000);
         }
     }
     return sd_bus_reply_method_return(msg, "");
@@ -2073,8 +2187,8 @@ static int voice_delete_call(sd_bus_message *msg, void *ud, sd_bus_error *err) {
                     g_calls[i].vtable_slot = NULL;
                 }
                 g_calls[i].used = false;
-                sd_bus_emit_signal(g_bus, m->modem_path, MM_IFACE_VOICE, "CallDeleted", "o", p);
                 sd_bus_emit_properties_changed(g_bus, m->modem_path, MM_IFACE_VOICE, "Calls", NULL);
+                sd_bus_emit_signal(g_bus, m->modem_path, MM_IFACE_VOICE, "CallDeleted", "o", p);
                 break;
             }
         }
@@ -2099,7 +2213,7 @@ static int voice_accept_next(sd_bus_message *msg, void *ud, sd_bus_error *err) {
     ModemSlot *m = ud;
     char cmd[64], resp[256];
     snprintf(cmd, sizeof(cmd), "CALL_ACCEPT %d", m->idx);
-    ril_request(cmd, resp, sizeof(resp), 8000);
+    voice_request(m->idx, cmd, resp, sizeof(resp), 8000);
     return sd_bus_reply_method_return(msg, "");
 }
 
@@ -2308,6 +2422,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc)
             snprintf(g_sock_path, sizeof(g_sock_path), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--volte-socket") == 0 && i + 1 < argc)
+            snprintf(g_volte_sock_path, sizeof(g_volte_sock_path), "%s", argv[++i]);
     }
 
     for (int i = 0; i < NUM_SLOTS; i++) {
@@ -2395,15 +2511,24 @@ int main(int argc, char **argv) {
 
         int bus_fd = sd_bus_get_fd(g_bus);
         int bus_ev = sd_bus_get_events(g_bus);
-        struct pollfd pfs[2];
+        struct pollfd pfs[3];
         int npfs = 0;
+        int ril_pi = -1, volte_pi = -1;
         pfs[npfs].fd = bus_fd;
         pfs[npfs].events = (short)bus_ev;
         pfs[npfs].revents = 0;
         npfs++;
 
         if (g_ril_fd >= 0) {
+            ril_pi = npfs;
             pfs[npfs].fd = g_ril_fd;
+            pfs[npfs].events = POLLIN;
+            pfs[npfs].revents = 0;
+            npfs++;
+        }
+        if (g_volte_fd >= 0) {
+            volte_pi = npfs;
+            pfs[npfs].fd = g_volte_fd;
             pfs[npfs].events = POLLIN;
             pfs[npfs].revents = 0;
             npfs++;
@@ -2412,7 +2537,7 @@ int main(int argc, char **argv) {
         int pr = poll(pfs, (nfds_t)npfs, 1000);
         if (pr < 0 && errno != EINTR) break;
 
-        if (npfs > 1 && (pfs[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+        if (ril_pi >= 0 && (pfs[ril_pi].revents & (POLLIN | POLLHUP | POLLERR))) {
             char line[4096];
             while (ril_read_line(line, sizeof(line), 0)) {
                 if (strstr(line, "\"event\":")) {
@@ -2422,6 +2547,15 @@ int main(int argc, char **argv) {
                 }
             }
         }
+        if (volte_pi >= 0 && (pfs[volte_pi].revents & (POLLIN | POLLHUP | POLLERR))) {
+            char line[4096];
+            while (volte_read_line(line, sizeof(line), 0)) {
+                if (strstr(line, "\"event\":"))
+                    handle_ril_event(line);
+            }
+        }
+
+        if (g_volte_fd < 0) volte_connect();
 
         time_t now = time(NULL);
         if (now - last_poll >= 10) {
@@ -2435,6 +2569,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < NUM_SLOTS; i++) {
         if (g_slots[i].bearer_active) modem_do_disconnect(&g_slots[i]);
     }
+    volte_close();
     ril_close();
     if (root_slot) sd_bus_slot_unref(root_slot);
     if (om_slot) sd_bus_slot_unref(om_slot);
