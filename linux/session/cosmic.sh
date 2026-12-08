@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # OneOS Linux: COSMIC (System76) direct zero-copy Wayland launcher (wlhost -> X400Display).
 # Sourced by linux/common/session-inner.sh after linux/session/common.sh.
+# shellcheck disable=SC2154
 
 echo "x400: desktop environment = COSMIC (direct zero-copy wlhost -> X400Display)" >> /tmp/gpu-choice.txt
 rm -f "$XDG_RUNTIME_DIR/wayland-host" "$XDG_RUNTIME_DIR/wayland-host.lock" /tmp/fb/fb.bin /tmp/fb/fb.bin.sock

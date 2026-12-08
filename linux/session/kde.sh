@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # OneOS Linux: KDE Plasma Desktop & KDE Plasma Mobile (KWin 6 Wayland DRM/virtual) launcher.
 # Sourced by linux/common/session-inner.sh after linux/session/common.sh.
+# shellcheck disable=SC2154
 
 # Build KWin command line + LD_PRELOAD list cleanly
 KWIN=kwin_wayland
@@ -434,7 +435,12 @@ fi
 
 sleep 1
 if [ "${DISPLAY_BACKEND:-wlhost}" != drm ]; then
-  /tmp/inputd --touch "$TOUCH_DEV" --pen $([ "$PEND" = 1 ] || [ "$DEV_HAS_PEN" != 1 ] && echo none || echo "$PEN_DEV") --rot "$DISP_ROT" --size "${DISP_W}x${DISP_H}" --grab > /tmp/inputd.log 2>&1 &
+  if [ "$PEND" = 1 ] || [ "$DEV_HAS_PEN" != 1 ]; then
+    INPUTD_PEN=none
+  else
+    INPUTD_PEN=$PEN_DEV
+  fi
+  /tmp/inputd --touch "$TOUCH_DEV" --pen "$INPUTD_PEN" --rot "$DISP_ROT" --size "${DISP_W}x${DISP_H}" --grab > /tmp/inputd.log 2>&1 &
   grp input
   sleep 1
   X400_MAXFR=${X400_MAXFR:-zero} PIPEWIRE_DEBUG=${PWDBG:-1} /tmp/capture /tmp/fb/fb.bin > /tmp/capture.log 2>&1 &

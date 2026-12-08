@@ -303,7 +303,12 @@ done
 if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
     # Direct DRM/KMS mode: stop SurfaceFlinger and HWC composer so Linux compositor acquires DRM_MASTER on /dev/dri/card0
     setprop ctl.stop surfaceflinger
-    n=0; while [ $n -lt 20 ] && pidof surfaceflinger >/dev/null; do kill -9 $(pidof surfaceflinger) 2>/dev/null; n=$((n + 1)); sleep 0.1; done
+    n=0
+    while [ $n -lt 20 ] && pidof surfaceflinger >/dev/null; do
+        sf_pids=$(pidof surfaceflinger 2>/dev/null || true)
+        for sp in $sf_pids; do kill -9 "$sp" 2>/dev/null || true; done
+        n=$((n + 1)); sleep 0.1
+    done
     if [ -n "$COMPOSER_SVC" ]; then
         setprop ctl.stop "$COMPOSER_SVC"
         n=0; while [ $n -lt 30 ] && [ "$(getprop init.svc.$COMPOSER_SVC)" != stopped ]; do n=$((n + 1)); sleep 0.1; done
@@ -322,7 +327,12 @@ else
         say "composer $COMPOSER_SVC restarted ($(getprop init.svc.$COMPOSER_SVC))"
     fi
     setprop ctl.stop surfaceflinger
-    n=0; while [ $n -lt 20 ] && pidof surfaceflinger >/dev/null; do kill -9 $(pidof surfaceflinger) 2>/dev/null; n=$((n + 1)); sleep 0.1; done
+    n=0
+    while [ $n -lt 20 ] && pidof surfaceflinger >/dev/null; do
+        sf_pids=$(pidof surfaceflinger 2>/dev/null || true)
+        for sp in $sf_pids; do kill -9 "$sp" 2>/dev/null || true; done
+        n=$((n + 1)); sleep 0.1
+    done
     /system/bin/surfaceflinger > "$D/logs/surfaceflinger.log" 2>&1 &
     SF_PID=$!
     echo "[Pivoted Root] SurfaceFlinger PID: $SF_PID"

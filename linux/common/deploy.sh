@@ -192,12 +192,13 @@ su_ "grep -q ' $STAGE/rootfs ' /proc/mounts && echo mounted" | grep -q mounted &
 HELPERS="OneOSBootStatus.dex oneos_boot_icon.png zygote_exec OneOSEdmStub.dex oneos_btaudio OneOSOverlayDimen.dex"
 OI=/data/local/tmp/oneos_incoming
 adb_ shell "rm -rf $OI && mkdir -p $OI"
-OVERLAY_FILES=""
-for ov in services_patched.jar guards.txt; do
-    [ -f "$DEVDIR/overlays/$ov" ] && OVERLAY_FILES="$OVERLAY_FILES $DEVDIR/overlays/$ov"
+adb_ push "$ROOT"/switcher/assets/*.sh "$OI/" >/dev/null
+for h in $HELPERS; do
+    adb_ push "$ROOT/switcher/assets/$h" "$OI/" >/dev/null
 done
-adb_ push "$ROOT"/switcher/assets/*.sh $(for h in $HELPERS; do printf "%s " "$ROOT/switcher/assets/$h"; done) \
-         $OVERLAY_FILES "$OI/" >/dev/null
+for ov in services_patched.jar guards.txt; do
+    [ -f "$DEVDIR/overlays/$ov" ] && adb_ push "$DEVDIR/overlays/$ov" "$OI/" >/dev/null
+done
 su_ "mkdir -p $STAGE && chown 0:0 $STAGE && chmod 755 $STAGE && cp -f $OI/* $STAGE/ && chmod 755 $STAGE/*.sh $STAGE/zygote_exec $STAGE/oneos_btaudio && \
      chmod 644 $STAGE/OneOSBootStatus.dex $STAGE/oneos_boot_icon.png $STAGE/OneOSEdmStub.dex $STAGE/OneOSOverlayDimen.dex && \
      for ov in services_patched.jar guards.txt; do [ -f $STAGE/\$ov ] && chmod 644 $STAGE/\$ov || true; done && \
@@ -399,5 +400,5 @@ for gn in audio camera input radio sensors shortcuts user; do
     fi
 done
 
-echo "Staged $DISTRO for device $DEVICE ($DEVICE_NAME) in $STAGE. Start with:"
+echo "Staged $DISTRO for device $DEVICE (${DEVICE_NAME:-$DEVICE}) in $STAGE. Start with:"
 echo "  adb shell su -c 'ONEOS_RETURN_MODE=inplace sh $STAGE/oneos_switch.sh'"

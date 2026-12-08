@@ -33,6 +33,7 @@ validate_one() {
     dir_id=$(basename "$dev_dir")
 
     # Validate in an isolated subshell so sourcing device.env never leaks variables
+    # shellcheck disable=SC2154
     (
         set -eu
         # Clear any inherited variables that device.env is expected to set

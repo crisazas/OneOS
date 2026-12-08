@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # OneOS Linux: Omarchy A (labwc + wlroots 0.20 + Quickshell) desktop launcher.
 # Sourced by linux/common/session-inner.sh after linux/session/common.sh.
+# shellcheck disable=SC2154
 
 WLHOST_PID=""
 SEATD_PID=""
@@ -156,6 +157,7 @@ if [ "${RUNSECS:-60}" = 0 ]; then
     echo "== labwc/wlhost ended"; tail -n 30 /tmp/labwc.log /tmp/wlhost.log
   else
     while kill -0 "$LABWC_PID" 2>/dev/null; do sleep 5; done
+    [ -n "$SEATD_PID" ] && kill "$SEATD_PID" 2>/dev/null || true
     echo "== labwc (DRM) ended"; tail -n 30 /tmp/labwc.log /tmp/seatd.log
   fi
   exit 1

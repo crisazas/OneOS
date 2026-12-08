@@ -4,6 +4,7 @@
 # Handles device/distro env, input auto-detection, desktop user, DE selection, GPU backend
 # probing (turnip/hybris/zink/sw), system D-Bus, systemd --user / dbus-daemon, PipeWire,
 # and hardware group helpers.
+# shellcheck disable=SC2034,SC2154
 
 [ -f /tmp/linux-device.env ] && . /tmp/linux-device.env
 [ -f /tmp/x400-distro.env ] && . /tmp/x400-distro.env

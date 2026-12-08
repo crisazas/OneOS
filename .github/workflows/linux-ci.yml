@@ -45,9 +45,10 @@ jobs:
             esac
           done
 
-      - name: ShellCheck (errors) on core linux scripts
+      - name: ShellCheck (warnings & errors) on core linux scripts
         run: |
-          shellcheck -S error -s sh \
+          shellcheck -S warning -s sh \
+            linux/common/build-host-bins.sh \
             linux/common/check-device.sh \
             linux/common/stamp-bins.sh \
             linux/common/deploy.sh \
@@ -61,6 +62,7 @@ jobs:
             linux/session/cosmic.sh \
             linux/test/check-switcher-contract.sh \
             app-linux/app/src/main/assets/root/oneos_linux_root.sh \
+            devices/x400/verify-session.sh \
             devices/s25/sensors/stage/oneos-dex-session \
             devices/s25/sensors/stage/oneos-display-ctl
 

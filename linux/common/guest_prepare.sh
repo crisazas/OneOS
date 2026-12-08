@@ -33,13 +33,12 @@ PERSIST="$STAGE/persist.img"; LOWER="$STAGE/lower"; PMNT="$STAGE/persist"
 PERSIST_SIZE=${X400_PERSIST_SIZE:-8G}
 
 free_loop() {
-    local l n i d
-    l=$($BB losetup -f) || return 1
-    n=${l##*loop}
-    for i in 1 2 3 4 5 6 7 8 9 10; do [ -b "$l" ] && { echo "$l"; return 0; }; sleep 0.2; done
-    d=$(cat "/sys/block/loop$n/dev" 2>/dev/null); [ -n "$d" ] || d="7:$((n * 8))"
-    $BB mknod "$l" b "${d%%:*}" "${d##*:}" 2>/dev/null
-    [ -b "$l" ] && { echo "free_loop: made the node $l ($d) by hand" >&2; echo "$l"; return 0; }
+    _fl=$($BB losetup -f) || return 1
+    _fn=${_fl##*loop}
+    for _ in 1 2 3 4 5 6 7 8 9 10; do [ -b "$_fl" ] && { echo "$_fl"; return 0; }; sleep 0.2; done
+    _fd=$(cat "/sys/block/loop$_fn/dev" 2>/dev/null); [ -n "$_fd" ] || _fd="7:$((_fn * 8))"
+    $BB mknod "$_fl" b "${_fd%%:*}" "${_fd##*:}" 2>/dev/null
+    [ -b "$_fl" ] && { echo "free_loop: made the node $_fl ($_fd) by hand" >&2; echo "$_fl"; return 0; }
     return 1
 }
 persist_off() { echo "WARNING: persistent layer off ($1): the root is read-only and nothing is kept"; PERSIST_ON=0; }
@@ -55,8 +54,8 @@ detect_img_fstype() {
 }
 
 attach_image() {
-    for l in $($BB losetup -a | grep "system.raw" | cut -d: -f1); do
-        $BB losetup -d "$l" 2>/dev/null || true
+    $BB losetup -a | grep "system.raw" | cut -d: -f1 | while IFS= read -r l; do
+        [ -n "$l" ] && $BB losetup -d "$l" 2>/dev/null || true
     done
     LOOP=$(free_loop) || { echo "ERROR: no free loop device"; exit 3; }
     $BB losetup -r "$LOOP" "$STAGE/system.raw" || { echo "ERROR: could not attach system.raw read-only ($LOOP)"; exit 3; }
@@ -76,8 +75,8 @@ if grep -q " $ROOTFS " /proc/mounts; then
 elif [ "$(detect_img_fstype)" = "ext4" ] && { [ "${X400_DIRECT_RW:-0}" = 1 ] || [ -e "$LSTAGE/direct-rw" ]; }; then
     # Direct RW ext4 mode: single loop with Direct I/O, zero overlayfs, zero copy-up, 2.3x faster metadata I/O.
     [ -x /data/adb/ksud ] && /data/adb/ksud sepolicy patch "allow kernel apex_data_file file { read write }" >/dev/null 2>&1 || true
-    for l in $($BB losetup -a | grep "system.raw" | cut -d: -f1); do
-        $BB losetup -d "$l" 2>/dev/null || true
+    $BB losetup -a | grep "system.raw" | cut -d: -f1 | while IFS= read -r l; do
+        [ -n "$l" ] && $BB losetup -d "$l" 2>/dev/null || true
     done
     [ -x /system/bin/tune2fs ] && /system/bin/tune2fs -c 0 -i 0 -m 1 "$STAGE/system.raw" >/dev/null 2>&1 || true
     /system/bin/e2fsck -p "$STAGE/system.raw" > "$STAGE/system.fsck.log" 2>&1; rc=$?
@@ -148,12 +147,14 @@ else
     fi
     if [ $PERSIST_ON = 0 ]; then
         for m in "$PMNT" "$LOWER"; do grep -q " $m " /proc/mounts && $BB umount "$m" 2>/dev/null; done
-        for l in $($BB losetup -a | grep -E "persist.img" | cut -d: -f1); do $BB losetup -d "$l" 2>/dev/null; done
+        $BB losetup -a | grep -E "persist.img" | cut -d: -f1 | while IFS= read -r l; do
+            [ -n "$l" ] && $BB losetup -d "$l" 2>/dev/null || true
+        done
         attach_image "$ROOTFS"
     else
         echo "Persistent layer: $(du -sk "$PMNT/up" | cut -f1) KB written so far, $(df -k "$PMNT" | tail -n 1 | tr -s ' ' | cut -d' ' -f4) KB free in it"
     fi
 fi
 [ -x "$ROOTFS/usr/bin/kwin_wayland" ] || [ -x "$ROOTFS/usr/bin/cosmic-comp" ] || [ -x "$ROOTFS/usr/bin/labwc" ] || { echo "ERROR: $ROOTFS has no kwin_wayland/cosmic-comp/labwc: not the Linux desktop image"; exit 3; }
-echo "Linux guest image mounted at $ROOTFS ($(. "$ROOTFS/etc/os-release" 2>/dev/null; echo "$PRETTY_NAME"); $(grep -q " $ROOTFS overlay" /proc/mounts && echo "persistent overlay" || (grep -q " $ROOTFS ext4 .*rw" /proc/mounts && echo "direct RW ext4" || echo "read-only, nothing kept")))"
+echo "Linux guest image mounted at $ROOTFS ($(. "$ROOTFS/etc/os-release" 2>/dev/null; echo "${PRETTY_NAME:-Linux}"); $(grep -q " $ROOTFS overlay" /proc/mounts && echo "persistent overlay" || (grep -q " $ROOTFS ext4 .*rw" /proc/mounts && echo "direct RW ext4" || echo "read-only, nothing kept")))"
 exit 0
