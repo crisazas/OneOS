@@ -54,6 +54,7 @@ To build in a clean, pinned container across machines, see [linux/docker/README.
 
 ## Additional Documents
 
+- [app-linux/README.md](../../app-linux/README.md) — Standalone One UI (OneUIProject SESL) Android controller app (`com.oneos.linux`) for managing `user.env` (`ro`/`rw`/`0`), importing/downloading Linux images, viewing logs, and launching sessions.
 - [SECURITY.md](../../SECURITY.md) — Explicit threat model, SELinux domain (`u:r:ksu:s0`), KDP SUID/SGID handling, and storage defaults.
 - [PLAN-linux-x400.md](PLAN-linux-x400.md) — Original architectural design notes from the SM-X400 bring-up.
 - [devices/README.md](../../devices/README.md) — Adding a new device profile and on-device staging contract.

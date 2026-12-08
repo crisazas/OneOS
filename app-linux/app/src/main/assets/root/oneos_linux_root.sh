@@ -1,0 +1,261 @@
+#!/system/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# OneOS Linux Android app root helper.
+# All arguments and stdin payloads are strictly allowlisted; no arbitrary shell execution.
+set -eu
+
+STAGE=/data/local/tmp/oneos
+LSTAGE="$STAGE/linux"
+ROOTFS="$STAGE/rootfs"
+LOGDIR="$STAGE/data/x400/logs"
+
+BB=""
+for c in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do
+    [ -x "$c" ] && { BB=$c; break; }
+done
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+is_mounted() {
+    grep -q " $ROOTFS " /proc/mounts 2>/dev/null
+}
+
+detect_fstype() {
+    f=$1
+    [ -f "$f" ] || { echo "none"; return 0; }
+    if [ -n "$BB" ]; then
+        magic=$($BB od -A n -t x1 -j 1024 -N 4 "$f" 2>/dev/null | tr -d ' \n')
+        if [ "$magic" = "e2e1f5e0" ]; then
+            echo "erofs"; return 0
+        fi
+        extm=$($BB od -A n -t x1 -j 1080 -N 2 "$f" 2>/dev/null | tr -d ' \n')
+        if [ "$extm" = "53ef" ]; then
+            echo "ext4"; return 0
+        fi
+    fi
+    echo "unknown"
+}
+
+validate_user_env_line() {
+    line=$1
+    case "$line" in
+        ''|'#'*) return 0 ;;
+        *[!A-Za-z0-9_=.-]*) die "disallowed characters in user.env line: $line" ;;
+    esac
+    key=${line%%=*}
+    val=${line#*=}
+    [ "$key" != "$line" ] || die "expected KEY=VALUE: $line"
+    case "$key" in
+        X400_SHARE)
+            case "$val" in ro|rw|0) ;; *) die "invalid X400_SHARE=$val" ;; esac ;;
+        X400_DE)
+            case "$val" in kde|omarchy|cosmic) ;; *) die "invalid X400_DE=$val" ;; esac ;;
+        X400_PLASMA_MOBILE)
+            case "$val" in 0|1) ;; *) die "invalid X400_PLASMA_MOBILE=$val" ;; esac ;;
+        X400_HZ)
+            case "$val" in 60|90|120) ;; *) die "invalid X400_HZ=$val" ;; esac ;;
+        X400_GPU)
+            case "$val" in auto|turnip|hybris|zink|sw) ;; *) die "invalid X400_GPU=$val" ;; esac ;;
+        X400_THERMAL_CAP)
+            case "$val" in 0|70|75|78|82|85) ;; *) die "invalid X400_THERMAL_CAP=$val" ;; esac ;;
+        ONEOS_LOCKSCREEN)
+            case "$val" in 0|1) ;; *) die "invalid ONEOS_LOCKSCREEN=$val" ;; esac ;;
+        *)
+            die "unknown key in user.env: $key" ;;
+    esac
+}
+
+cmd=${1:-}
+case "$cmd" in
+    status)
+        model=$(getprop ro.product.model 2>/dev/null || echo unknown)
+        dev_id=""
+        dev_name=""
+        disp_backend=""
+        gpu_backend=""
+        if [ -f "$LSTAGE/device.env" ]; then
+            dev_id=$(sed -n 's/^DEVICE_ID=//p' "$LSTAGE/device.env" | tr -d '"' | head -n 1)
+            dev_name=$(sed -n 's/^DEVICE_NAME=//p' "$LSTAGE/device.env" | tr -d '"' | head -n 1)
+            disp_backend=$(sed -n 's/^DISPLAY_BACKEND=//p' "$LSTAGE/device.env" | cut -d'#' -f1 | tr -d ' "' | head -n 1)
+            gpu_backend=$(sed -n 's/^GPU_BACKEND=//p' "$LSTAGE/device.env" | cut -d'#' -f1 | tr -d ' "' | head -n 1)
+        fi
+        distro=$(cat "$STAGE/rootfs.distro" 2>/dev/null | tr -d '\r\n' || true)
+        [ -n "$distro" ] || distro=$(sed -n 's/^X400_DISTRO=//p' "$LSTAGE/distro.env" 2>/dev/null | head -n 1 || true)
+        img_exists=0
+        img_bytes=0
+        img_fstype=none
+        if [ -f "$STAGE/system.raw" ]; then
+            img_exists=1
+            img_bytes=$(stat -c '%s' "$STAGE/system.raw" 2>/dev/null || echo 0)
+            img_fstype=$(detect_fstype "$STAGE/system.raw")
+        fi
+        img_sha=$(cat "$STAGE/rootfs.id" 2>/dev/null | tr -d '\r\n' || true)
+        mounted=0
+        is_mounted && mounted=1
+        scripts_ok=0
+        if [ -x "$STAGE/oneos_switch.sh" ] && [ -x "$STAGE/guest_prepare.sh" ] && [ -x "$STAGE/guest_start.sh" ] && [ -f "$LSTAGE/session-inner.sh" ]; then
+            scripts_ok=1
+        fi
+        stamp_rev=""
+        stamp_utc=""
+        if [ -f "$LSTAGE/BUILD.stamp" ]; then
+            stamp_rev=$(sed -n 's/^git_rev=//p' "$LSTAGE/BUILD.stamp" | head -n 1)
+            stamp_utc=$(sed -n 's/^built_utc=//p' "$LSTAGE/BUILD.stamp" | head -n 1)
+        fi
+        free_kb=$(df -k /data/local/tmp 2>/dev/null | tail -n 1 | awk '{print $4}' || echo 0)
+        persist_exists=0
+        persist_bytes=0
+        if [ -f "$STAGE/persist.img" ]; then
+            persist_exists=1
+            persist_bytes=$(stat -c '%s' "$STAGE/persist.img" 2>/dev/null || echo 0)
+        fi
+        direct_rw=0
+        [ -e "$LSTAGE/direct-rw" ] && direct_rw=1
+
+        echo "root_ok=1"
+        echo "model=$model"
+        echo "device_id=$dev_id"
+        echo "device_name=$dev_name"
+        echo "display_backend=$disp_backend"
+        echo "gpu_backend=$gpu_backend"
+        echo "distro=$distro"
+        echo "img_exists=$img_exists"
+        echo "img_bytes=$img_bytes"
+        echo "img_fstype=$img_fstype"
+        echo "img_sha=$img_sha"
+        echo "mounted=$mounted"
+        echo "scripts_ok=$scripts_ok"
+        echo "stamp_rev=$stamp_rev"
+        echo "stamp_utc=$stamp_utc"
+        echo "free_kb=$free_kb"
+        echo "persist_exists=$persist_exists"
+        echo "persist_bytes=$persist_bytes"
+        echo "direct_rw=$direct_rw"
+        if [ -f "$LSTAGE/user.env" ]; then
+            while IFS= read -r l || [ -n "$l" ]; do
+                case "$l" in
+                    X400_*=*|ONEOS_*=*) echo "uenv_$l" ;;
+                esac
+            done < "$LSTAGE/user.env"
+        fi
+        ;;
+
+    write-user-env)
+        mkdir -p "$LSTAGE"
+        tmp="$LSTAGE/user.env.tmp.$$"
+        trap 'rm -f "$tmp"' EXIT
+        : > "$tmp"
+        while IFS= read -r line || [ -n "$line" ]; do
+            line=$(printf '%s' "$line" | tr -d '\r')
+            validate_user_env_line "$line"
+            printf '%s\n' "$line" >> "$tmp"
+        done
+        chmod 644 "$tmp"
+        chown 0:0 "$tmp" 2>/dev/null || true
+        mv -f "$tmp" "$LSTAGE/user.env"
+        trap - EXIT
+        echo "OK"
+        ;;
+
+    install-image)
+        src=${2:-}
+        distro=${3:-plasma-mobile}
+        want_sha=${4:-}
+        [ -n "$src" ] && [ -f "$src" ] || die "source image missing"
+        case "$src" in
+            /data/user/*/com.oneos.linux/*|/data/data/com.oneos.linux/*|/data/local/tmp/*|/storage/emulated/0/*|/sdcard/*) ;;
+            *) die "refusing image path outside allowed app/storage directories: $src" ;;
+        esac
+        case "$distro" in
+            plasma-mobile|omarchy|arch|debian|ubuntu) ;;
+            *) die "unsupported distro: $distro" ;;
+        esac
+        is_mounted && die "a Linux session is currently mounted ($ROOTFS); return to One UI first"
+
+        fstype=$(detect_fstype "$src")
+        [ "$fstype" = "ext4" ] || [ "$fstype" = "erofs" ] || die "image is neither ext4 nor erofs (detected: $fstype)"
+
+        got_sha=$(sha256sum "$src" | awk '{print $1}')
+        if [ -n "$want_sha" ] && [ "$got_sha" != "$want_sha" ]; then
+            die "SHA-256 mismatch (expected $want_sha, got $got_sha)"
+        fi
+
+        mkdir -p "$STAGE" "$LSTAGE"
+        cp -f "$src" "$STAGE/system.raw.new"
+        chown 0:0 "$STAGE/system.raw.new" 2>/dev/null || true
+        chmod 644 "$STAGE/system.raw.new"
+        chcon u:object_r:apex_data_file:s0 "$STAGE/system.raw.new" 2>/dev/null || true
+        mv -f "$STAGE/system.raw.new" "$STAGE/system.raw"
+        printf '%s\n' "$got_sha" > "$STAGE/rootfs.id"
+        printf '%s\n' "$distro" > "$STAGE/rootfs.distro"
+        chmod 644 "$STAGE/rootfs.id" "$STAGE/rootfs.distro"
+        # Update distro.env if missing or switching distros
+        case "$distro" in
+            plasma-mobile)
+                printf 'X400_DISTRO=plasma-mobile\nX400_DE=kde\nX400_PLASMA_MOBILE=1\nX400_LIBDIR=/usr/lib\nX400_MAXFR=120\nX400_NEED_SYNCFD_SHIM=0\n' > "$LSTAGE/distro.env" ;;
+            omarchy)
+                printf 'X400_DISTRO=omarchy\nX400_DE=omarchy\nX400_LIBDIR=/usr/lib\nX400_MAXFR=90\nX400_NEED_SYNCFD_SHIM=0\n' > "$LSTAGE/distro.env" ;;
+            arch)
+                printf 'X400_DISTRO=arch\nX400_LIBDIR=/usr/lib\nX400_VULKAN_ICD=/usr/share/vulkan/icd.d/virtio_icd.aarch64.json\nX400_MAXFR=90\nX400_NEED_SYNCFD_SHIM=0\n' > "$LSTAGE/distro.env" ;;
+            debian)
+                printf 'X400_DISTRO=debian\nX400_LIBDIR=/usr/lib/aarch64-linux-gnu\nX400_VULKAN_ICD=/usr/share/vulkan/icd.d/virtio_icd.json\nX400_MAXFR=range\nX400_NEED_SYNCFD_SHIM=1\n' > "$LSTAGE/distro.env" ;;
+            ubuntu)
+                printf 'X400_DISTRO=ubuntu\nX400_LIBDIR=/usr/lib/aarch64-linux-gnu\nX400_VULKAN_ICD=/usr/share/vulkan/icd.d/virtio_icd.json\nX400_MAXFR=zero\nX400_NEED_SYNCFD_SHIM=1\n' > "$LSTAGE/distro.env" ;;
+        esac
+        chmod 644 "$LSTAGE/distro.env"
+        echo "OK:$fstype:$got_sha"
+        ;;
+
+    launch)
+        is_mounted && die "a Linux session is already mounted ($ROOTFS)"
+        [ -x "$STAGE/oneos_switch.sh" ] || die "missing $STAGE/oneos_switch.sh (deploy Linux scripts first)"
+        [ -x "$STAGE/guest_prepare.sh" ] || die "missing $STAGE/guest_prepare.sh"
+        [ -x "$STAGE/guest_start.sh" ] || die "missing $STAGE/guest_start.sh"
+        [ -f "$STAGE/system.raw" ] || die "missing $STAGE/system.raw (import or download a Linux image first)"
+        mkdir -p "$STAGE/data"
+        # Detach into init's mount namespace just like OneOS upstream
+        if [ -n "$BB" ]; then
+            "$BB" nsenter -t 1 -m -- "$BB" setsid /system/bin/sh -c \
+                "cd '$STAGE' && ONEOS_RETURN_MODE=inplace exec /system/bin/sh '$STAGE/oneos_switch.sh' > '$STAGE/data/takeover.log' 2>&1" \
+                </dev/null >/dev/null 2>&1 &
+        else
+            nsenter -t 1 -m -- setsid /system/bin/sh -c \
+                "cd '$STAGE' && ONEOS_RETURN_MODE=inplace exec /system/bin/sh '$STAGE/oneos_switch.sh' > '$STAGE/data/takeover.log' 2>&1" \
+                </dev/null >/dev/null 2>&1 &
+        fi
+        echo "LAUNCHED"
+        ;;
+
+    read-log)
+        which_log=${2:-takeover}
+        target=""
+        case "$which_log" in
+            takeover)      target="$STAGE/data/takeover.log" ;;
+            session-inner) target="$LOGDIR/session-inner.log" ;;
+            kwin)          target="$LOGDIR/kwin.log" ;;
+            gpu-choice)    target="$LOGDIR/gpu-choice.txt" ;;
+            fsck)          target="$STAGE/system.fsck.log" ;;
+            dex)           target="$ROOTFS/tmp/oneos-dex-session.log" ;;
+            *) die "unknown log key: $which_log" ;;
+        esac
+        if [ -r "$target" ]; then
+            tail -n 400 "$target"
+        else
+            echo "(Sin datos todavía: $target no existe)"
+        fi
+        ;;
+
+    persist-reset)
+        is_mounted && die "cannot reset persistence while a Linux session is mounted"
+        if [ -x "$STAGE/persist-reset.sh" ]; then
+            /system/bin/sh "$STAGE/persist-reset.sh"
+        else
+            rm -f "$STAGE/persist.img" "$STAGE/persist.distro"
+        fi
+        echo "OK"
+        ;;
+
+    *)
+        die "unknown subcommand: $cmd"
+        ;;
+esac

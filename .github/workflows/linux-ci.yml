@@ -7,6 +7,7 @@ on:
     paths:
       - 'linux/**'
       - 'devices/**'
+      - 'app-linux/**'
       - 'switcher/assets/**'
       - 'docs/linux/**'
       - 'SECURITY.md'
@@ -15,6 +16,7 @@ on:
     paths:
       - 'linux/**'
       - 'devices/**'
+      - 'app-linux/**'
       - 'switcher/assets/**'
       - 'docs/linux/**'
       - 'SECURITY.md'
@@ -58,6 +60,7 @@ jobs:
             linux/session/omarchy.sh \
             linux/session/cosmic.sh \
             linux/test/check-switcher-contract.sh \
+            app-linux/app/src/main/assets/root/oneos_linux_root.sh \
             devices/s25/sensors/stage/oneos-dex-session \
             devices/s25/sensors/stage/oneos-display-ctl
 
@@ -79,3 +82,18 @@ jobs:
           aarch64-linux-gnu-gcc -O2 -Wall linux/common/x400-loopdio.c -o /tmp/ci-bins/x400-loopdio
           sh linux/common/stamp-bins.sh write ci /tmp/ci-bins aarch64-linux-gnu-gcc
           sh linux/common/stamp-bins.sh verify /tmp/ci-bins
+
+  app-linux-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Run app-linux unit tests and build debug APK
+        working-directory: app-linux
+        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon

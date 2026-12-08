@@ -7,6 +7,7 @@
 
 [ -f /tmp/linux-device.env ] && . /tmp/linux-device.env
 [ -f /tmp/x400-distro.env ] && . /tmp/x400-distro.env
+[ -f /tmp/oneos-user.env ] && . /tmp/oneos-user.env
 
 DISP_W=${DISPLAY_WIDTH:-2112}
 DISP_H=${DISPLAY_HEIGHT:-1320}

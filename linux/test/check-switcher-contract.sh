@@ -48,6 +48,10 @@ done
 echo "== [2/4] Security default checks"
 check "guest_start.sh defaults X400_SHARE to ro" \
     grep -q 'SHARE_MODE=\${X400_SHARE:-ro}' "$ROOT/linux/common/guest_start.sh"
+check "guest_start.sh loads optional user.env" \
+    grep -q 'LSTAGE/user\.env' "$ROOT/linux/common/guest_start.sh"
+check "app-linux root helper passes sh -n" \
+    sh -n "$ROOT/app-linux/app/src/main/assets/root/oneos_linux_root.sh"
 check "debian guest_start.sh defaults X400_SHARE to ro" \
     grep -q 'SHARE_MODE=\${X400_SHARE:-ro}' "$ROOT/linux/distros/debian/oneos/guest_start.sh"
 check "SECURITY.md exists" test -f "$ROOT/SECURITY.md"

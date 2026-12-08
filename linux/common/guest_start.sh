@@ -12,8 +12,21 @@ for c in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/bus
 done
 [ -n "$BB" ] || { echo "[oneos-linux] FATAL: no busybox. Not starting the guest."; exit 1; }
 say() { echo "[${DEVICE_ID:-linux}] $(date +%T) $*"; }
+_CALLER_SHARE=${X400_SHARE:-}
+_CALLER_DE=${X400_DE:-}
+_CALLER_HZ=${X400_HZ:-}
+_CALLER_GPU=${X400_GPU:-}
+_CALLER_TCAP=${X400_THERMAL_CAP:-}
+_CALLER_LOCK=${ONEOS_LOCKSCREEN:-}
 [ -f "$LSTAGE/device.env" ] && . "$LSTAGE/device.env"
 [ -f "$LSTAGE/distro.env" ] && . "$LSTAGE/distro.env"
+[ -f "$LSTAGE/user.env" ]   && . "$LSTAGE/user.env"
+[ -n "$_CALLER_SHARE" ] && X400_SHARE=$_CALLER_SHARE
+[ -n "$_CALLER_DE" ]    && X400_DE=$_CALLER_DE
+[ -n "$_CALLER_HZ" ]    && X400_HZ=$_CALLER_HZ
+[ -n "$_CALLER_GPU" ]   && X400_GPU=$_CALLER_GPU
+[ -n "$_CALLER_TCAP" ]  && X400_THERMAL_CAP=$_CALLER_TCAP
+[ -n "$_CALLER_LOCK" ]  && ONEOS_LOCKSCREEN=$_CALLER_LOCK
 say "Linux guest (${X400_DISTRO:-unknown} on ${DEVICE_ID:-x400}) starting in mount namespace $(readlink /proc/$$/ns/mnt)"
 
 # Track background helper PIDs and host state so abnormal exits clean up mounts & sysctl cleanly
@@ -101,6 +114,7 @@ DE_WANT=${X400_DE:-}
 [ -n "$DE_WANT" ] && printf '%s\n' "$DE_WANT" > "$R/tmp/x400-de"
 [ -f "$LSTAGE/device.env" ] && cp "$LSTAGE/device.env" "$R/tmp/linux-device.env"
 [ -f "$LSTAGE/distro.env" ] && cp "$LSTAGE/distro.env" "$R/tmp/x400-distro.env"
+[ -f "$LSTAGE/user.env" ]   && cp "$LSTAGE/user.env"   "$R/tmp/oneos-user.env"
 
 # Bind optional Mesa 25 sidecar (Ubuntu) or x400 Vulkan layer + optional syncfd shim (Debian/Arch)
 if [ -d "$LSTAGE/mesa25" ]; then

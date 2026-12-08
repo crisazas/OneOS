@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OneOS Linux</string>
+    <string name="subtitle_checking">Verificando estado de Linux…</string>
+    <string name="btn_launch_linux">Iniciar Linux</string>
+    <string name="btn_launching">Iniciando Linux…</string>
+    <string name="btn_refresh">Actualizar</string>
+
+    <string name="cat_status">Estado del sistema</string>
+    <string name="cat_image">Imagen Linux</string>
+    <string name="cat_session">Opciones de sesión (user.env)</string>
+    <string name="cat_tools">Diagnóstico y mantenimiento</string>
+
+    <string name="pref_device_title">Dispositivo y perfil</string>
+    <string name="pref_stage_title">Estado de staging</string>
+    <string name="pref_image_title">Imagen actual (system.raw)</string>
+    <string name="pref_import_image_title">Importar imagen local (.ext4 / .erofs)</string>
+    <string name="pref_import_image_summary">Selecciona una imagen Linux desde el almacenamiento del teléfono</string>
+    <string name="pref_download_image_title">Descargar imagen desde Releases / URL</string>
+    <string name="pref_download_image_summary">Descarga desde GitHub Releases o una URL HTTPS directa (.ext4 / .erofs / .gz)</string>
+
+    <string name="pref_share_title">Almacenamiento de One UI (/mnt/oneui)</string>
+    <string name="pref_de_title">Entorno de escritorio</string>
+    <string name="pref_hz_title">Tasa de refresco</string>
+    <string name="pref_gpu_title">Backend de GPU</string>
+    <string name="pref_thermal_title">Límite térmico CPU (cluster grande)</string>
+    <string name="pref_lockscreen_title">Pantalla de bloqueo en Linux</string>
+    <string name="pref_lockscreen_summary">Activa el bloqueo nativo de Plasma Mobile / kscreenlocker</string>
+
+    <string name="pref_logs_title">Ver logs de la última sesión</string>
+    <string name="pref_logs_summary">takeover.log, session-inner.log, kwin.log, DeX y gpu-choice.txt</string>
+    <string name="pref_persist_reset_title">Reiniciar capa persistente</string>
+    <string name="pref_persist_reset_summary">Elimina persist.img para empezar limpio (solo cuando Linux no está montado)</string>
+    <string name="pref_security_title">Modelo de seguridad</string>
+    <string name="pref_security_summary">El invitado Linux corre bajo KernelSU (u:r:ksu:s0); /mnt/oneui inicia en solo lectura</string>
+
+    <string name="dialog_rw_title">¿Activar escritura en One UI?</string>
+    <string name="dialog_rw_message">El invitado Linux corre sin aislamiento de namespaces (u:r:ksu:s0). Si montas /mnt/oneui en lectura y escritura (rw), borrar o modificar archivos en Linux borrará permanentemente tus fotos y archivos de One UI.\n\nSolo actívalo si realmente necesitas escribir en el almacenamiento de Android.</string>
+    <string name="dialog_rw_confirm">Activar lectura/escritura</string>
+    <string name="dialog_cancel">Cancelar</string>
+    <string name="dialog_confirm">Confirmar</string>
+
+    <string name="dialog_launch_title">Iniciar sesión Linux</string>
+    <string name="dialog_launch_confirm">Iniciar ahora</string>
+
+    <string name="dialog_persist_title">¿Reiniciar persistencia?</string>
+    <string name="dialog_persist_message">Se eliminará la capa persistente (persist.img) para iniciar con el rootfs limpio en la próxima sesión. En modo direct-rw no borra system.raw.</string>
+
+    <string name="logs_title">Logs de sesión</string>
+    <string name="logs_copy">Copiar</string>
+    <string name="logs_copied">Log copiado al portapapeles</string>
+</resources>

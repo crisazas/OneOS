@@ -1,0 +1,46 @@
+[versions]
+agp = "9.4.1"
+kotlin = "2.4.21"
+jvmToolchain = "21"
+oneui-design = "1.2.6"
+oneui-icons = "1.1.0"
+junit = "4.13.2"
+
+[libraries]
+oneui-design = { module = "io.github.oneuiproject:design", version.ref = "oneui-design" }
+oneui-icons = { module = "io.github.oneuiproject:icons", version.ref = "oneui-icons" }
+junit = { group = "junit", name = "junit", version.ref = "junit" }
+
+sesl-appcompat = { module = "io.github.oneuiproject.sesl:appcompat", version = "1.4.0" }
+sesl-coordinatorlayout = { module = "io.github.oneuiproject.sesl:coordinatorlayout", version = "1.0.0" }
+sesl-core = { module = "io.github.oneuiproject.sesl:core", version = "1.3.0" }
+sesl-customview = { module = "io.github.oneuiproject.sesl:customview", version = "1.1.0" }
+sesl-drawerlayout = { module = "io.github.oneuiproject.sesl:drawerlayout", version = "1.0.0" }
+sesl-fragment = { module = "io.github.oneuiproject.sesl:fragment", version = "1.0.0" }
+sesl-indexscroll = { module = "io.github.oneuiproject.sesl:indexscroll", version = "1.0.3" }
+sesl-material = { module = "io.github.oneuiproject.sesl:material", version = "1.5.0" }
+sesl-preference = { module = "io.github.oneuiproject.sesl:preference", version = "1.1.0" }
+sesl-recyclerview = { module = "io.github.oneuiproject.sesl:recyclerview", version = "1.4.1" }
+sesl-swiperefreshlayout = { module = "io.github.oneuiproject.sesl:swiperefreshlayout", version = "1.0.0" }
+sesl-viewpager = { module = "io.github.oneuiproject.sesl:viewpager", version = "1.1.0" }
+sesl-viewpager2 = { module = "io.github.oneuiproject.sesl:viewpager2", version = "1.1.0" }
+
+[bundles]
+sesl = [
+    "sesl-appcompat",
+    "sesl-coordinatorlayout",
+    "sesl-core",
+    "sesl-customview",
+    "sesl-drawerlayout",
+    "sesl-fragment",
+    "sesl-indexscroll",
+    "sesl-material",
+    "sesl-preference",
+    "sesl-recyclerview",
+    "sesl-swiperefreshlayout",
+    "sesl-viewpager",
+    "sesl-viewpager2",
+]
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }

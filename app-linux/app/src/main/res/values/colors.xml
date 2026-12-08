@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="status_ok">#2E7D32</color>
+    <color name="status_warn">#C46200</color>
+    <color name="status_error">#C62828</color>
+    <color name="launcher_bg">#121826</color>
+    <color name="launcher_accent">#38BDF8</color>
+</resources>
