@@ -1,0 +1,524 @@
+# SPDX-License-Identifier: Apache-2.0
+# Builds the pinned Phase 3 Windows 11 ARM64 Adreno 830 WDDM 2.0 3D GPU +
+# Hardware VPU (MediaCodec) guest driver stack 100% from source:
+#   - virtio_wddm_rs.sys  (Droid-VM/virtio-drivers-windows-rs wip/winvpu)
+#   - virtio_media.sys    (Droid-VM/virtio-drivers-windows-rs wip/winvpu)
+#   - vulkan_freedreno.dll + freedreno_icd.aarch64.json (Droid-VM/mesa wip/winvpu Turnip vdrm)
+#   - dx11um_virtio.dll   (Droid-VM/virtio-d3d11 wip/winvpu + DXVK + D3D11 Video VPU)
+#   - dx12um_virtio.dll   (Droid-VM/virtio-d3d12 wingpu + vkd3d-proton)
+#   - mft_{h264_decoder,h264_encoder,hevc_encoder}_{arm64,x86}.dll (Media Foundation VPU MFTs)
+name: Build OneOS Windows ARM64 GPU and VPU Drivers
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - windows
+    paths:
+      - ".github/workflows/build-win-gpu-vpu-drivers.yml"
+      - "windows/VERSIONS.env"
+
+env:
+  LLVM_MINGW_VERSION: "20250402"
+  OSMASK: "Server10_ARM64"
+  CERT_SUBJECT: "CN=OneOS Windows GPU VPU Test"
+  PFX_PW: "oneos-win"
+
+jobs:
+  build-kmd-arm64:
+    name: Build ARM64 Kernel Drivers (virtio_wddm_rs.sys + virtio_media.sys)
+    runs-on: windows-2022
+    steps:
+      - name: Checkout OneOS (windows branch)
+        uses: actions/checkout@v4
+
+      - name: Resolve pinned commits from windows/VERSIONS.env
+        id: pin
+        shell: pwsh
+        run: |
+          $raw = Get-Content windows/VERSIONS.env -Raw
+          function Get-Pin($k) {
+            $m = [regex]::Match($raw, "(?m)^${k}=`"([^`"]+)`"")
+            if (-not $m.Success) { throw "Missing $k in windows/VERSIONS.env" }
+            return $m.Groups[1].Value
+          }
+          "url=$(Get-Pin WDDM_RS_URL)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "sha=$(Get-Pin WDDM_RS_COMMIT)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Checkout pinned Droid-VM/virtio-drivers-windows-rs
+        shell: pwsh
+        run: |
+          git clone "${{ steps.pin.outputs.url }}" wddm-src
+          Push-Location wddm-src
+          git checkout --detach "${{ steps.pin.outputs.sha }}"
+          $actual = (git rev-parse HEAD).Trim()
+          if ($actual -ne "${{ steps.pin.outputs.sha }}") {
+            throw "Commit mismatch: got $actual, expected ${{ steps.pin.outputs.sha }}"
+          }
+          Pop-Location
+
+      - name: Install Rust nightly + aarch64-pc-windows-msvc + rust-src
+        shell: pwsh
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src,llvm-tools-preview
+          rustup target add aarch64-pc-windows-msvc --toolchain nightly
+          rustup default nightly
+          rustc --version
+          cargo --version
+
+      - name: Configure Windows Kits / WDK environment (ewdk.env)
+        shell: pwsh
+        working-directory: wddm-src
+        run: |
+          $sdkRoot = "C:/Program Files (x86)/Windows Kits/10"
+          $incDir = Get-ChildItem "$sdkRoot/Include" -Directory | Where-Object { $_.Name -match '^10\.0\.' -and (Test-Path "$($_.FullName)/km/wdm.h") } | Sort-Object Name -Desc | Select-Object -First 1
+          if (-not $incDir) { throw "WDK km headers not found under $sdkRoot/Include" }
+          $sdkVer = $incDir.Name
+          $vcRoot = (Get-ChildItem "C:/Program Files/Microsoft Visual Studio/2022/*/VC/Tools/MSVC" -Directory | Sort-Object Name -Desc | Select-Object -First 1).FullName.Replace('\', '/')
+
+          $wdfDir = Get-ChildItem "$sdkRoot/Lib/wdf/kmdf/arm64" -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Desc | Select-Object -First 1
+          $wdfVer = if ($wdfDir) { $wdfDir.Name } else { "1.27" }
+          Write-Host "WDK: $sdkRoot | ver=$sdkVer | wdf_arm64=$wdfVer | VC=$vcRoot"
+
+          # Patch util/ewdk/src/lib.rs for native Windows build (no Linux VFS overlay needed)
+          $ewdkRs = Get-Content "util/ewdk/src/lib.rs" -Raw
+          $ewdkRs = $ewdkRs.Replace('if vfs { "/winsys/sdk" } else { &self.win_sdk_dir }', '&self.win_sdk_dir')
+          $ewdkRs = $ewdkRs.Replace("if vfs {\n            `"/winsys/sdk`"\n        } else {\n            &self.win_sdk_dir\n        }", '&self.win_sdk_dir')
+          $ewdkRs = $ewdkRs.Replace("if vfs {\r\n            `"/winsys/sdk`"\r\n        } else {\r\n            &self.win_sdk_dir\r\n        }", '&self.win_sdk_dir')
+          $ewdkRs = $ewdkRs.Replace('const WDF_VERSION: &''static str = "1.27";', "const WDF_VERSION: &'static str = `"$wdfVer`";")
+          $ewdkRs = $ewdkRs.Replace('.flag(format!("-vfsoverlay{}", &ewdk_config.vfs_overlay))', '.flag("-Wno-everything")')
+          $ewdkRs = $ewdkRs.Replace('.clang_arg(format!("-vfsoverlay{}", &ewdk_config.vfs_overlay))', '.clang_arg("-Wno-everything")')
+          Set-Content -Path "util/ewdk/src/lib.rs" -Value $ewdkRs -NoNewline -Encoding utf8
+
+          @(
+            "export VCTOOLSDIR=`"$vcRoot`""
+            "export WINSDKDIR=`"$sdkRoot`""
+            "export WINSDKVER=`"$sdkVer`""
+            "export VFSOVERLAY=`"none`""
+          ) | Set-Content -Path "ewdk.env" -Encoding ascii
+          Get-Content ewdk.env
+
+      - name: Build virtio_media.sys (ARM64 KMDF)
+        shell: pwsh
+        working-directory: wddm-src
+        env:
+          LIBCLANG_PATH: "C:\\Program Files\\LLVM\\bin"
+          PATH: "C:\\Program Files\\Git\\usr\\bin;C:\\Program Files\\Git\\bin;C:\\Program Files\\LLVM\\bin;${{ env.PATH }}"
+        run: |
+          cargo build --release --target aarch64-pc-windows-msvc --package virtio-media-wdm
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item "target/aarch64-pc-windows-msvc/release/virtio_media_wdm.dll" "out/virtio_media.sys" -Force
+          Copy-Item "media-wdm/virtio_media.inf" "out/virtio_media.inf" -Force
+          Get-Item out/virtio_media.sys
+
+      - name: Build virtio_wddm_rs.sys (ARM64 WDDM 2.0)
+        shell: pwsh
+        working-directory: wddm-src
+        env:
+          LIBCLANG_PATH: "C:\\Program Files\\LLVM\\bin"
+          PATH: "C:\\Program Files\\Git\\usr\\bin;C:\\Program Files\\Git\\bin;C:\\Program Files\\LLVM\\bin;${{ env.PATH }}"
+        run: |
+          $env:CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS = @(
+            "--cfg windows_raw_dylib"
+            "-C linker-flavor=msvc-lld"
+            "-Z unstable-options"
+            "-Z pre-link-arg=/NOLOGO"
+            "-Z pre-link-arg=/NXCOMPAT"
+            "-Z pre-link-arg=/NODEFAULTLIB"
+            "-Z pre-link-arg=/SUBSYSTEM:NATIVE,10.0"
+            "-Z pre-link-arg=/VERSION:10.0"
+            "-Z pre-link-arg=/DRIVER"
+            "-Z pre-link-arg=/KERNEL"
+            "-Z pre-link-arg=/DYNAMICBASE"
+            "-Z pre-link-arg=/MANIFEST:NO"
+            "-Z pre-link-arg=/OPT:REF,ICF"
+            "-C link-arg=/OPT:REF,ICF"
+            "-C link-arg=/ENTRY:driver_entry"
+            "-C link-arg=/MERGE:.btext=.text"
+            "-C link-arg=/MERGE:.edata=.rdata"
+            "-C link-arg=/MERGE:.rustc=.data"
+          ) -join " "
+          cargo build --release --target aarch64-pc-windows-msvc --package virtio-gpu-wddm-rs
+          Copy-Item "target/aarch64-pc-windows-msvc/release/virtio_gpu_wddm_rs.dll" "out/virtio_wddm_rs.sys" -Force
+          Get-Item out/virtio_wddm_rs.sys
+
+      - name: Upload ARM64 KMD artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kmd-arm64
+          path: wddm-src/out/**
+          if-no-files-found: error
+
+  build-mesa-turnip-arm64:
+    name: Build ARM64 Turnip Vulkan ICD (vulkan_freedreno.dll)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout OneOS (windows branch)
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies and llvm-mingw
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build python3-mako python3-yaml python3-packaging \
+            glslang-tools bison flex pkg-config curl xz-utils
+          curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VERSION}/llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-20.04-x86_64.tar.xz" \
+            | sudo tar -xJ -C /opt
+          sudo mv "/opt/llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-20.04-x86_64" /opt/llvm-mingw
+          /opt/llvm-mingw/bin/aarch64-w64-mingw32-clang --version
+
+      - name: Checkout pinned Droid-VM/mesa
+        run: |
+          source windows/VERSIONS.env
+          git clone --filter=blob:none --branch "${MESA_GUEST_BRANCH}" "${MESA_GUEST_URL}" mesa-src
+          git -C mesa-src checkout --detach "${MESA_GUEST_COMMIT}"
+          test "$(git -C mesa-src rev-parse HEAD)" = "${MESA_GUEST_COMMIT}"
+
+      - name: Cross-compile vulkan_freedreno.dll (Turnip over vdrm WDDM)
+        run: |
+          export PATH="/opt/llvm-mingw/bin:${PATH}"
+          cat > aarch64-mingw.cross <<'EOF'
+          [binaries]
+          c = 'aarch64-w64-mingw32-clang'
+          cpp = 'aarch64-w64-mingw32-clang++'
+          ar = 'aarch64-w64-mingw32-ar'
+          strip = 'aarch64-w64-mingw32-strip'
+          windres = 'aarch64-w64-mingw32-windres'
+          pkg-config = 'false'
+
+          [built-in options]
+          c_args = ['-Wno-error']
+          cpp_args = ['-Wno-error']
+          c_link_args = ['-static-libgcc', '-Wl,-Bstatic', '-lwinpthread', '-Wl,-Bdynamic']
+          cpp_link_args = ['-static-libgcc', '-static-libstdc++', '-Wl,-Bstatic', '-lwinpthread', '-Wl,-Bdynamic']
+
+          [host_machine]
+          system = 'windows'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+          EOF
+
+          meson setup mesa-build mesa-src \
+            --cross-file aarch64-mingw.cross \
+            --buildtype=release \
+            -Dplatforms=windows \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=freedreno \
+            -Dfreedreno-kmds=virtio \
+            -Dglx=disabled \
+            -Degl=disabled \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Dopengl=false \
+            -Dllvm=disabled \
+            -Dzstd=disabled \
+            -Dzlib=disabled \
+            -Dshared-glapi=disabled \
+            -Dbuild-tests=false
+          ninja -C mesa-build src/freedreno/vulkan/vulkan_freedreno.dll src/freedreno/vulkan/freedreno_icd.aarch64.json
+
+          mkdir -p out-mesa
+          cp -f mesa-build/src/freedreno/vulkan/vulkan_freedreno.dll out-mesa/
+          aarch64-w64-mingw32-strip --strip-unneeded out-mesa/vulkan_freedreno.dll
+          cat > out-mesa/freedreno_icd.aarch64.json <<'EOF'
+          {
+              "ICD": {
+                  "api_version": "1.4.305",
+                  "library_path": ".\\vulkan_freedreno.dll"
+              },
+              "file_format_version": "1.0.0"
+          }
+          EOF
+          ls -lh out-mesa/
+
+      - name: Upload Turnip ICD artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesa-turnip-arm64
+          path: out-mesa/**
+          if-no-files-found: error
+
+  build-umd-and-mft:
+    name: Build ARM64 D3D11 + D3D12 UMDs and Hardware VPU MFTs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout OneOS (windows branch)
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies and llvm-mingw
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build glslang-tools mingw-w64-tools python3 \
+            make git curl xz-utils gcc
+          curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VERSION}/llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-20.04-x86_64.tar.xz" \
+            | sudo tar -xJ -C /opt
+          sudo mv "/opt/llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-20.04-x86_64" /opt/llvm-mingw
+          /opt/llvm-mingw/bin/aarch64-w64-mingw32-clang --version
+
+      - name: Checkout pinned virtio-d3d11, virtio-d3d12, vkd3d-proton
+        run: |
+          source windows/VERSIONS.env
+          git clone --recurse-submodules --branch "${VIRTIO_D3D11_BRANCH}" "${VIRTIO_D3D11_URL}" virtio-d3d11
+          git -C virtio-d3d11 checkout --detach "${VIRTIO_D3D11_COMMIT}"
+          git -C virtio-d3d11 submodule update --init --recursive
+
+          git clone --branch "${VIRTIO_D3D12_BRANCH}" "${VIRTIO_D3D12_URL}" virtio-d3d12
+          git -C virtio-d3d12 checkout --detach "${VIRTIO_D3D12_COMMIT}"
+
+          git clone --recurse-submodules --branch "${VKD3D_WINGPU_BRANCH}" "${VKD3D_WINGPU_URL}" vkd3d-proton
+          git -C vkd3d-proton checkout --detach "${VKD3D_WINGPU_COMMIT}"
+          git -C vkd3d-proton submodule update --init --recursive
+
+      - name: Build dx11um_virtio.dll (D3D11 + D3D11 Video VPU)
+        run: |
+          export PATH="/opt/llvm-mingw/bin:${PATH}"
+          make -C virtio-d3d11 PREFIX=aarch64-w64-mingw32 -j"$(nproc)"
+          mkdir -p out-umd
+          cp -f virtio-d3d11/build/dist/dx11um_virtio.dll out-umd/
+          ls -lh out-umd/dx11um_virtio.dll
+
+      - name: Build Media Foundation Hardware VPU MFTs (ARM64 + x86 WOW64)
+        run: |
+          export PATH="/opt/llvm-mingw/bin:${PATH}"
+          SRC="$(pwd)/virtio-d3d11" OUT="$(pwd)/out-mft" \
+            MODES="decoder encoder hevc_encoder" ARCH="arm64 x86" \
+            bash virtio-d3d11/mft/build-mft.sh
+          cp -f out-mft/mft_*.dll out-umd/
+          ls -lh out-umd/mft_*.dll
+
+      - name: Build vkd3d-proton static libs and dx12um_virtio.dll (D3D12)
+        run: |
+          export PATH="/opt/llvm-mingw/bin:${PATH}"
+          cat > aarch64-vkd3d.cross <<'EOF'
+          [binaries]
+          c = 'aarch64-w64-mingw32-clang'
+          cpp = 'aarch64-w64-mingw32-clang++'
+          ar = 'aarch64-w64-mingw32-ar'
+          strip = 'aarch64-w64-mingw32-strip'
+          widl = 'aarch64-w64-mingw32-widl'
+
+          [host_machine]
+          system = 'windows'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+          EOF
+
+          meson setup vkd3d-proton/build.umd-arm64 vkd3d-proton \
+            --cross-file aarch64-vkd3d.cross \
+            --buildtype=release \
+            --default-library=static \
+            -Denable_tests=false \
+            -Denable_extras=false
+          ninja -C vkd3d-proton/build.umd-arm64 -j"$(nproc)" \
+            libs/vkd3d/libvkd3d-proton.a \
+            libs/vkd3d-shader/libvkd3d-shader.a \
+            libs/vkd3d-common/libvkd3d_common.a \
+            subprojects/dxil-spirv/libdxil-spirv.a \
+            subprojects/dxil-spirv/libdxbc_spv_module.a \
+            subprojects/dxil-spirv/subprojects/dxbc-spirv/libdxbc_spv.a
+
+          make -C virtio-d3d12 \
+            PREFIX=aarch64-w64-mingw32 \
+            VKD3D_SRC="$(pwd)/vkd3d-proton" \
+            VKD3D_BUILD="$(pwd)/vkd3d-proton/build.umd-arm64" \
+            D3D11_DIR="$(pwd)/virtio-d3d11" \
+            -j"$(nproc)"
+          cp -f virtio-d3d12/build/dist/dx12um_virtio.dll out-umd/
+          ls -lh out-umd/dx12um_virtio.dll
+
+      - name: Upload UMD and MFT artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: umd-and-mft
+          path: out-umd/**
+          if-no-files-found: error
+
+  package-and-sign:
+    name: Test-Sign and Package ARM64 GPU + VPU Drivers
+    runs-on: windows-2022
+    needs: [build-kmd-arm64, build-mesa-turnip-arm64, build-umd-and-mft]
+    steps:
+      - name: Checkout OneOS (windows branch)
+        uses: actions/checkout@v4
+
+      - name: Download built components
+        uses: actions/download-artifact@v4
+        with:
+          path: staged
+
+      - name: Generate ARM64 INF, test-sign, and build catalogs
+        shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.ONEOS_WIN_PFX_BASE64 }}
+          PFX_PW_SECRET: ${{ secrets.ONEOS_WIN_PFX_PW }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $kitbin = (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\10.*" -Directory | Sort-Object Name -Desc | Select-Object -First 1).FullName
+          $signtool = Join-Path $kitbin 'x64\signtool.exe'
+          $inf2cat  = Join-Path $kitbin 'x86\inf2cat.exe'
+
+          New-Item -ItemType Directory -Force out/drivers/virtio_wddm_rs, out/drivers/virtio_media | Out-Null
+
+          # Certificate
+          $pfx = "out/OneOS_Win_GPU_Test.pfx"
+          $pfxPw = if ($env:PFX_PW_SECRET) { $env:PFX_PW_SECRET } else { $env:PFX_PW }
+          $pw = ConvertTo-SecureString "$pfxPw" -AsPlainText -Force
+          if ($env:PFX_B64) {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_B64))
+            $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $pw -Exportable
+          } else {
+            $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "$env:CERT_SUBJECT" `
+                      -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy Exportable `
+                      -KeyUsage DigitalSignature -NotAfter (Get-Date).AddYears(10)
+            Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $pw | Out-Null
+          }
+          Export-Certificate -Cert $cert -FilePath "out/OneOS_Win_GPU_Test.cer" | Out-Null
+
+          # 1) virtio_wddm_rs (Adreno 830 WDDM 2.0 + Turnip Vulkan + DX11 + DX12)
+          $gpuDir = "out/drivers/virtio_wddm_rs"
+          Copy-Item "staged/kmd-arm64/virtio_wddm_rs.sys" $gpuDir -Force
+          Copy-Item "staged/mesa-turnip-arm64/vulkan_freedreno.dll" $gpuDir -Force
+          Copy-Item "staged/mesa-turnip-arm64/freedreno_icd.aarch64.json" $gpuDir -Force
+          Copy-Item "staged/umd-and-mft/dx11um_virtio.dll" $gpuDir -Force
+          Copy-Item "staged/umd-and-mft/dx12um_virtio.dll" $gpuDir -Force
+
+          $buildDate = [DateTime]::UtcNow.ToString('MM/dd/yyyy')
+          @"
+          ; OneOS Windows ARM64 Adreno 830 VirtIO-GPU WDDM 2.0 Driver
+          ; Upstream: anonymix007/virtio-drivers-windows-rs + Droid-VM (Turnip + DXVK + vkd3d-proton)
+          [Version]
+          Signature="`$Windows NT`$"
+          Class=Display
+          ClassGUID={4d36e968-e325-11ce-bfc1-08002be10318}
+          Provider=%ManufacturerName%
+          DriverVer=$buildDate, 20.15.00001.00001
+          CatalogFile=virtio_wddm_rs.cat
+          PnpLockdown=1
+
+          [DestinationDirs]
+          VirtioGpu_Files.Driver = 13
+          VirtioGpu_Files.Usermode = 13
+
+          [SourceDisksNames]
+          1 = %DiskId1%,,,""
+
+          [SourceDisksFiles]
+          virtio_wddm_rs.sys = 1,,
+          dx11um_virtio.dll = 1,,
+          dx12um_virtio.dll = 1,,
+          vulkan_freedreno.dll = 1,,
+          freedreno_icd.aarch64.json = 1,,
+
+          [Manufacturer]
+          %ManufacturerName%=Standard,NTarm64.10.0...16299
+
+          [Standard.NTarm64.10.0...16299]
+          %VirtioGpu.DeviceDesc% = VirtioGpu_Inst, PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01
+          %VirtioGpu.DeviceDesc% = VirtioGpu_Inst, PCI\VEN_1AF4&DEV_1050
+
+          [VirtioGpu_Files.Driver]
+          virtio_wddm_rs.sys,,,2
+
+          [VirtioGpu_Files.Usermode]
+          dx11um_virtio.dll,,,0
+          dx12um_virtio.dll,,,0
+          vulkan_freedreno.dll,,,0
+          freedreno_icd.aarch64.json,,,0
+
+          [VirtioGpu_Inst]
+          Include=msdv.inf
+          FeatureScore=F9
+          CopyFiles=VirtioGpu_Files.Driver, VirtioGpu_Files.Usermode
+          AddReg=VirtioGpu_DeviceSettings
+
+          [VirtioGpu_Inst.Services]
+          AddService = VirtioGpu,0x00000002,VirtioGpu_Service_Inst, VirtioGpu_EventLog_Inst
+
+          [VirtioGpu_Inst.HW]
+          AddReg = VirtioGpu_PCI_MSIX
+
+          [VirtioGpu_Service_Inst]
+          ServiceType = %SERVICE_KERNEL_DRIVER%
+          StartType = %SERVICE_DEMAND_START%
+          ErrorControl = %SERVICE_ERROR_IGNORE%
+          ServiceBinary = %13%\virtio_wddm_rs.sys
+
+          [VirtioGpu_EventLog_Inst]
+          AddReg = VirtioGpu_EventLog_Inst.AddReg
+
+          [VirtioGpu_EventLog_Inst.AddReg]
+          HKR,,EventMessageFile,%REG_EXPAND_SZ%,"%%SystemRoot%%\System32\IoLogMsg.dll"
+          HKR,,TypesSupported,%REG_DWORD%,7
+
+          [VirtioGpu_DeviceSettings]
+          HKR,, UserModeDriverName,          %REG_MULTI_SZ%, %13%\dx11um_virtio.dll,%13%\dx11um_virtio.dll,%13%\dx11um_virtio.dll,%13%\dx12um_virtio.dll
+          HKR,, VulkanDriverName,            %REG_SZ%,       %13%\freedreno_icd.aarch64.json
+          HKR,, D3D12Enable,                 %REG_DWORD%,    1
+          HKR,, D3D12FeatureLevelOverride,   %REG_DWORD%,    0
+
+          [VirtioGpu_PCI_MSIX]
+          HKR, "Interrupt Management",, 0x00000010
+          HKR, "Interrupt Management\MessageSignaledInterruptProperties",, 0x00000010
+          HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 0
+          HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLimit, 0x00010001, 4
+
+          [Strings]
+          DiskId1 = "OneOS VirtIO GPU 3D Installation Disk"
+          VirtioGpu.DeviceDesc = "VirtIO GPU 3D (Qualcomm Adreno 830 / Turnip)"
+          ManufacturerName = "Droid-VM / anonymix007"
+          SERVICE_KERNEL_DRIVER = 0x1
+          SERVICE_DEMAND_START = 0x3
+          SERVICE_ERROR_IGNORE = 0x0
+          REG_SZ        = 0x00000000
+          REG_MULTI_SZ  = 0x00010000
+          REG_EXPAND_SZ = 0x00020000
+          REG_DWORD     = 0x00010001
+          "@ | Set-Content -Path "$gpuDir/virtio_wddm_rs.inf" -Encoding ascii
+
+          # 2) virtio_media (Hardware VPU KMDF + Media Foundation MFTs)
+          $mediaDir = "out/drivers/virtio_media"
+          Copy-Item "staged/kmd-arm64/virtio_media.sys" $mediaDir -Force
+          Copy-Item "staged/kmd-arm64/virtio_media.inf" $mediaDir -Force
+          Copy-Item "staged/umd-and-mft/mft_*.dll" $mediaDir -Force
+
+          # Sign binaries, generate catalogs, sign catalogs
+          foreach ($dir in @($gpuDir, $mediaDir)) {
+            Get-ChildItem "$dir\*" -Include *.sys,*.dll | ForEach-Object {
+              & $signtool sign /fd SHA256 /f $pfx /p "$pfxPw" $_.FullName
+            }
+            & $inf2cat /driver:$dir /os:$env:OSMASK
+            Get-ChildItem "$dir\*.cat" | ForEach-Object {
+              & $signtool sign /fd SHA256 /f $pfx /p "$pfxPw" $_.FullName
+            }
+          }
+
+          # One-click installer script for inside Windows 11 ARM64
+          @"
+          @echo off
+          setlocal
+          echo [OneOS] Importing test signing certificate...
+          certutil -addstore -f Root "%~dp0OneOS_Win_GPU_Test.cer"
+          certutil -addstore -f TrustedPublisher "%~dp0OneOS_Win_GPU_Test.cer"
+          echo [OneOS] Installing VirtIO-GPU WDDM 2.0 (Adreno 830 / Turnip / D3D11 / D3D12)...
+          pnputil /add-driver "%~dp0drivers\virtio_wddm_rs\virtio_wddm_rs.inf" /install
+          echo [OneOS] Installing VirtIO-Media Hardware VPU (MediaCodec H.264/HEVC/VP9/AV1)...
+          pnputil /add-driver "%~dp0drivers\virtio_media\virtio_media.inf" /install
+          echo [OneOS] Done! Reboot Windows if prompted by Device Manager.
+          "@ | Set-Content -Path "out/INSTALL-GPU-VPU.cmd" -Encoding ascii
+
+          Remove-Item $pfx -Force
+          Copy-Item "windows/VERSIONS.env" "out/VERSIONS.env" -Force
+          @(
+            "built_utc=$([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))"
+            "cert_thumbprint=$($cert.Thumbprint)"
+          ) | Set-Content -Path "out/BUILD.stamp" -Encoding utf8
+
+      - name: Upload signed ARM64 GPU + VPU drivers artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oneos-win-arm64-gpu-vpu-drivers
+          path: out/**
+          if-no-files-found: error

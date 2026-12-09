@@ -44,5 +44,10 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
 RUN rustup target add --toolchain ${RUST_VERSION} aarch64-unknown-none-softfloat \
     && chmod -R a+rX /opt/rustup /opt/cargo
 
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    meson \
+    ninja-build \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /workspace
 CMD ["/bin/bash"]
