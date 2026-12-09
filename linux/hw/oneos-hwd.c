@@ -173,6 +173,7 @@ static bool g_effective_blanked = false;
 static bool g_internal_only_blanked = false;
 static atomic_bool g_dex_grab_want = false;
 static atomic_bool g_dex_grab_active = false;
+static atomic_int g_dex_rot = 0; // 0=portrait, 90=CCW(KScreen left), 180=inverted, 270=CW(KScreen right)
 static double g_dex_sens = 2.3;
 static int g_dex_jump_dir = 2; // 2=D (below DSI-1 at 0,780), -1=L, 1=R
 static bool g_pending_lock_after_blank = false;
@@ -1996,10 +1997,14 @@ static bool uinput_touchpad_ensure_open(int max_x, int max_y) {
     }
     if (max_x < 100) max_x = 4095;
     if (max_y < 100) max_y = 4095;
-    // Match real Galaxy S25 screen width (< 70mm: 65mm x 110mm) so libinput disables
-    // its >70mm edge palm exclusion zones and keeps 2-finger scrolling active across 100% of the screen!
-    int res_x = max_x / 65; if (res_x < 1) res_x = 1;
-    int res_y = max_y / 110; if (res_y < 1) res_y = 1;
+    // Isotropic square virtual touchpad matching Galaxy S25's physical 65x141mm (2.17:1) glass:
+    // Both portrait (0/180) and landscape (90/270) map at exact 1:1 physical mm (65 units/mm),
+    // padded with a 600-unit (~9.2mm) outer margin so active touches NEVER hit libinput's 8mm
+    // edge palm-exclusion zones on any edge in either portrait or landscape!
+    int pad_max = (max_y * 217) / 100;
+    int margin = 600;
+    int virt_max = pad_max + 2 * margin;
+    int res_xy = pad_max / 136; if (res_xy < 1) res_xy = 1;
 
     ioctl(fd, UI_SET_EVBIT, EV_KEY);
     ioctl(fd, UI_SET_KEYBIT, BTN_LEFT);
@@ -2025,17 +2030,17 @@ static bool uinput_touchpad_ensure_open(int max_x, int max_y) {
 
     struct uinput_abs_setup abs_cfg;
     memset(&abs_cfg, 0, sizeof(abs_cfg));
-    abs_cfg.code = ABS_X; abs_cfg.absinfo.minimum = 0; abs_cfg.absinfo.maximum = max_x; abs_cfg.absinfo.resolution = res_x;
+    abs_cfg.code = ABS_X; abs_cfg.absinfo.minimum = 0; abs_cfg.absinfo.maximum = virt_max; abs_cfg.absinfo.resolution = res_xy;
     ioctl(fd, UI_ABS_SETUP, &abs_cfg);
-    abs_cfg.code = ABS_Y; abs_cfg.absinfo.minimum = 0; abs_cfg.absinfo.maximum = max_y; abs_cfg.absinfo.resolution = res_y;
+    abs_cfg.code = ABS_Y; abs_cfg.absinfo.minimum = 0; abs_cfg.absinfo.maximum = virt_max; abs_cfg.absinfo.resolution = res_xy;
     ioctl(fd, UI_ABS_SETUP, &abs_cfg);
     abs_cfg.code = ABS_MT_SLOT; abs_cfg.absinfo.minimum = 0; abs_cfg.absinfo.maximum = 9; abs_cfg.absinfo.resolution = 0;
     ioctl(fd, UI_ABS_SETUP, &abs_cfg);
     abs_cfg.code = ABS_MT_TRACKING_ID; abs_cfg.absinfo.minimum = 0; abs_cfg.absinfo.maximum = 65535; abs_cfg.absinfo.resolution = 0;
     ioctl(fd, UI_ABS_SETUP, &abs_cfg);
-    abs_cfg.code = ABS_MT_POSITION_X; abs_cfg.absinfo.minimum = 0; abs_cfg.absinfo.maximum = max_x; abs_cfg.absinfo.resolution = res_x;
+    abs_cfg.code = ABS_MT_POSITION_X; abs_cfg.absinfo.minimum = 0; abs_cfg.absinfo.maximum = virt_max; abs_cfg.absinfo.resolution = res_xy;
     ioctl(fd, UI_ABS_SETUP, &abs_cfg);
-    abs_cfg.code = ABS_MT_POSITION_Y; abs_cfg.absinfo.minimum = 0; abs_cfg.absinfo.maximum = max_y; abs_cfg.absinfo.resolution = res_y;
+    abs_cfg.code = ABS_MT_POSITION_Y; abs_cfg.absinfo.minimum = 0; abs_cfg.absinfo.maximum = virt_max; abs_cfg.absinfo.resolution = res_xy;
     ioctl(fd, UI_ABS_SETUP, &abs_cfg);
 
     struct uinput_setup us;
@@ -2190,6 +2195,12 @@ static void uinput_handle_cmd(const char *s) {
         sscanf(s + 4, "%d", &on);
         atomic_store(&g_dex_grab_want, on != 0);
         write_small_file("/run/x400-hw/dex_grab", on ? "1\n" : "0\n");
+    } else if (strncmp(s, "ROT", 3) == 0) {
+        int deg = 0;
+        if (sscanf(s + 3, "%d", &deg) == 1 && (deg == 0 || deg == 90 || deg == 180 || deg == 270)) {
+            int old = atomic_exchange(&g_dex_rot, deg);
+            if (old != deg) hwlog("dex-raw: touchpad rotation %d -> %d deg", old, deg);
+        }
     } else if (strncmp(s, "SENS", 4) == 0) {
         double v = 2.3;
         if (sscanf(s + 4, "%lf", &v) == 1 && v >= 0.5 && v <= 6.0) g_dex_sens = v;
@@ -2320,6 +2331,57 @@ static int open_sec_touchscreen(int *max_x, int *max_y) {
     return fd;
 }
 
+// Transform raw portrait sec_touchscreen coordinates (rx, ry) into:
+//   (nx, ny) in [0..nmax_x] x [0..nmax_y]: visual screen coordinates matching DSI-1 rotation
+//   (tx, ty) in [600..9486]: isotropic 1:1 physical-mm virtual touchpad coordinates for libinput
+static void dex_map_coords(int rx, int ry, int max_x, int max_y, int rot,
+                           int *nx, int *ny, int *nmax_x, int *nmax_y,
+                           int *tx, int *ty) {
+    if (rx < 0) rx = 0; else if (rx > max_x) rx = max_x;
+    if (ry < 0) ry = 0; else if (ry > max_y) ry = max_y;
+    int vx, vy, vmx, vmy;
+    if (rot == 90) {
+        // KScreen left (Qt.InvertedLandscapeOrientation): phone rotated 90° CCW (camera left, physical left edge = bottom)
+        vx = ry;
+        vy = max_x - rx;
+        vmx = max_y;
+        vmy = max_x;
+    } else if (rot == 180) {
+        // KScreen inverted (Qt.InvertedPortraitOrientation): upside down
+        vx = max_x - rx;
+        vy = max_y - ry;
+        vmx = max_x;
+        vmy = max_y;
+    } else if (rot == 270) {
+        // KScreen right (Qt.LandscapeOrientation): phone rotated 90° CW (camera right, physical right edge = bottom)
+        vx = max_y - ry;
+        vy = rx;
+        vmx = max_y;
+        vmy = max_x;
+    } else {
+        // KScreen normal (Qt.PortraitOrientation): upright portrait
+        vx = rx;
+        vy = ry;
+        vmx = max_x;
+        vmy = max_y;
+    }
+    int pad_max = (max_y * 217) / 100;
+    int margin = 600;
+    int half_pad = (pad_max - max_x) / 2;
+    if (half_pad < 0) half_pad = 0;
+    *nx = vx;
+    *ny = vy;
+    *nmax_x = vmx;
+    *nmax_y = vmy;
+    if (rot == 90 || rot == 270) {
+        *tx = margin + (vx * 217) / 100;
+        *ty = margin + half_pad + vy;
+    } else {
+        *tx = margin + half_pad + vx;
+        *ty = margin + (vy * 217) / 100;
+    }
+}
+
 static void *dex_raw_trackpad_thread(void *arg) {
     (void)arg;
     while (!g_stop) {
@@ -2345,9 +2407,10 @@ static void *dex_raw_trackpad_thread(void *arg) {
             continue;
         }
         atomic_store(&g_dex_grab_active, true);
-        hwlog("dex-raw: grabbed sec_touchscreen (%dx%d) — KWin cursor stays 100%% visible!", max_x, max_y);
+        hwlog("dex-raw: grabbed sec_touchscreen (%dx%d, rot=%d) — KWin cursor stays 100%% visible!",
+              max_x, max_y, atomic_load(&g_dex_rot));
 
-        // Ensure native libinput uinput multitouch touchpad exists (exact sec_touchscreen bounds)
+        // Ensure native libinput uinput multitouch touchpad exists (isotropic physical-mm bounds)
         // and immediately jump pointer onto DP-1 so cursor is visible right away
         pthread_mutex_lock(&g_uinput_mu);
         uinput_touchpad_ensure_open(max_x, max_y);
@@ -2360,6 +2423,7 @@ static void *dex_raw_trackpad_thread(void *arg) {
 
         // 1:1 Multitouch Protocol B pass-through to KWin's native libinput touchpad driver!
         // - Assigns clean monotonic tracking IDs (1..32767) so ABS_MT_TRACKING_ID is always valid.
+        // - Rotates raw sec_touchscreen coordinates live to match DSI-1 orientation (0/90/180/270°).
         // - Bottom 10% [Clic Izq. | Salir | Clic Der.] tracks its own btn_slot independently,
         //   so holding Clic Izq. with thumb while dragging with another finger ALSO works natively!
         // - 100% of upper 90% goes straight to libinput (native tap, double-tap-and-drag, 2-finger scroll!).
@@ -2377,9 +2441,42 @@ static void *dex_raw_trackpad_thread(void *arg) {
         int prev_pad_cnt = 0;
         int btn_slot = -1;      // which MT slot owns the bottom tactile bar
         int held_zone_btn = 0;  // 1=left, 2=right, 9=exit zone
-        int bar_y = (max_y * 90) / 100;
+        int cur_rot = atomic_load(&g_dex_rot);
 
         while (!g_stop && atomic_load(&g_dex_grab_want)) {
+            int want_rot = atomic_load(&g_dex_rot);
+            if (want_rot != cur_rot) {
+                // Orientation changed mid-grab: lift any active touches cleanly before switching axes
+                pthread_mutex_lock(&g_uinput_mu);
+                for (int k = 0; k < 10; k++) {
+                    if (prev[k].active) {
+                        tpad_emit(EV_ABS, ABS_MT_SLOT, k);
+                        tpad_emit(EV_ABS, ABS_MT_TRACKING_ID, -1);
+                    }
+                    prev[k].active = false;
+                    prev[k].my_tid = -1;
+                    prev[k].raw_tid = -1;
+                    if (sl[k].active) {
+                        sl[k].my_tid = next_tid;
+                        next_tid = (next_tid % 32000) + 1;
+                    }
+                }
+                if (prev_pad_cnt > 0 || held_zone_btn == 1 || held_zone_btn == 2) {
+                    tpad_emit(EV_KEY, BTN_TOUCH, 0);
+                    tpad_emit(EV_KEY, BTN_TOOL_FINGER, 0);
+                    tpad_emit(EV_KEY, BTN_TOOL_DOUBLETAP, 0);
+                    tpad_emit(EV_KEY, BTN_TOOL_TRIPLETAP, 0);
+                    tpad_emit(EV_KEY, BTN_TOOL_QUADTAP, 0);
+                    tpad_emit(EV_KEY, BTN_LEFT, 0);
+                    tpad_emit(EV_KEY, BTN_RIGHT, 0);
+                }
+                tpad_emit(EV_SYN, SYN_REPORT, 0);
+                pthread_mutex_unlock(&g_uinput_mu);
+                prev_pad_cnt = 0;
+                btn_slot = -1;
+                held_zone_btn = 0;
+                cur_rot = want_rot;
+            }
             struct pollfd pf = { .fd = tfd, .events = POLLIN };
             int pr = poll(&pf, 1, 50);
             if (pr <= 0) continue;
@@ -2410,18 +2507,30 @@ static void *dex_raw_trackpad_thread(void *arg) {
                         sl[cur_slot].y = e->value;
                     }
                 } else if (e->type == EV_SYN && e->code == SYN_REPORT) {
-                    // 1. Detect fresh press on bottom 10% tactile bar [Clic Izq. | Salir | Clic Der.]
+                    // Transform all active slots into visual (nx, ny) and isotropic virtual touchpad (tx, ty)
+                    int nx[10], ny[10], nmax_x = max_x, nmax_y = max_y, tx[10], ty[10];
+                    for (int k = 0; k < 10; k++) {
+                        if (sl[k].active) {
+                            dex_map_coords(sl[k].x, sl[k].y, max_x, max_y, cur_rot,
+                                           &nx[k], &ny[k], &nmax_x, &nmax_y, &tx[k], &ty[k]);
+                        } else {
+                            nx[k] = ny[k] = tx[k] = ty[k] = 0;
+                        }
+                    }
+                    int bar_y = (nmax_y * 90) / 100;
+
+                    // 1. Detect fresh press on visual bottom 10% tactile bar [Clic Izq. | Salir | Clic Der.]
                     if (btn_slot < 0) {
                         for (int k = 0; k < 10; k++) {
-                            if (sl[k].active && !prev[k].active && sl[k].y > bar_y) {
+                            if (sl[k].active && !prev[k].active && ny[k] > bar_y) {
                                 btn_slot = k;
-                                if (sl[k].x < max_x / 3) {
+                                if (nx[k] < nmax_x / 3) {
                                     held_zone_btn = 1;
                                     pthread_mutex_lock(&g_uinput_mu);
                                     tpad_emit(EV_KEY, BTN_LEFT, 1);
                                     tpad_emit(EV_SYN, SYN_REPORT, 0);
                                     pthread_mutex_unlock(&g_uinput_mu);
-                                } else if (sl[k].x > (max_x * 2) / 3) {
+                                } else if (nx[k] > (nmax_x * 2) / 3) {
                                     held_zone_btn = 2;
                                     pthread_mutex_lock(&g_uinput_mu);
                                     tpad_emit(EV_KEY, BTN_RIGHT, 1);
@@ -2449,7 +2558,7 @@ static void *dex_raw_trackpad_thread(void *arg) {
                         held_zone_btn = 0;
                     }
 
-                    // 2. Forward all non-button touchpad slots 1:1 to libinput!
+                    // 2. Forward all non-button touchpad slots 1:1 to libinput (rotated + isotropic)!
                     int pad_cnt = 0, first_s = -1;
                     for (int k = 0; k < 10; k++) {
                         if (k == btn_slot) continue;
@@ -2472,20 +2581,24 @@ static void *dex_raw_trackpad_thread(void *arg) {
                             continue;
                         }
                         bool ch_tid = (sl[k].my_tid != prev[k].my_tid);
-                        bool ch_x = sl[k].active && (ch_tid || sl[k].x != prev[k].x);
-                        bool ch_y = sl[k].active && (ch_tid || sl[k].y != prev[k].y);
+                        bool ch_x = sl[k].active && (ch_tid || tx[k] != prev[k].x);
+                        bool ch_y = sl[k].active && (ch_tid || ty[k] != prev[k].y);
                         if (ch_tid || ch_x || ch_y) {
                             tpad_emit(EV_ABS, ABS_MT_SLOT, k);
                             if (ch_tid) tpad_emit(EV_ABS, ABS_MT_TRACKING_ID, sl[k].my_tid);
-                            if (ch_x)   tpad_emit(EV_ABS, ABS_MT_POSITION_X, sl[k].x);
-                            if (ch_y)   tpad_emit(EV_ABS, ABS_MT_POSITION_Y, sl[k].y);
+                            if (ch_x)   tpad_emit(EV_ABS, ABS_MT_POSITION_X, tx[k]);
+                            if (ch_y)   tpad_emit(EV_ABS, ABS_MT_POSITION_Y, ty[k]);
                             any_emit = true;
                         }
-                        prev[k] = sl[k];
+                        prev[k].active = sl[k].active;
+                        prev[k].raw_tid = sl[k].raw_tid;
+                        prev[k].my_tid = sl[k].my_tid;
+                        prev[k].x = tx[k];
+                        prev[k].y = ty[k];
                     }
                     if (first_s >= 0 && any_emit) {
-                        tpad_emit(EV_ABS, ABS_X, sl[first_s].x);
-                        tpad_emit(EV_ABS, ABS_Y, sl[first_s].y);
+                        tpad_emit(EV_ABS, ABS_X, tx[first_s]);
+                        tpad_emit(EV_ABS, ABS_Y, ty[first_s]);
                     }
                     if ((pad_cnt > 0) != (prev_pad_cnt > 0)) {
                         tpad_emit(EV_KEY, BTN_TOUCH, pad_cnt > 0 ? 1 : 0);

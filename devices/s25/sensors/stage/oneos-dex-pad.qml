@@ -1,6 +1,7 @@
 // OneOS Linux (Galaxy S25): Native libinput DeX Touchpad, Keyboard & External Display Controller
 // Zero fake QML trackpad: tapping the touchpad immediately enters 1:1 kernel uinput -> KWin libinput mode!
 import QtQuick
+import QtQuick.Window
 import QtQuick.Controls as Controls
 import QtQuick.Layouts
 import QtWebSockets
@@ -73,7 +74,9 @@ Controls.ApplicationWindow {
         url: "ws://127.0.0.1:47471"
         active: true
         onStatusChanged: {
-            if (ws.status === WebSocket.Error || ws.status === WebSocket.Closed) {
+            if (ws.status === WebSocket.Open) {
+                win.syncOrientation();
+            } else if (ws.status === WebSocket.Error || ws.status === WebSocket.Closed) {
                 reconnectTimer.restart();
             }
         }
@@ -90,11 +93,36 @@ Controls.ApplicationWindow {
         if (ws.status === WebSocket.Open) ws.sendTextMessage(msg);
     }
 
+    function currentRotDeg() {
+        // Verified empirically on Galaxy S25 DSI-1:
+        // PortraitOrientation (1)          -> KScreen normal (0°)
+        // InvertedLandscapeOrientation (8) -> KScreen left   (90° CCW)
+        // InvertedPortraitOrientation (4)  -> KScreen inverted (180°)
+        // LandscapeOrientation (2)         -> KScreen right  (270° CCW / 90° CW)
+        if (Screen.orientation === Qt.InvertedLandscapeOrientation) return 90;
+        if (Screen.orientation === Qt.InvertedPortraitOrientation) return 180;
+        if (Screen.orientation === Qt.LandscapeOrientation) return 270;
+        return 0;
+    }
+
+    function syncOrientation() {
+        sendPad("ROT " + currentRotDeg());
+    }
+
+    Connections {
+        target: Screen
+        function onOrientationChanged() { win.syncOrientation(); }
+    }
+
+    onWidthChanged: win.syncOrientation()
+    onHeightChanged: win.syncOrientation()
+
     function enterNativeTouchpad() {
         if (ws.status !== WebSocket.Open) {
             toast("Conectando servicio touchpad...", true);
             return;
         }
+        syncOrientation();
         sendPad("GRAB 1");
         win.dexGrab = true;
     }
@@ -154,27 +182,28 @@ Controls.ApplicationWindow {
 
         Column {
             anchors.centerIn: parent
-            anchors.verticalCenterOffset: -30
-            spacing: 12
+            anchors.verticalCenterOffset: -parent.height * 0.05
+            spacing: win.width > win.height ? 6 : 12
             width: parent.width - 36
 
             Rectangle {
-                width: 58; height: 58; radius: 29
+                width: win.width > win.height ? 44 : 58
+                height: width; radius: width / 2
                 color: "#172554"; border.color: "#3b82f6"; border.width: 2
                 anchors.horizontalCenter: parent.horizontalCenter
-                Text { anchors.centerIn: parent; text: "🖱"; font.pixelSize: 26 }
+                Text { anchors.centerIn: parent; text: "🖱"; font.pixelSize: win.width > win.height ? 20 : 26 }
             }
             Text {
                 text: "Touchpad nativo libinput"
                 color: "#f8fafc"
-                font.pixelSize: 18; font.bold: true
+                font.pixelSize: win.width > win.height ? 15 : 18; font.bold: true
                 anchors.horizontalCenter: parent.horizontalCenter
             }
             Text {
                 text: "1 dedo: mover · toque: clic izq.\nDoble toque sin soltar: arrastrar\n2 dedos: scroll suave · toque: clic der.\nMantén \"Clic Izq.\" + mueve otro dedo: arrastrar\nPower o \"✕ Salir\" abajo para volver"
                 color: "#94a3b8"
-                font.pixelSize: 12
-                lineHeight: 1.4
+                font.pixelSize: win.width > win.height ? 11 : 12
+                lineHeight: win.width > win.height ? 1.25 : 1.4
                 horizontalAlignment: Text.AlignHCenter
                 anchors.horizontalCenter: parent.horizontalCenter
             }
