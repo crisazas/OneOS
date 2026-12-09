@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <linux/input.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -34,6 +35,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1344,21 +1346,44 @@ static std::string handle_cmd(const std::string &line) {
     if (cmd == "RETURN_TO_ONEUI") {
         // Release any touchscreen grab immediately and trigger in-place return on the Android host
         // if oneos_switch.sh's watcher hasn't already started return_to_oneui.sh after 1.5s.
+        // CRITICAL: double-fork, enter PID 1's mount namespace (setns CLONE_NEWNS), chdir("/"),
+        // and close all inherited fds (>= 3) so return_to_oneui.sh's guest-mntns kill loop NEVER
+        // kills itself mid-return (which leaves the screen black after killing kwin_wayland!).
         touch_grab_set(false);
+        static std::atomic<bool> g_returning{false};
+        if (g_returning.exchange(true)) {
+            logi("RETURN_TO_ONEUI already in progress");
+            return "{\"ok\":true,\"returning\":true}";
+        }
         logi("RETURN_TO_ONEUI requested");
         pid_t p = ::fork();
         if (p == 0) {
             ::setsid();
-            int dn = ::open("/dev/null", O_RDWR);
-            if (dn >= 0) { ::dup2(dn, 0); ::dup2(dn, 1); ::dup2(dn, 2); ::close(dn); }
-            ::execl("/system/bin/sh", "sh", "-c",
-                    "sleep 1.5; "
-                    "if [ ! -e /data/local/tmp/oneos/data/oneos_rec_stop ]; then "
-                    "  ONEOS_RETURN_MODE=inplace /system/bin/sh /data/local/tmp/oneos/return_to_oneui.sh "
-                    "    >/data/local/tmp/oneos/logs/manual_return.log 2>&1; "
-                    "fi",
-                    (char *)nullptr);
-            ::_exit(127);
+            pid_t p2 = ::fork();
+            if (p2 == 0) {
+                int nsfd = ::open("/proc/1/ns/mnt", O_RDONLY | O_CLOEXEC);
+                if (nsfd >= 0) {
+                    (void)::setns(nsfd, CLONE_NEWNS);
+                    ::close(nsfd);
+                }
+                (void)::chdir("/");
+                int dn = ::open("/dev/null", O_RDWR);
+                if (dn >= 0) { ::dup2(dn, 0); ::dup2(dn, 1); ::dup2(dn, 2); if (dn > 2) ::close(dn); }
+                for (int fd = 3; fd < 1024; fd++) ::close(fd);
+                ::execl("/system/bin/sh", "sh", "-c",
+                        "sleep 1.5; "
+                        "if [ ! -e /data/local/tmp/oneos/data/oneos_rec_stop ]; then "
+                        "  mkdir -p /data/local/tmp/oneos/logs; "
+                        "  ONEOS_RETURN_MODE=inplace exec /system/bin/sh /data/local/tmp/oneos/return_to_oneui.sh "
+                        "    >/data/local/tmp/oneos/logs/manual_return.log 2>&1; "
+                        "fi",
+                        (char *)nullptr);
+                ::_exit(127);
+            }
+            ::_exit(0);
+        } else if (p > 0) {
+            int wst = 0;
+            (void)::waitpid(p, &wst, 0);
         }
         return "{\"ok\":true,\"returning\":true}";
     }

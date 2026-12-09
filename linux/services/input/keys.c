@@ -175,8 +175,8 @@ int main(int argc, char **argv)
     if (grab && ioctl(pf[i].fd, EVIOCGRAB, 1) < 0 && !quiet)
       fprintf(stderr, "keys: EVIOCGRAB %s: %s\n", dev[i], strerror(errno));
   }
-  int held[2] = { 0, 0 }, repeated[2] = { 0, 0 }, combo = 0, power = 0, off = 0, saved = -1;
-  long pdown = 0, next_rep[2] = { 0, 0 };
+  int held[2] = { 0, 0 }, repeated[2] = { 0, 0 }, combo = 0, combo_fired = 0, power = 0, off = 0, saved = -1;
+  long pdown = 0, combo_start = 0, next_rep[2] = { 0, 0 };
   char pct_up[16], pct_down[16]; snprintf(pct_up, sizeof pct_up, "%d%%+", step); snprintf(pct_down, sizeof pct_down, "%d%%-", step);
   if (!quiet) fprintf(stderr, "keys: reading %s, %s%s%s %s grab, backlight %s\n", dev[0], dev[1], dev[2] ? ", " : "", dev[2] ? dev[2] : "", grab ? "with" : "without", bl);
   while (!stopping) {
@@ -199,7 +199,10 @@ int main(int argc, char **argv)
       continue;
     }
     int timeout_ms = 500;
-    if (!combo && ((held[0] && next_rep[0] > 0) || (held[1] && next_rep[1] > 0))) {
+    if (combo && !combo_fired && combo_start > 0) {
+      long rem = 3000 - (now_ms() - combo_start);
+      timeout_ms = rem <= 10 ? 10 : (rem > 150 ? 150 : (int)rem);
+    } else if (!combo && ((held[0] && next_rep[0] > 0) || (held[1] && next_rep[1] > 0))) {
       long now = now_ms(), soonest = 500;
       for (int k = 0; k < 2; k++) {
         if (held[k] && next_rep[k] > 0) {
@@ -239,7 +242,10 @@ int main(int argc, char **argv)
           if (e.value == 1) {
             held[k] = 1; repeated[k] = 0;
             if (held[0] && held[1]) {
-              combo = 1; next_rep[0] = next_rep[1] = 0;
+              combo = 1;
+              if (combo_start == 0) combo_start = now_ms();
+              combo_fired = 0;
+              next_rep[0] = next_rep[1] = 0;
             } else {
               if (grab) { repeated[k] = 1; run(a); }
               next_rep[k] = now_ms() + 350;
@@ -249,6 +255,7 @@ int main(int argc, char **argv)
           } else {
             held[k] = 0; next_rep[k] = 0;
             if (!combo && !repeated[k]) run(a);
+            if (!held[0] || !held[1]) { combo_start = 0; combo_fired = 0; }
             if (!held[0] && !held[1]) combo = 0;
           }
         } else if (e.code == KEY_POWER) {
@@ -269,6 +276,15 @@ int main(int argc, char **argv)
             }
           }
         }
+      }
+    }
+    if (combo && !combo_fired && combo_start > 0 && (now_ms() - combo_start) >= 3000) {
+      combo_fired = 1;
+      if (!quiet) fprintf(stderr, "keys: Vol Up + Vol Down held 3s -> returning to One UI\n");
+      if (has_oneos_hw_power()) {
+        run_oneos_hw_power("--return-oneui");
+      } else if (access("/run/x400-return", W_OK) == 0) {
+        write_str_file("/run/x400-return/oneos_return", "keys\n");
       }
     }
     if (!combo) {

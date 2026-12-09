@@ -3262,7 +3262,10 @@ int main(int argc, char **argv) {
     if (mode_pwr_toggle)   return run_sysbus_bool_call("TogglePowerSleep", false, 0);
     if (mode_sleep)        return run_sysbus_bool_call("SetPowerSleep", true, 1);
     if (mode_wake)         return run_sysbus_bool_call("WakeScreen", false, 0);
-    if (mode_return_oneui) return run_sysbus_bool_call("ReturnToOneUI", false, 0);
+    if (mode_return_oneui) {
+        if (run_sysbus_bool_call("ReturnToOneUI", false, 0) == 0) return 0;
+        return run_raw_hw_cli("RETURN_TO_ONEUI", 2000);
+    }
     if (mode_sys)        return run_system_daemon();
     if (mode_hap)        return run_haptics_daemon();
 
