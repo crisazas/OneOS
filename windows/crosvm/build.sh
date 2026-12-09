@@ -498,8 +498,12 @@ EOF
             -I"${VIRGL_SRC}/src/venus"
             -I"${NDK_SYSROOT}/usr/include/drm"
         )
+        # Generate u_format_table.c directly from source u_format.csv (avoids stale prebuilt-intermediates)
+        python3 "${VIRGL_SRC}/src/gallium/auxiliary/util/u_format_table.py" \
+            "${VIRGL_SRC}/src/gallium/auxiliary/util/u_format.csv" \
+            > "${VIRGL_BUILD}/u_format_table.c"
+
         VIRGL_SRCS=(
-            prebuilt-intermediates/src/u_format_table.c
             src/gallium/auxiliary/cso_cache/cso_cache.c
             src/gallium/auxiliary/cso_cache/cso_hash.c
             src/gallium/auxiliary/tgsi/tgsi_build.c
@@ -573,6 +577,8 @@ EOF
             src/vrend_winsys_gbm_stubs.c
         )
         VIRGL_OBJS=()
+        "${CC_TARGET}" "${VIRGL_CFLAGS[@]}" -c "${VIRGL_BUILD}/u_format_table.c" -o "${VIRGL_BUILD}/u_format_table.o"
+        VIRGL_OBJS+=("${VIRGL_BUILD}/u_format_table.o")
         for s in "${VIRGL_SRCS[@]}"; do
             obj="${VIRGL_BUILD}/$(echo "${s}" | tr '/' '_').o"
             "${CC_TARGET}" "${VIRGL_CFLAGS[@]}" -c "${VIRGL_SRC}/${s}" -o "${obj}"

@@ -66,7 +66,8 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Configure Windows Kits / WDK environment (ewdk.env)
+      - name: Configure Windows Kits / WDK environment (native Windows)
+        id: wdk
         shell: pwsh
         working-directory: wddm-src
         run: |
@@ -80,23 +81,99 @@ jobs:
           $wdfVer = if ($wdfDir) { $wdfDir.Name } else { "1.27" }
           Write-Host "WDK: $sdkRoot | ver=$sdkVer | wdf_arm64=$wdfVer | VC=$vcRoot"
 
-          # Patch util/ewdk/src/lib.rs for native Windows build (no Linux VFS overlay needed)
-          $ewdkRs = Get-Content "util/ewdk/src/lib.rs" -Raw
-          $ewdkRs = $ewdkRs.Replace('if vfs { "/winsys/sdk" } else { &self.win_sdk_dir }', '&self.win_sdk_dir')
-          $ewdkRs = $ewdkRs.Replace("if vfs {\n            `"/winsys/sdk`"\n        } else {\n            &self.win_sdk_dir\n        }", '&self.win_sdk_dir')
-          $ewdkRs = $ewdkRs.Replace("if vfs {\r\n            `"/winsys/sdk`"\r\n        } else {\r\n            &self.win_sdk_dir\r\n        }", '&self.win_sdk_dir')
-          $ewdkRs = $ewdkRs.Replace('const WDF_VERSION: &''static str = "1.27";', "const WDF_VERSION: &'static str = `"$wdfVer`";")
-          $ewdkRs = $ewdkRs.Replace('.flag(format!("-vfsoverlay{}", &ewdk_config.vfs_overlay))', '.flag("-Wno-everything")')
-          $ewdkRs = $ewdkRs.Replace('.clang_arg(format!("-vfsoverlay{}", &ewdk_config.vfs_overlay))', '.clang_arg("-Wno-everything")')
-          Set-Content -Path "util/ewdk/src/lib.rs" -Value $ewdkRs -NoNewline -Encoding utf8
+          "vc_root=$vcRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "sdk_root=$sdkRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "sdk_ver=$sdkVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
-          @(
-            "export VCTOOLSDIR=`"$vcRoot`""
-            "export WINSDKDIR=`"$sdkRoot`""
-            "export WINSDKVER=`"$sdkVer`""
-            "export VFSOVERLAY=`"none`""
-          ) | Set-Content -Path "ewdk.env" -Encoding ascii
-          Get-Content ewdk.env
+          # Patch util/ewdk/src/lib.rs to read env vars directly on native Windows (no bash or Linux VFS overlay)
+          @"
+          #![allow(unused_imports, dead_code)]
+          use std::env;
+
+          #[derive(Debug)]
+          pub struct EwdkConfig {
+              pub vc_tools_dir: String,
+              pub win_sdk_dir: String,
+              pub win_sdk_version: String,
+              pub vfs_overlay: String,
+              pub arch: String,
+          }
+
+          impl EwdkConfig {
+              pub fn new(vc_tools_dir: &str, win_sdk_dir: &str, win_sdk_version: &str, vfs_overlay: &str, arch: &str) -> Self {
+                  Self {
+                      vc_tools_dir: vc_tools_dir.to_string(),
+                      win_sdk_dir: win_sdk_dir.to_string(),
+                      win_sdk_version: win_sdk_version.to_string(),
+                      vfs_overlay: vfs_overlay.to_string(),
+                      arch: arch.to_string(),
+                  }
+              }
+              pub fn win_sdk_dir(&self, _vfs: bool) -> &str { &self.win_sdk_dir }
+              pub fn include_path(&self, mode: &str, _vfs: bool) -> String {
+                  format!("{}/Include/{}/{}", self.win_sdk_dir, self.win_sdk_version, mode)
+              }
+              pub fn shared_include_path(&self, vfs: bool) -> String { self.include_path("shared", vfs) }
+              pub fn kernel_include_path(&self, vfs: bool) -> String { self.include_path("km", vfs) }
+              pub fn wdf_include_path(&self, _vfs: bool) -> String { format!("{}/Include", self.win_sdk_dir) }
+              pub fn user_include_path(&self, vfs: bool) -> String { self.include_path("um", vfs) }
+              pub fn kernel_lib_path(&self, _vfs: bool) -> String {
+                  format!("{}/Lib/{}/km/{}", self.win_sdk_dir, self.win_sdk_version, self.arch)
+              }
+              pub fn wdf_lib_path(&self, _vfs: bool) -> String {
+                  const WDF_VERSION: &'static str = "$wdfVer";
+                  format!("{}/Lib/wdf/kmdf/{}/{}", self.win_sdk_dir, self.arch, WDF_VERSION)
+              }
+              pub fn kernel_arch_define(&self) -> &'static str {
+                  match self.arch.as_str() { "x64" => "_AMD64_", "arm64" => "_ARM64_", _ => unreachable!() }
+              }
+          }
+
+          pub fn ewdk() -> EwdkConfig {
+              let target = env::var("TARGET").unwrap();
+              let arch = if target.contains("x86_64") { "x64" } else if target.contains("aarch64") { "arm64" } else { panic!("Unsupported target {target}") };
+              let cfg = EwdkConfig::new(
+                  &env::var("VCTOOLSDIR").expect("VCTOOLSDIR env missing"),
+                  &env::var("WINSDKDIR").expect("WINSDKDIR env missing"),
+                  &env::var("WINSDKVER").expect("WINSDKVER env missing"),
+                  "none",
+                  arch,
+              );
+              println!("cargo:rustc-link-search=native={}", cfg.kernel_lib_path(false));
+              println!("cargo:rustc-link-search=native={}", cfg.wdf_lib_path(false));
+              cfg
+          }
+
+          const DXGKDDI_INTERFACE_VERSION: &'static str = "DXGKDDI_INTERFACE_VERSION_WDDM2_0";
+
+          pub fn ewdk_cc() -> cc::Build {
+              let c = ewdk();
+              let mut b = cc::Build::new();
+              b.compiler("clang-cl")
+               .flag("-Wno-everything")
+               .flag("-fms-compatibility").flag("-fms-extensions")
+               .flag(format!("-DDXGKDDI_INTERFACE_VERSION={}", DXGKDDI_INTERFACE_VERSION))
+               .flag(format!("-D{}", c.kernel_arch_define()))
+               .flag(format!("-I{}", c.shared_include_path(false)))
+               .flag(format!("-I{}", c.kernel_include_path(false)))
+               .flag(format!("-I{}/crt", c.kernel_include_path(false)));
+              b
+          }
+
+          pub fn ewdk_bindgen() -> bindgen::Builder {
+              let c = ewdk();
+              bindgen::Builder::default()
+                  .clang_arg("-Wno-everything")
+                  .clang_arg("-fms-compatibility").clang_arg("-fms-extensions")
+                  .clang_arg(format!("-DDXGKDDI_INTERFACE_VERSION={}", DXGKDDI_INTERFACE_VERSION))
+                  .clang_arg(format!("-D{}", c.kernel_arch_define()))
+                  .clang_arg(format!("-I{}", c.shared_include_path(false)))
+                  .clang_arg(format!("-I{}", c.kernel_include_path(false)))
+                  .clang_arg(format!("-I{}", c.wdf_include_path(false)))
+                  .clang_arg(format!("-I{}/crt", c.kernel_include_path(false)))
+                  .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
+          }
+          "@ | Set-Content -Path "util/ewdk/src/lib.rs" -Encoding utf8
 
       - name: Export WDK UMDDI headers for Linux cross-builds
         shell: pwsh
@@ -146,8 +223,11 @@ jobs:
         working-directory: wddm-src
         env:
           LIBCLANG_PATH: "C:\\Program Files\\LLVM\\bin"
+          VCTOOLSDIR: ${{ steps.wdk.outputs.vc_root }}
+          WINSDKDIR: ${{ steps.wdk.outputs.sdk_root }}
+          WINSDKVER: ${{ steps.wdk.outputs.sdk_ver }}
         run: |
-          $env:PATH = "C:\Program Files\Git\usr\bin;C:\Program Files\Git\bin;C:\Program Files\LLVM\bin;$env:PATH"
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
           cargo build --release --target aarch64-pc-windows-msvc --package virtio-media-wdm
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item "target/aarch64-pc-windows-msvc/release/virtio_media_wdm.dll" "out/virtio_media.sys" -Force
@@ -159,8 +239,11 @@ jobs:
         working-directory: wddm-src
         env:
           LIBCLANG_PATH: "C:\\Program Files\\LLVM\\bin"
+          VCTOOLSDIR: ${{ steps.wdk.outputs.vc_root }}
+          WINSDKDIR: ${{ steps.wdk.outputs.sdk_root }}
+          WINSDKVER: ${{ steps.wdk.outputs.sdk_ver }}
         run: |
-          $env:PATH = "C:\Program Files\Git\usr\bin;C:\Program Files\Git\bin;C:\Program Files\LLVM\bin;$env:PATH"
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
           $env:CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS = @(
             "--cfg windows_raw_dylib"
             "-C linker-flavor=msvc-lld"
@@ -195,9 +278,16 @@ jobs:
   build-mesa-turnip-arm64:
     name: Build ARM64 Turnip Vulkan ICD (vulkan_freedreno.dll)
     runs-on: ubuntu-latest
+    needs: [build-kmd-arm64]
     steps:
       - name: Checkout OneOS (windows branch)
         uses: actions/checkout@v4
+
+      - name: Download WDK UMDDI headers
+        uses: actions/download-artifact@v4
+        with:
+          name: wdk-umddi-headers
+          path: wddm-inc
 
       - name: Install build dependencies and llvm-mingw
         run: |
@@ -210,17 +300,23 @@ jobs:
           sudo mv "/opt/llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-20.04-x86_64" /opt/llvm-mingw
           /opt/llvm-mingw/bin/aarch64-w64-mingw32-clang --version
 
-      - name: Checkout pinned Droid-VM/mesa
+      - name: Checkout pinned Droid-VM/mesa and WDDM UAPI headers
         run: |
           source windows/VERSIONS.env
           git clone --filter=blob:none --branch "${MESA_GUEST_BRANCH}" "${MESA_GUEST_URL}" mesa-src
           git -C mesa-src checkout --detach "${MESA_GUEST_COMMIT}"
           test "$(git -C mesa-src rev-parse HEAD)" = "${MESA_GUEST_COMMIT}"
+          git clone --filter=blob:none --branch "${VIRTIO_D3D11_BRANCH}" "${VIRTIO_D3D11_URL}" d3d11-hdrs
+          git -C d3d11-hdrs checkout --detach "${VIRTIO_D3D11_COMMIT}"
+          cp -f d3d11-hdrs/include/*.h wddm-inc/
+          cp -f d3d11-hdrs/include/winddk/*.h wddm-inc/
+          ls -la wddm-inc/
 
       - name: Cross-compile vulkan_freedreno.dll (Turnip over vdrm WDDM)
         run: |
           export PATH="/opt/llvm-mingw/bin:${PATH}"
-          cat > aarch64-mingw.cross <<'EOF'
+          WDDM_INC="$(pwd)/wddm-inc"
+          cat > aarch64-mingw.cross <<EOF
           [binaries]
           c = 'aarch64-w64-mingw32-clang'
           cpp = 'aarch64-w64-mingw32-clang++'
@@ -230,8 +326,8 @@ jobs:
           pkg-config = 'false'
 
           [built-in options]
-          c_args = ['-Wno-error']
-          cpp_args = ['-Wno-error']
+          c_args = ['-Wno-error', '-I${WDDM_INC}']
+          cpp_args = ['-Wno-error', '-I${WDDM_INC}']
           c_link_args = ['-static-libgcc', '-Wl,-Bstatic', '-lwinpthread', '-Wl,-Bdynamic']
           cpp_link_args = ['-static-libgcc', '-static-libstdc++', '-Wl,-Bstatic', '-lwinpthread', '-Wl,-Bdynamic']
 
