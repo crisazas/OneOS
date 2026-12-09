@@ -425,15 +425,22 @@ if [ "${DISPLAY_BACKEND:-wlhost}" = drm ]; then
     [ -n "$_tdev" ] && [ -c "$_tdev" ] && grant_dev_node "$_tdev"
 fi
 
-# Lift One UI's leftover CPU frequency cap
+# Lift One UI's leftover CPU and GPU frequency caps (SSRM often leaves cpufreq_max_limit and kgsl thermal_pwrlevel throttled)
 BIG_POLICY="${CPU_BIG_POLICY:-policy4}"
+GPU_DIR="${GPU_SYSFS_DIR:-/sys/class/kgsl/kgsl-3d0}"
 if [ "${ONEOS_CPU_FULL:-${X400_CPU_FULL:-1}}" != 0 ]; then
     CFL=/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit
     old=$(cat $CFL 2>/dev/null)
     [ -n "$old" ] && [ "$old" != -1 ] && echo "$old" > "$STAGE/cpufreq_max_limit.released"
     [ -w $CFL ] && echo -1 > $CFL 2>/dev/null
     for p in /sys/devices/system/cpu/cpufreq/policy*; do cat "$p/cpuinfo_max_freq" > "$p/scaling_max_freq" 2>/dev/null; done
-    say "CPU ceiling lifted: cpufreq_max_limit $old -> $(cat $CFL 2>/dev/null), big cluster ($BIG_POLICY) $(cat /sys/devices/system/cpu/cpufreq/$BIG_POLICY/scaling_max_freq 2>/dev/null) kHz"
+    old_gpu=""
+    if [ -w "$GPU_DIR/thermal_pwrlevel" ]; then
+        old_gpu=$(cat "$GPU_DIR/thermal_pwrlevel" 2>/dev/null)
+        [ -n "$old_gpu" ] && [ "$old_gpu" != 0 ] && echo "$old_gpu" > "$STAGE/gpu_thermal_pwrlevel.released"
+        echo 0 > "$GPU_DIR/thermal_pwrlevel" 2>/dev/null || true
+    fi
+    say "CPU/GPU ceiling lifted: cpufreq_max_limit $old -> $(cat $CFL 2>/dev/null), big cluster ($BIG_POLICY) $(cat /sys/devices/system/cpu/cpufreq/$BIG_POLICY/scaling_max_freq 2>/dev/null) kHz, gpu thermal_pwrlevel ${old_gpu:-n/a} -> $(cat "$GPU_DIR/thermal_pwrlevel" 2>/dev/null || echo n/a) ($(cat "$GPU_DIR/max_clock_mhz" 2>/dev/null || echo ?) MHz)"
 fi
 
 # Lightweight safety thermal guard (optional, default from device.env or 78 C on BIG cluster; ONEOS_THERMAL_CAP=0 disables)
@@ -450,13 +457,25 @@ if [ "$TCAP" != 0 ] && [ -w "/sys/devices/system/cpu/cpufreq/$BIG_POLICY/scaling
         HI=$((TCAP * 1000))
         LO=$(((TCAP - 8) * 1000))
         CAPPED=0
+        CFL=/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit
         while [ ! -e "$STAGE/data/oneos_rec_stop" ]; do
             t=$(cat "$BIG_Z/temp" 2>/dev/null || echo 0)
             case "$t" in ''|*[!0-9]*) t=0 ;; esac
             if [ "$t" -ge "$HI" ] && [ "$CAPPED" = 0 ]; then
                 echo "$STEPF" > "/sys/devices/system/cpu/cpufreq/$BIG_POLICY/scaling_max_freq" 2>/dev/null && CAPPED=1
+                [ -w "$GPU_DIR/thermal_pwrlevel" ] && echo 3 > "$GPU_DIR/thermal_pwrlevel" 2>/dev/null || true
             elif [ "$t" -le "$LO" ] && [ "$CAPPED" = 1 ]; then
                 echo "$MAXF" > "/sys/devices/system/cpu/cpufreq/$BIG_POLICY/scaling_max_freq" 2>/dev/null && CAPPED=0
+                [ -w "$GPU_DIR/thermal_pwrlevel" ] && echo 0 > "$GPU_DIR/thermal_pwrlevel" 2>/dev/null || true
+            elif [ "$CAPPED" = 0 ] && [ "$t" -le "$LO" ] && [ "${ONEOS_CPU_FULL:-${X400_CPU_FULL:-1}}" != 0 ]; then
+                # Release any late-arriving One UI SSRM / thermal-service ceiling left over after switch
+                if [ -w "$CFL" ] && [ "$(cat "$CFL" 2>/dev/null)" != -1 ]; then
+                    echo -1 > "$CFL" 2>/dev/null || true
+                    for p in /sys/devices/system/cpu/cpufreq/policy*; do cat "$p/cpuinfo_max_freq" > "$p/scaling_max_freq" 2>/dev/null; done
+                fi
+                if [ -w "$GPU_DIR/thermal_pwrlevel" ] && [ "$(cat "$GPU_DIR/thermal_pwrlevel" 2>/dev/null)" != 0 ]; then
+                    echo 0 > "$GPU_DIR/thermal_pwrlevel" 2>/dev/null || true
+                fi
             fi
             sleep 10
         done
