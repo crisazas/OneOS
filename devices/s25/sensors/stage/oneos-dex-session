@@ -23,14 +23,17 @@ stop_existing() {
   if [ -f "$PIDFILE" ]; then
     OLD=$(cat "$PIDFILE" 2>/dev/null || true)
     if [ -n "$OLD" ]; then
+      pkill -TERM -P "$OLD" 2>/dev/null || true
       kill -TERM -- "-$OLD" 2>/dev/null || kill -TERM "$OLD" 2>/dev/null || true
       sleep 0.4
+      pkill -KILL -P "$OLD" 2>/dev/null || true
       kill -KILL -- "-$OLD" 2>/dev/null || kill -KILL "$OLD" 2>/dev/null || true
     fi
     rm -f "$PIDFILE"
   fi
   pkill -TERM -f 'kwin_wayland.*--socket wayland-dex' 2>/dev/null || true
   pkill -TERM -f 'plasmashell -p org\.kde\.plasma\.desktop' 2>/dev/null || true
+  pkill -TERM -f 'plasma_waitforname org\.kde\.KSplash' 2>/dev/null || true
   rm -f "$XDG_RUNTIME_DIR/wayland-dex" "$XDG_RUNTIME_DIR/wayland-dex.lock"
 }
 

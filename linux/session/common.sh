@@ -169,6 +169,9 @@ turnip_env() {
   unset LIBGL_ALWAYS_SOFTWARE EGL_PLATFORM
   export VK_DRIVER_FILES=${GPU_VK_ICD:-/opt/turnip/share/vulkan/icd.d/freedreno_icd.aarch64.json}
   export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink __GLX_VENDOR_LIBRARY_NAME=mesa
+  # Disable Turnip UBWC globally so outer & nested Zink/KWin DMABUF imports never fail with
+  # VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT (which made nested DeX surfaces invisible on DP-1).
+  export TU_DEBUG=noubwc
   # Keep KWin on native Turnip Vulkan; plasmashell overrides to opengl (Zink->Turnip) to avoid 128MB/window VMA slabs.
   export QSG_RHI_BACKEND=${ONEOS_QSG_RHI_BACKEND:-vulkan}
   export MOZ_ENABLE_WAYLAND=1 MOZ_USE_XINPUT2=1 MOZ_DISABLE_RDD_SANDBOX=1

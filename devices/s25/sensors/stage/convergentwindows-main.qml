@@ -39,6 +39,7 @@ Loader {
             || df.indexOf("kwin") >= 0
             || cap.indexOf("kwin") >= 0
             || cap.indexOf("wayland output") >= 0
+            || cap.indexOf("wl-0") >= 0
             || cap.indexOf("wl-1") >= 0;
     }
 
