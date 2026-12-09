@@ -1959,7 +1959,10 @@ static bool uinput_ensure_open(void) {
     ioctl(fd, UI_SET_KEYBIT, BTN_LEFT);
     ioctl(fd, UI_SET_KEYBIT, BTN_RIGHT);
     ioctl(fd, UI_SET_KEYBIT, BTN_MIDDLE);
-    for (int k = 1; k <= 127; k++) ioctl(fd, UI_SET_KEYBIT, k);
+    // Do NOT register keyboard keys (1..127) on this virtual pointer!
+    // DeX keyboard input goes directly to nested wayland-dex via EIS (oneos-dex-kbd).
+    // Registering EV_KEY 1..127 makes KWin classify this pointer as a physical hardware
+    // keyboard (alphaNumericKeyboard=true), suppressing Plasma Mobile's on-screen keyboard!
     ioctl(fd, UI_SET_EVBIT, EV_REL);
     ioctl(fd, UI_SET_RELBIT, REL_X);
     ioctl(fd, UI_SET_RELBIT, REL_Y);
@@ -1993,10 +1996,10 @@ static bool uinput_touchpad_ensure_open(int max_x, int max_y) {
     }
     if (max_x < 100) max_x = 4095;
     if (max_y < 100) max_y = 4095;
-    // Map to a comfortable laptop-sized virtual touchpad (~100 mm x 145 mm) so 1 swipe glides smoothly
-    // across a 1440p/4K monitor while keeping pinpoint slow-speed control!
-    int res_x = max_x / 100; if (res_x < 1) res_x = 1;
-    int res_y = max_y / 145; if (res_y < 1) res_y = 1;
+    // Match real Galaxy S25 screen width (< 70mm: 65mm x 110mm) so libinput disables
+    // its >70mm edge palm exclusion zones and keeps 2-finger scrolling active across 100% of the screen!
+    int res_x = max_x / 65; if (res_x < 1) res_x = 1;
+    int res_y = max_y / 110; if (res_y < 1) res_y = 1;
 
     ioctl(fd, UI_SET_EVBIT, EV_KEY);
     ioctl(fd, UI_SET_KEYBIT, BTN_LEFT);
@@ -2365,6 +2368,11 @@ static void *dex_raw_trackpad_thread(void *arg) {
         memset(prev, 0, sizeof(prev));
         for (int k = 0; k < 10; k++) { sl[k].raw_tid = -1; sl[k].my_tid = -1; prev[k].raw_tid = -1; prev[k].my_tid = -1; }
         int cur_slot = 0;
+        struct input_absinfo slot_info;
+        if (ioctl(tfd, EVIOCGABS(ABS_MT_SLOT), &slot_info) == 0 &&
+            slot_info.value >= 0 && slot_info.value < 10) {
+            cur_slot = slot_info.value;
+        }
         int next_tid = 1;
         int prev_pad_cnt = 0;
         int btn_slot = -1;      // which MT slot owns the bottom tactile bar

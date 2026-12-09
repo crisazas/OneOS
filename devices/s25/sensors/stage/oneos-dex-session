@@ -85,19 +85,37 @@ case "$DP_SCALE" in
     ;;
 esac
 
-# Compute integer cursor size (24 * scale) and native Qt/KWin font DPI (96 * scale).
-# NOTE: KWin's nested Wayland backend locks WL-0 to Scale 1, so we NEVER set QT_SCALE_FACTOR
-# or PLASMA_USE_QT_SCALING (which desync Qt coordinates from KWin WL-0 and misalign popups/panels!).
-# Instead, native QT_FONT_DPI scales all Plasma/Kirigami/QtQuick/QtWidgets/Breeze UI crisply with
-# 100% pixel-exact Wayland alignment.
+# Compute integer cursor size (24 * scale), native KDE font pt (10 * scale), and Panel 20 thickness (44 * scale).
+# NOTE: KWin's nested Wayland backend locks WL-0 to Scale 1. Setting QT_SCALE_FACTOR, PLASMA_USE_QT_SCALING,
+# OR QT_FONT_DPI != 96 on Wayland causes Qt6/Plasma::Dialog popup positioning to drift (Kickoff floats
+# ~87px above the panel and panel content overflows off-screen).
+# Instead, keep native 96 DPI and scale via cascading /tmp/oneos-dex-xdg/kdeglobals font size + Panel 20
+# thickness + cursor + GTK/Chromium scale -> 0px popup gap, 100% on-screen taskbar, zero DSI-1 side effects!
 CURSOR_PX=$(awk -v s="$DP_SCALE" 'BEGIN { v=int(24*s + 0.5); if (v<24) v=24; if (v>64) v=64; print v }')
-FONT_DPI=$(awk -v s="$DP_SCALE" 'BEGIN { v=int(96*s + 0.5); if (v<96) v=96; if (v>240) v=240; print v }')
+FONT_PT=$(awk -v s="$DP_SCALE" 'BEGIN { v=int(10*s + 0.5); if (v<10) v=10; if (v>20) v=20; print v }')
+SMALL_PT=$(awk -v f="$FONT_PT" 'BEGIN { v=f-2; if (v<8) v=8; print v }')
+PANEL_THICK=$(awk -v s="$DP_SCALE" 'BEGIN { v=int(44*s + 0.5); if (v<44) v=44; if (v>76) v=76; print v }')
+
+# Write DeX-only cascading kdeglobals font overrides (NEVER touches Plasma Mobile's ~/.config/kdeglobals!)
+mkdir -p /tmp/oneos-dex-xdg
+cat > /tmp/oneos-dex-xdg/kdeglobals <<KCFG
+[General]
+font=Noto Sans,${FONT_PT},-1,5,400,0,0,0,0,0,0,0,0,0,0,1
+menuFont=Noto Sans,${FONT_PT},-1,5,400,0,0,0,0,0,0,0,0,0,0,1
+toolBarFont=Noto Sans,${FONT_PT},-1,5,400,0,0,0,0,0,0,0,0,0,0,1
+smallestReadableFont=Noto Sans,${SMALL_PT},-1,5,400,0,0,0,0,0,0,0,0,0,0,1
+fixed=Hack,${FONT_PT},-1,5,400,0,0,0,0,0,0,0,0,0,0,1
+
+[WM]
+activeFont=Noto Sans,${FONT_PT},-1,5,400,0,0,0,0,0,0,0,0,0,0,1
+KCFG
 
 # Isolate Plasma Desktop's taskbar panel ID (Panel 20) from Plasma Mobile's 18px navigation bar
 # (Panel 2 in shared ~/.config/plasmashellrc) so Mobile NEVER crushes Desktop's taskbar to 18px!
-python3 - <<'PY' >/dev/null 2>&1 || true
+PANEL_THICK="$PANEL_THICK" python3 - <<'PY' >/dev/null 2>&1 || true
 import os, re
 cfg = os.path.expanduser("~/.config")
+thick = os.environ.get("PANEL_THICK", "44")
 applets = os.path.join(cfg, "plasma-org.kde.plasma.desktop-appletsrc")
 if os.path.isfile(applets):
     txt = open(applets, errors="ignore").read()
@@ -107,7 +125,6 @@ if os.path.isfile(applets):
         open(applets, "w").write(txt)
 psrc = os.path.join(cfg, "plasmashellrc")
 lines = open(psrc, errors="ignore").read().splitlines() if os.path.isfile(psrc) else []
-# Ensure Panel 20 has standard desktop thickness (44 logical units, scaled cleanly by QT_FONT_DPI)
 out = []
 skip = False
 for ln in lines:
@@ -122,7 +139,7 @@ out.extend([
     "shell=org.kde.plasma.desktop",
     "",
     "[PlasmaViews][Panel 20][Defaults]",
-    "thickness=44",
+    f"thickness={thick}",
     "",
 ])
 open(psrc, "w").write("\n".join(out).lstrip("\n"))
@@ -143,10 +160,10 @@ export PATH=/tmp/oneos-dex-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
 echo "$$" > "$PIDFILE"
 exec > "$LOG" 2>&1
 : > /tmp/oneos-dex-plasma.log
-echo "$(date +%T) oneos-dex-session: starting KDE Plasma Desktop (${DP_W}x${DP_H} @ ${DP_SCALE}x, cursor=${CURSOR_PX}px, dpi=${FONT_DPI}) nested on $OUTER_WD -> wayland-dex"
+echo "$(date +%T) oneos-dex-session: starting KDE Plasma Desktop (${DP_W}x${DP_H} @ ${DP_SCALE}x, font=${FONT_PT}pt, panel=${PANEL_THICK}px, cursor=${CURSOR_PX}px) nested on $OUTER_WD -> wayland-dex"
 
 # Pure Desktop environment (excludes ~/.config/plasma-mobile from XDG_CONFIG_DIRS!)
-export XDG_CONFIG_DIRS=/etc/xdg
+export XDG_CONFIG_DIRS=/tmp/oneos-dex-xdg:/etc/xdg
 export XDG_DATA_DIRS=/usr/local/share:/usr/share
 export XDG_MENU_PREFIX=plasma-
 export XDG_CURRENT_DESKTOP=KDE
@@ -163,11 +180,8 @@ export QT_QPA_PLATFORMTHEME=KDE
 export QT_QUICK_CONTROLS_STYLE=org.kde.breeze
 export QT_QUICK_CONTROLS_MOBILE=0
 
-# Crisp HiDPI scaling inside nested Wayland (KWin's Wayland backend locks WL-0 to Scale 1):
-# Use pure native QT_FONT_DPI (NEVER QT_SCALE_FACTOR / PLASMA_USE_QT_SCALING, which desync
-# Qt coordinates from KWin WL-0 and misalign menus/popups/panels!).
-unset PLASMA_USE_QT_SCALING QT_SCALE_FACTOR QT_ENABLE_HIGHDPI_SCALING QT_AUTO_SCREEN_SCALE_FACTOR
-export QT_FONT_DPI="$FONT_DPI"
+# Pure native 96 DPI Wayland coordinates (0px Kickoff popup gap, 100% on-screen taskbar!)
+unset PLASMA_USE_QT_SCALING QT_SCALE_FACTOR QT_ENABLE_HIGHDPI_SCALING QT_AUTO_SCREEN_SCALE_FACTOR QT_FONT_DPI
 export XKB_DEFAULT_LAYOUT="${XKB_DEFAULT_LAYOUT:-es}"
 export GDK_DPI_SCALE="$DP_SCALE"
 export XCURSOR_SIZE="$CURSOR_PX"
@@ -203,7 +217,6 @@ exec dbus-run-session -- /bin/sh -c '
   DP_W="'"$DP_W"'"
   DP_H="'"$DP_H"'"
   DP_SCALE="'"$DP_SCALE"'"
-  FONT_DPI="'"$FONT_DPI"'"
   VPU_SHIM="'"$VPU_SHIM"'"
   PIDFILE="'"$PIDFILE"'"
 
@@ -218,11 +231,10 @@ exec dbus-run-session -- /bin/sh -c '
   rm -f "$XDG_RUNTIME_DIR/wayland-dex" "$XDG_RUNTIME_DIR/wayland-dex.lock" "$XDG_RUNTIME_DIR/oneos-dex-kbd.sock"
 
   # Nested KWin Wayland compositor on DP-1:
-  # - Pure QT_FONT_DPI scaling (zero QT_SCALE_FACTOR coordinate mismatch!)
+  # - Pure native 96 DPI (zero popup drift!) + /tmp/oneos-dex-xdg/kdeglobals font scaling
   # - TU_DEBUG=noubwc so nested Zink DMABUF imports NEVER fail with VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT
-  env -u QSG_RHI_BACKEND -u QT_SCALE_FACTOR -u PLASMA_USE_QT_SCALING -u LD_PRELOAD \
+  env -u QSG_RHI_BACKEND -u QT_SCALE_FACTOR -u PLASMA_USE_QT_SCALING -u QT_FONT_DPI -u LD_PRELOAD \
     WAYLAND_DISPLAY="$OUTER_WD" \
-    QT_FONT_DPI="$FONT_DPI" \
     XKB_DEFAULT_LAYOUT="$XKB_DEFAULT_LAYOUT" \
     TU_DEBUG=noubwc \
     kwin_wayland --desktopfile oneos-dex --wayland-display "$OUTER_WD" --socket wayland-dex \
@@ -244,7 +256,7 @@ exec dbus-run-session -- /bin/sh -c '
   fi
 
   command -v dbus-update-activation-environment >/dev/null 2>&1 && \
-    dbus-update-activation-environment PATH TMPDIR WAYLAND_DISPLAY DBUS_SYSTEM_BUS_ADDRESS QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_MENU_PREFIX KDE_FULL_SESSION KDE_SESSION_VERSION KDE_APPLICATIONS_AS_SCOPE KWIN_WAYLAND_NO_PERMISSION_CHECKS QML_XHR_ALLOW_FILE_READ PLASMA_PLATFORM PLASMA_DEFAULT_SHELL QT_QUICK_CONTROLS_MOBILE QT_QUICK_CONTROLS_STYLE QT_QPA_PLATFORMTHEME QT_FONT_DPI XKB_DEFAULT_LAYOUT GDK_DPI_SCALE XCURSOR_SIZE ONEOS_DEX_SCALE QSG_RHI_BACKEND XDG_DATA_DIRS XDG_CONFIG_DIRS VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER MOZ_ENABLE_WAYLAND MOZ_USE_XINPUT2 MOZ_DISABLE_RDD_SANDBOX QTWEBENGINE_DISABLE_SANDBOX ELECTRON_DISABLE_SANDBOX ${VPU_SHIM:+LD_PRELOAD} 2>/dev/null || true
+    dbus-update-activation-environment PATH TMPDIR WAYLAND_DISPLAY DBUS_SYSTEM_BUS_ADDRESS QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_MENU_PREFIX KDE_FULL_SESSION KDE_SESSION_VERSION KDE_APPLICATIONS_AS_SCOPE KWIN_WAYLAND_NO_PERMISSION_CHECKS QML_XHR_ALLOW_FILE_READ PLASMA_PLATFORM PLASMA_DEFAULT_SHELL QT_QUICK_CONTROLS_MOBILE QT_QUICK_CONTROLS_STYLE QT_QPA_PLATFORMTHEME XKB_DEFAULT_LAYOUT GDK_DPI_SCALE XCURSOR_SIZE ONEOS_DEX_SCALE QSG_RHI_BACKEND XDG_DATA_DIRS XDG_CONFIG_DIRS VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER MOZ_ENABLE_WAYLAND MOZ_USE_XINPUT2 MOZ_DISABLE_RDD_SANDBOX QTWEBENGINE_DISABLE_SANDBOX ELECTRON_DISABLE_SANDBOX ${VPU_SHIM:+LD_PRELOAD} 2>/dev/null || true
 
   # Isolated EIS remote keyboard bridge for Touchpad DeX -> wayland-dex (zero focus theft / feedback loop!)
   KBD_PID=""

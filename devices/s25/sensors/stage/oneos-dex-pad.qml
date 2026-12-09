@@ -417,6 +417,7 @@ Controls.ApplicationWindow {
                             clip: true
                             property string prevText: ""
                             property bool ignoreChange: false
+                            onActiveFocusChanged: if (activeFocus) Qt.inputMethod.show()
 
                             function clearSilent() {
                                 ignoreChange = true;
@@ -491,7 +492,16 @@ Controls.ApplicationWindow {
                     Layout.fillWidth: true; Layout.fillHeight: true
                     onClicked: {
                         win.showKeyboard = !win.showKeyboard;
-                        if (win.showKeyboard) kbdInput.forceActiveFocus();
+                        if (win.showKeyboard) {
+                            Qt.callLater(() => {
+                                kbdInput.forceActiveFocus();
+                                Qt.inputMethod.show();
+                                exec.connectSource("qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.forceActivate");
+                            });
+                        } else {
+                            Qt.inputMethod.hide();
+                            kbdInput.focus = false;
+                        }
                     }
                 }
                 PadBtn {

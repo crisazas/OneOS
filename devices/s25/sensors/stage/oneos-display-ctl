@@ -35,6 +35,8 @@ cp.set(tp, "TapDragLock", "false")
 cp.set(tp, "LmrTapButtonMap", "false")
 cp.set(tp, "NaturalScroll", "true")
 cp.set(tp, "ScrollMethod", "TwoFinger")
+cp.set(tp, "DisableWhileTyping", "false")
+cp.set(tp, "ScrollFactor", "1.8")
 cp.set(tp, "PointerAcceleration", "0.45")
 
 with open(cfg, "w") as f:
@@ -57,6 +59,8 @@ PY
       qdbus6 org.kde.KWin "/org/kde/KWin/InputDevice/$ev" org.freedesktop.DBus.Properties.Set org.kde.KWin.InputDevice tapDragLock false >/dev/null 2>&1 || true
       qdbus6 org.kde.KWin "/org/kde/KWin/InputDevice/$ev" org.freedesktop.DBus.Properties.Set org.kde.KWin.InputDevice scrollTwoFinger true >/dev/null 2>&1 || true
       qdbus6 org.kde.KWin "/org/kde/KWin/InputDevice/$ev" org.freedesktop.DBus.Properties.Set org.kde.KWin.InputDevice naturalScroll true >/dev/null 2>&1 || true
+      qdbus6 org.kde.KWin "/org/kde/KWin/InputDevice/$ev" org.freedesktop.DBus.Properties.Set org.kde.KWin.InputDevice disableWhileTyping false >/dev/null 2>&1 || true
+      qdbus6 org.kde.KWin "/org/kde/KWin/InputDevice/$ev" org.freedesktop.DBus.Properties.Set org.kde.KWin.InputDevice scrollFactor 1.8 >/dev/null 2>&1 || true
       qdbus6 org.kde.KWin "/org/kde/KWin/InputDevice/$ev" org.freedesktop.DBus.Properties.Set org.kde.KWin.InputDevice pointerAcceleration 0.45 >/dev/null 2>&1 || true
     else
       is_t=$(qdbus6 org.kde.KWin "/org/kde/KWin/InputDevice/$ev" org.freedesktop.DBus.Properties.Get org.kde.KWin.InputDevice touch 2>/dev/null || true)
