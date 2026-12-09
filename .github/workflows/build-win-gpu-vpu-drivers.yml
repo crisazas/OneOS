@@ -77,8 +77,12 @@ jobs:
           $sdkVer = $incDir.Name
           $vcRoot = (Get-ChildItem "C:/Program Files/Microsoft Visual Studio/2022/*/VC/Tools/MSVC" -Directory | Sort-Object Name -Desc | Select-Object -First 1).FullName.Replace('\', '/')
 
-          $wdfDir = Get-ChildItem "$sdkRoot/Lib/wdf/kmdf/arm64" -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Desc | Select-Object -First 1
-          $wdfVer = if ($wdfDir) { $wdfDir.Name } else { "1.27" }
+          if (Test-Path "$sdkRoot/Lib/wdf/kmdf/arm64/1.27") {
+            $wdfVer = "1.27"
+          } else {
+            $wdfDir = Get-ChildItem "$sdkRoot/Lib/wdf/kmdf/arm64" -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Desc | Select-Object -First 1
+            $wdfVer = if ($wdfDir) { $wdfDir.Name } else { "1.27" }
+          }
           Write-Host "WDK: $sdkRoot | ver=$sdkVer | wdf_arm64=$wdfVer | VC=$vcRoot"
 
           "vc_root=$vcRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
