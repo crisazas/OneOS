@@ -1,9 +1,12 @@
 package com.oneos.linux.model
 
-enum class ShareMode(val envValue: String, val label: String) {
-    RO("ro", "Solo lectura (ro) — Recomendado"),
-    RW("rw", "Lectura y escritura (rw) — Peligroso"),
-    OFF("0", "Desactivado (0) — Sin acceso a One UI");
+import androidx.annotation.StringRes
+import com.oneos.linux.R
+
+enum class ShareMode(val envValue: String, val label: String, @StringRes val labelRes: Int) {
+    RO("ro", "Read-only (ro) — Recommended", R.string.share_ro),
+    RW("rw", "Read & write (rw) — Dangerous", R.string.share_rw),
+    OFF("0", "Disabled (0) — No One UI access", R.string.share_off);
 
     companion object {
         fun fromEnv(value: String?): ShareMode =
@@ -16,11 +19,12 @@ enum class DesktopMode(
     val deEnv: String,
     val plasmaMobileEnv: String,
     val label: String,
+    @StringRes val labelRes: Int,
 ) {
-    PLASMA_MOBILE("plasma-mobile", "kde", "1", "KDE Plasma Mobile + DeX"),
-    PLASMA_DESKTOP("kde-desktop", "kde", "0", "KDE Plasma Desktop"),
-    OMARCHY("omarchy", "omarchy", "0", "Omarchy A (labwc + Quickshell)"),
-    COSMIC("cosmic", "cosmic", "0", "System76 COSMIC");
+    PLASMA_MOBILE("plasma-mobile", "kde", "1", "KDE Plasma Mobile + DeX", R.string.de_plasma_mobile),
+    PLASMA_DESKTOP("kde-desktop", "kde", "0", "KDE Plasma Desktop", R.string.de_plasma_desktop),
+    OMARCHY("omarchy", "omarchy", "0", "Omarchy A (labwc + Quickshell)", R.string.de_omarchy),
+    COSMIC("cosmic", "cosmic", "0", "System76 COSMIC", R.string.de_cosmic);
 
     companion object {
         fun fromEnv(de: String?, plasmaMobile: String?): DesktopMode = when (de) {
@@ -35,12 +39,12 @@ enum class DesktopMode(
     }
 }
 
-enum class GpuMode(val envValue: String, val label: String) {
-    AUTO("auto", "Automático (según perfil del dispositivo)"),
-    TURNIP("turnip", "Turnip KGSL (Qualcomm Adreno)"),
-    HYBRIS("hybris", "libhybris (Mali / Adreno)"),
-    ZINK("zink", "Venus / Zink"),
-    SW("sw", "Software (llvmpipe — solo diagnóstico)");
+enum class GpuMode(val envValue: String, val label: String, @StringRes val labelRes: Int) {
+    AUTO("auto", "Automatic (device profile default)", R.string.gpu_auto),
+    TURNIP("turnip", "Turnip KGSL (Qualcomm Adreno)", R.string.gpu_turnip),
+    HYBRIS("hybris", "libhybris (Mali / Adreno)", R.string.gpu_hybris),
+    ZINK("zink", "Venus / Zink", R.string.gpu_zink),
+    SW("sw", "Software (llvmpipe — diagnostics only)", R.string.gpu_sw);
 
     companion object {
         fun fromEnv(value: String?): GpuMode =

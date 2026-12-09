@@ -1,54 +1,213 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">OneOS Linux</string>
-    <string name="subtitle_checking">Verificando estado de Linux…</string>
-    <string name="btn_launch_linux">Iniciar Linux</string>
-    <string name="btn_launching">Iniciando Linux…</string>
-    <string name="btn_refresh">Actualizar</string>
+    <string name="subtitle_checking">Checking Linux status…</string>
+    <string name="btn_launch_linux">Launch Linux</string>
+    <string name="btn_launching">Launching Linux…</string>
+    <string name="btn_refresh">Refresh</string>
 
-    <string name="cat_status">Estado del sistema</string>
-    <string name="cat_image">Imagen Linux</string>
-    <string name="cat_session">Opciones de sesión (user.env)</string>
-    <string name="cat_tools">Diagnóstico y mantenimiento</string>
+    <!-- Categories -->
+    <string name="cat_status">System status</string>
+    <string name="cat_image">Linux image &amp; storage</string>
+    <string name="cat_session">Session options (user.env)</string>
+    <string name="cat_tools">Diagnostics &amp; maintenance</string>
 
-    <string name="pref_device_title">Dispositivo y perfil</string>
-    <string name="pref_stage_title">Estado del runtime (staging)</string>
-    <string name="pref_install_stage_title">Instalar / actualizar runtime sin PC</string>
-    <string name="pref_install_stage_summary">Descarga e instala scripts y binarios desde GitHub Releases (~20 MB)</string>
-    <string name="pref_image_title">Imagen actual (system.raw)</string>
-    <string name="pref_import_image_title">Importar imagen local (.ext4 / .erofs)</string>
-    <string name="pref_import_image_summary">Selecciona una imagen Linux desde el almacenamiento del teléfono</string>
-    <string name="pref_download_image_title">Descargar imagen desde Releases / URL</string>
-    <string name="pref_download_image_summary">Instalación completa sin PC: descarga runtime + imagen desde GitHub Releases</string>
+    <!-- Preferences -->
+    <string name="pref_device_title">Device &amp; profile</string>
+    <string name="pref_stage_title">Runtime status (staging)</string>
+    <string name="pref_install_stage_title">Install / update runtime without PC</string>
+    <string name="pref_install_stage_summary">Download and install scripts &amp; binaries from GitHub Releases (~20 MB)</string>
+    <string name="pref_image_title">Current image (system.raw)</string>
+    <string name="pref_resize_image_title">Expand Linux storage</string>
+    <string name="pref_resize_image_summary">Grow the ext4 disk image without losing data</string>
+    <string name="pref_import_image_title">Import local image (.ext4 / .erofs)</string>
+    <string name="pref_import_image_summary">Pick a Linux image from phone storage</string>
+    <string name="pref_download_image_title">Download image from Releases / URL</string>
+    <string name="pref_download_image_summary">Zero-PC setup: downloads runtime + image from GitHub Releases</string>
 
-    <string name="pref_share_title">Almacenamiento de One UI (/mnt/oneui)</string>
-    <string name="pref_de_title">Entorno de escritorio</string>
-    <string name="pref_hz_title">Tasa de refresco</string>
-    <string name="pref_gpu_title">Backend de GPU</string>
-    <string name="pref_thermal_title">Límite térmico CPU (cluster grande)</string>
-    <string name="pref_lockscreen_title">Pantalla de bloqueo en Linux</string>
-    <string name="pref_lockscreen_summary">Activa el bloqueo nativo de Plasma Mobile / kscreenlocker</string>
+    <string name="pref_share_title">One UI storage (/mnt/oneui)</string>
+    <string name="pref_de_title">Desktop environment</string>
+    <string name="pref_hz_title">Refresh rate</string>
+    <string name="pref_gpu_title">GPU backend</string>
+    <string name="pref_thermal_title">CPU thermal cap (big cluster)</string>
+    <string name="pref_lockscreen_title">Linux lock screen</string>
+    <string name="pref_lockscreen_summary">Enable native Plasma Mobile / kscreenlocker lock screen</string>
 
-    <string name="pref_logs_title">Ver logs de la última sesión</string>
-    <string name="pref_logs_summary">takeover.log, session-inner.log, kwin.log, DeX y gpu-choice.txt</string>
-    <string name="pref_persist_reset_title">Reiniciar capa persistente</string>
-    <string name="pref_persist_reset_summary">Elimina persist.img para empezar limpio (solo cuando Linux no está montado)</string>
-    <string name="pref_security_title">Modelo de seguridad</string>
-    <string name="pref_security_summary">El invitado Linux corre bajo KernelSU (u:r:ksu:s0); /mnt/oneui inicia en solo lectura</string>
+    <string name="pref_logs_title">View last session logs</string>
+    <string name="pref_logs_summary">takeover.log, session-inner.log, kwin.log, DeX, and gpu-choice.txt</string>
+    <string name="pref_persist_reset_title">Reset persistent layer</string>
+    <string name="pref_persist_reset_summary">Delete persist.img to start clean (only when Linux is not mounted)</string>
+    <string name="pref_security_title">Security model</string>
+    <string name="pref_security_summary">Linux guest runs under KernelSU (u:r:ksu:s0); /mnt/oneui defaults to read-only</string>
 
-    <string name="dialog_rw_title">¿Activar escritura en One UI?</string>
-    <string name="dialog_rw_message">El invitado Linux corre sin aislamiento de namespaces (u:r:ksu:s0). Si montas /mnt/oneui en lectura y escritura (rw), borrar o modificar archivos en Linux borrará permanentemente tus fotos y archivos de One UI.\n\nSolo actívalo si realmente necesitas escribir en el almacenamiento de Android.</string>
-    <string name="dialog_rw_confirm">Activar lectura/escritura</string>
-    <string name="dialog_cancel">Cancelar</string>
-    <string name="dialog_confirm">Confirmar</string>
+    <!-- Option labels -->
+    <string name="share_ro">Read-only (ro) — Recommended</string>
+    <string name="share_rw">Read &amp; write (rw) — Dangerous</string>
+    <string name="share_off">Disabled (0) — No One UI access</string>
 
-    <string name="dialog_launch_title">Iniciar sesión Linux</string>
-    <string name="dialog_launch_confirm">Iniciar ahora</string>
+    <string name="de_plasma_mobile">KDE Plasma Mobile + DeX</string>
+    <string name="de_plasma_desktop">KDE Plasma Desktop</string>
+    <string name="de_omarchy">Omarchy A (labwc + Quickshell)</string>
+    <string name="de_cosmic">System76 COSMIC</string>
 
-    <string name="dialog_persist_title">¿Reiniciar persistencia?</string>
-    <string name="dialog_persist_message">Se eliminará la capa persistente (persist.img) para iniciar con el rootfs limpio en la próxima sesión. En modo direct-rw no borra system.raw.</string>
+    <string name="gpu_auto">Automatic (device profile default)</string>
+    <string name="gpu_turnip">Turnip KGSL (Qualcomm Adreno)</string>
+    <string name="gpu_hybris">libhybris (Mali / Adreno)</string>
+    <string name="gpu_zink">Venus / Zink</string>
+    <string name="gpu_sw">Software (llvmpipe — diagnostics only)</string>
 
-    <string name="logs_title">Logs de sesión</string>
-    <string name="logs_copy">Copiar</string>
-    <string name="logs_copied">Log copiado al portapapeles</string>
+    <string name="thermal_70">70 °C (cool)</string>
+    <string name="thermal_75">75 °C (conservative)</string>
+    <string name="thermal_78">78 °C (balanced)</string>
+    <string name="thermal_82">82 °C (S25 default)</string>
+    <string name="thermal_85">85 °C (performance)</string>
+    <string name="thermal_off">Disabled (0)</string>
+    <string name="thermal_summary_off">Disabled</string>
+    <string name="thermal_summary_c">%1$d °C</string>
+    <string name="hz_format">%1$d Hz</string>
+
+    <!-- Status summaries -->
+    <string name="status_querying">Checking…</string>
+    <string name="status_no_root">No root access</string>
+    <string name="status_no_root_verify">Cannot verify without root</string>
+    <string name="status_profile_missing">%1$s (%2$s — device.env not deployed)</string>
+    <string name="status_profile_undeployed">%1$s (profile not deployed)</string>
+    <string name="status_unknown">Unknown</string>
+    <string name="status_scripts_ready">Runtime ready%1$s · Free space: %2$s</string>
+    <string name="status_scripts_missing">Missing runtime in /data/local/tmp/oneos · Free space: %1$s</string>
+    <string name="status_stamp_suffix"> · stamp %1$s</string>
+    <string name="status_no_hash">no hash</string>
+    <string name="status_image_summary">%1$s · %2$s · %3$s\n%4$s · sha256: %5$s</string>
+    <string name="status_image_missing">No system.raw installed — import or download an image</string>
+    <string name="status_mode_direct_rw">direct-rw</string>
+    <string name="status_mode_overlay">overlay</string>
+    <string name="status_mode_overlay_size">overlay (%1$s)</string>
+    <string name="status_resize_ready">Current: %1$s (%2$s) · Android free: %3$s</string>
+    <string name="status_resize_erofs">EROFS image is read-only (persist.img: %1$s)</string>
+    <string name="status_resize_no_image">Install an ext4 image first to expand storage</string>
+    <string name="status_root_error">Could not obtain root access (su exit=%1$d)</string>
+
+    <!-- Header subtitles -->
+    <string name="subtitle_need_root">Root access required (KernelSU / Magisk / APatch)</string>
+    <string name="subtitle_mounted">Linux session is currently active</string>
+    <string name="subtitle_no_scripts">No runtime — tap “Download image” or “Install runtime”</string>
+    <string name="subtitle_no_image">No Linux image — import or download an image</string>
+    <string name="subtitle_ready">%1$s · %2$s · /mnt/oneui: %3$s</string>
+
+    <!-- Dialogs -->
+    <string name="dialog_rw_title">Enable write access to One UI?</string>
+    <string name="dialog_rw_message">The Linux guest runs without namespace isolation (u:r:ksu:s0). If you mount /mnt/oneui read-write (rw), deleting or modifying files in Linux will permanently affect your One UI photos and files.\n\nOnly enable this if you truly need write access to Android storage.</string>
+    <string name="dialog_rw_confirm">Enable read/write</string>
+    <string name="dialog_cancel">Cancel</string>
+    <string name="dialog_confirm">Confirm</string>
+    <string name="dialog_download">Download</string>
+    <string name="dialog_choose_file">Choose file</string>
+
+    <string name="dialog_launch_title">Launch Linux session</string>
+    <string name="dialog_launch_confirm">Launch now</string>
+    <string name="dialog_launch_message">Switching to %1$s (%2$s) at %3$d Hz.\nTo return to One UI, hold Volume Up + Volume Down for 3 seconds or use “Volver a One UI” inside Linux.%4$s</string>
+    <string name="dialog_launch_rw_warn">\n\n⚠ WARNING: /mnt/oneui is mounted READ-WRITE (rw).</string>
+    <string name="dialog_launch_share_info">\n\nOne UI storage: %1$s</string>
+    <string name="dialog_launch_error_title">Could not launch Linux</string>
+    <string name="dialog_launch_preflight_title">Launch rejected by preflight</string>
+    <string name="status_launch_started">Switch started — wait for the Linux screen…</string>
+
+    <string name="dialog_active_session_title">Active session</string>
+    <string name="dialog_active_session_stage">Return to One UI before updating the Linux runtime.</string>
+    <string name="dialog_active_session_image">Return to One UI before replacing the Linux image.</string>
+    <string name="dialog_active_session_download">Return to One UI before downloading and installing a Linux image.</string>
+    <string name="dialog_active_session_persist">Cannot reset persistence while Linux is mounted.</string>
+    <string name="dialog_active_session_resize">Return to One UI before expanding Linux storage.</string>
+
+    <string name="dialog_persist_title">Reset persistence?</string>
+    <string name="dialog_persist_message">The persistent layer (persist.img) will be deleted to start with a clean rootfs on the next session. In direct-rw mode this does not delete system.raw.</string>
+    <string name="status_persist_resetting">Resetting persistent layer…</string>
+    <string name="toast_persist_reset_ok">Persistent layer reset</string>
+    <string name="error_persist_reset">Could not reset persist.img</string>
+
+    <string name="dialog_security_message">• The Linux container runs under KernelSU domain u:r:ksu:s0 without user/PID namespaces on stock GKI kernels.\n\n• By default /mnt/oneui is mounted READ-ONLY (ONEOS_SHARE=ro) to protect your One UI photos and files.\n\n• SUID/SGID binaries inside the rootfs are automatically stripped to prevent Samsung KDP (WPON) reboots.\n\n• Only run trusted software inside the Linux desktop.</string>
+
+    <!-- Import & Download dialogs -->
+    <string name="dialog_import_type_title">Image type to import</string>
+    <string name="status_import_preparing">Preparing import (%1$s)…</string>
+    <string name="phase_decompressing">Decompressing image…</string>
+    <string name="phase_copying">Copying image…</string>
+    <string name="phase_installing_raw">Installing into /data/local/tmp/oneos/system.raw…</string>
+    <string name="error_open_uri">Could not open selected file</string>
+    <string name="toast_import_ok">Linux image installed successfully</string>
+    <string name="dialog_import_error_title">Image import failed</string>
+
+    <string name="dialog_download_title">Download Linux image</string>
+    <string name="choice_github_releases">Browse GitHub Releases (crisazas/OneOS)</string>
+    <string name="choice_direct_url">Enter direct HTTPS URL (.ext4 / .erofs / .gz)</string>
+
+    <string name="status_fetching_releases">Querying GitHub Releases…</string>
+    <string name="status_fetching_stage">Checking runtime in GitHub Releases…</string>
+    <string name="dialog_no_images_title">No images in Releases</string>
+    <string name="dialog_no_images_message">No .ext4/.erofs/.gz files were found at %1$s.\n\nYou can use the direct HTTPS URL option or import a local file.</string>
+    <string name="dialog_no_stages_title">No runtime bundles found</string>
+    <string name="dialog_no_stages_message">No oneos-*-stage-*.tar.gz file was found at %1$s.</string>
+    <string name="dialog_pick_release_title">Choose an image from Releases</string>
+    <string name="dialog_pick_stage_title">Install / update runtime (stage)</string>
+    <string name="label_with_stage_note"> + zero-PC runtime</string>
+    <string name="label_generic_device">generic</string>
+    <string name="dialog_releases_error_title">Failed to query Releases</string>
+    <string name="error_network">Network error</string>
+    <string name="error_network_storage">Network or storage error</string>
+    <string name="error_https_only">Only HTTPS URLs are allowed</string>
+    <string name="error_http_releases">HTTP %1$d while querying Releases</string>
+    <string name="error_http_download">HTTP %1$d while downloading file</string>
+
+    <string name="dialog_url_title">HTTPS image URL</string>
+    <string name="hint_url">https://.../plasma-mobile-rootfs.ext4.gz</string>
+    <string name="hint_sha256">Expected SHA-256 (optional, 64 hex)</string>
+    <string name="dialog_invalid_url_title">Invalid URL</string>
+    <string name="dialog_invalid_url_message">Enter a URL starting with https://</string>
+
+    <string name="status_downloading_stage">Downloading runtime %1$s…</string>
+    <string name="status_downloading_stage_pct">Downloading runtime… %1$d%% (%2$s)</string>
+    <string name="status_downloading_stage_bytes">Downloading runtime… %1$s</string>
+    <string name="status_installing_stage">Installing runtime into /data/local/tmp/oneos…</string>
+    <string name="toast_stage_ok">Runtime installed (%1$s) without PC</string>
+    <string name="dialog_stage_error_title">Runtime installation failed</string>
+    <string name="error_stage_sha">Runtime SHA-256 mismatch.\nExpected: %1$s\nDownloaded: %2$s</string>
+
+    <string name="status_preparing_download">Preparing download of %1$s…</string>
+    <string name="status_downloading_image">Downloading %1$s…</string>
+    <string name="status_downloading_image_pct">Downloading %1$s… %2$d%% (%3$s)</string>
+    <string name="status_downloading_image_bytes">Downloading %1$s… %2$s</string>
+    <string name="status_verifying_installing">Verifying and installing into system.raw…</string>
+    <string name="error_image_sha">SHA-256 mismatch.\nExpected: %1$s\nDownloaded (.gz): %2$s\nFinal image: %3$s</string>
+    <string name="toast_install_both_ok">Runtime and image installed (%1$s) — ready to launch</string>
+    <string name="toast_install_image_ok">Image downloaded and installed (%1$s)</string>
+    <string name="dialog_install_error_title">Image installation failed</string>
+    <string name="dialog_download_error_title">Download error</string>
+    <string name="toast_save_options_error">Failed to save user.env: %1$s</string>
+
+    <!-- Resize storage dialogs -->
+    <string name="dialog_resize_title">Expand Linux storage</string>
+    <string name="dialog_resize_unavailable_title">Cannot expand storage</string>
+    <string name="dialog_resize_no_image_message">Install an ext4 Linux image first before expanding storage.</string>
+    <string name="dialog_resize_erofs_message">EROFS images are read-only and cannot be expanded directly. Boot Linux once to create persist.img, or use an ext4 image.</string>
+    <string name="dialog_resize_no_space_message">Not enough free space on Android (%1$s free). At least 4 GB of free space is kept reserved for One UI.</string>
+    <string name="dialog_resize_preset_item">%1$d GB (+%2$s)</string>
+    <string name="dialog_resize_custom_option">Custom size (GB)…</string>
+    <string name="dialog_resize_custom_title">Custom size (GB)</string>
+    <string name="dialog_resize_custom_hint">Target size in GB (e.g. 32)</string>
+    <string name="dialog_resize_custom_invalid">Enter an integer between %1$d and %2$d GB.</string>
+    <string name="dialog_resize_confirm_title">Expand to %1$d GB?</string>
+    <string name="dialog_resize_confirm_message">Current size: %1$s\nNew size: %2$d GB\nAndroid free space: %3$s\n\nThis performs a safe offline ext4 expansion (e2fsck + resize2fs) without losing your Linux data. New space is sparse and only consumes Android storage as Linux writes files.</string>
+    <string name="dialog_resize_confirm_btn">Expand now</string>
+    <string name="status_resizing">Expanding Linux storage to %1$d GB (e2fsck + resize2fs)…</string>
+    <string name="toast_resize_ok">Linux storage expanded to %1$d GB</string>
+    <string name="dialog_resize_error_title">Storage expansion failed</string>
+
+    <!-- Log viewer -->
+    <string name="logs_title">Session logs</string>
+    <string name="logs_copy">Copy</string>
+    <string name="logs_copied">Log copied to clipboard</string>
+    <string name="logs_loading">Loading %1$s…</string>
+    <string name="logs_empty">(Empty log)</string>
+    <string name="logs_error">Error reading %1$s:\n%2$s</string>
+    <string name="error_generic_title">Error</string>
 </resources>

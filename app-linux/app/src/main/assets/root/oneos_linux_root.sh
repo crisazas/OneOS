@@ -343,8 +343,117 @@ case "$cmd" in
         if [ -r "$target" ]; then
             tail -n 400 "$target"
         else
-            echo "(Sin datos todavía: $target no existe)"
+            echo "(No data yet: $target does not exist)"
         fi
+        ;;
+
+    resize-image)
+        target_gb=${2:-}
+        case "$target_gb" in
+            ''|*[!0-9]*) die "invalid target size in GB: $target_gb" ;;
+        esac
+        [ "$target_gb" -ge 4 ] && [ "$target_gb" -le 512 ] || die "target size must be between 4 and 512 GB"
+        is_mounted && die "a Linux session is currently mounted ($ROOTFS); return to One UI first"
+
+        [ -f "$STAGE/system.raw" ] || die "missing $STAGE/system.raw"
+        sys_fs=$(detect_fstype "$STAGE/system.raw")
+        if [ "$sys_fs" = "ext4" ]; then
+            target="$STAGE/system.raw"
+        elif [ "$sys_fs" = "erofs" ] && [ -f "$STAGE/persist.img" ] && [ "$(detect_fstype "$STAGE/persist.img")" = "ext4" ]; then
+            target="$STAGE/persist.img"
+        else
+            die "only ext4 images can be expanded (detected system.raw=$sys_fs)"
+        fi
+
+        orig_bytes=$(stat -c '%s' "$target" 2>/dev/null || echo 0)
+        # Use awk (not mksh 32-bit arithmetic) for byte/KB -> MiB conversions
+        orig_mb=$(awk -v b="$orig_bytes" 'BEGIN { printf "%d", int(b / 1048576) }')
+        target_mb=$((target_gb * 1024))
+        [ "$target_mb" -gt "$orig_mb" ] || die "new size (${target_gb} GB) must be larger than current size (${orig_mb} MiB)"
+
+        free_mb=$(df -kP /data/local/tmp 2>/dev/null | tail -n 1 | awk '{ printf "%d", int($4 / 1024) }')
+        add_mb=$((target_mb - orig_mb))
+        need_mb=$((add_mb + 4096))
+        [ "$free_mb" -ge "$need_mb" ] || die "not enough free space on Android (${free_mb} MiB free, need ${need_mb} MiB including 4 GB safety headroom)"
+
+        # Detach any stale loop device holding the image
+        if [ -n "$BB" ]; then
+            tbase=${target##*/}
+            "$BB" losetup -a 2>/dev/null | grep "$tbase" | cut -d: -f1 | while IFS= read -r l; do
+                [ -n "$l" ] && "$BB" losetup -d "$l" 2>/dev/null || true
+            done
+        fi
+
+        E2FSCK=""
+        for c in /system/bin/e2fsck /vendor/bin/e2fsck; do
+            [ -x "$c" ] && { E2FSCK=$c; break; }
+        done
+        [ -n "$E2FSCK" ] || E2FSCK=$(command -v e2fsck 2>/dev/null || true)
+        [ -n "$E2FSCK" ] || die "e2fsck not found on device"
+
+        RSLOG="$STAGE/resize.fsck.log"
+        : > "$RSLOG"
+        rc=0
+        "$E2FSCK" -f -p "$target" >> "$RSLOG" 2>&1 || rc=$?
+        [ "$rc" -le 1 ] || die "pre-resize e2fsck failed (rc=$rc): $(tail -n 5 "$RSLOG")"
+
+        TRUNC="$BB truncate"
+        [ -n "$BB" ] || TRUNC="truncate"
+        $TRUNC -s "${target_gb}G" "$target" || die "truncate failed"
+
+        RESIZE2FS=""
+        for c in /system/bin/resize2fs /system/bin/resize2fs_static /vendor/bin/resize2fs; do
+            [ -x "$c" ] && { RESIZE2FS=$c; break; }
+        done
+        [ -n "$RESIZE2FS" ] || RESIZE2FS=$(command -v resize2fs 2>/dev/null || true)
+
+        resize_ok=0
+        if [ -n "$RESIZE2FS" ]; then
+            if "$RESIZE2FS" "$target" >> "$RSLOG" 2>&1; then
+                resize_ok=1
+            fi
+        elif [ "$target" = "$STAGE/system.raw" ] && [ -n "$BB" ]; then
+            # Fallback when host Android ROM omits resize2fs: online ext4 resize using guest's own /usr/bin/resize2fs
+            [ -x /data/adb/ksud ] && /data/adb/ksud sepolicy patch "allow kernel apex_data_file file { read write }" >/dev/null 2>&1 || true
+            chcon u:object_r:apex_data_file:s0 "$target" 2>/dev/null || true
+            RMNT="/data/local/tmp/oneos_resize_mnt.$$"
+            RLOOP=$("$BB" losetup -f 2>/dev/null || true)
+            if [ -n "$RLOOP" ] && mkdir -p "$RMNT" && "$BB" losetup "$RLOOP" "$target" 2>> "$RSLOG"; then
+                if "$BB" mount -t ext4 -o rw,noatime "$RLOOP" "$RMNT" 2>> "$RSLOG"; then
+                    if [ -x "$RMNT/usr/bin/resize2fs" ]; then
+                        "$BB" mount -t proc proc "$RMNT/proc" 2>> "$RSLOG" || true
+                        "$BB" mount --bind /dev "$RMNT/dev" 2>> "$RSLOG" || true
+                        if chroot "$RMNT" /usr/bin/resize2fs "$RLOOP" >> "$RSLOG" 2>&1; then
+                            resize_ok=1
+                        fi
+                        "$BB" umount "$RMNT/dev" 2>/dev/null || true
+                        "$BB" umount "$RMNT/proc" 2>/dev/null || true
+                    else
+                        echo "guest /usr/bin/resize2fs not found" >> "$RSLOG"
+                    fi
+                    "$BB" umount "$RMNT" 2>/dev/null || true
+                fi
+                "$BB" losetup -d "$RLOOP" 2>/dev/null || true
+            fi
+            rmdir "$RMNT" 2>/dev/null || true
+        else
+            echo "resize2fs not found on host Android" >> "$RSLOG"
+        fi
+
+        if [ "$resize_ok" != 1 ]; then
+            $TRUNC -s "$orig_bytes" "$target" 2>/dev/null || true
+            die "resize2fs failed (rolled back to original size): $(tail -n 6 "$RSLOG")"
+        fi
+
+        rc=0
+        "$E2FSCK" -f -p "$target" >> "$RSLOG" 2>&1 || rc=$?
+        [ "$rc" -le 1 ] || die "post-resize e2fsck returned $rc: $(tail -n 5 "$RSLOG")"
+        [ -x /system/bin/tune2fs ] && /system/bin/tune2fs -c 0 -i 0 -m 1 "$target" >/dev/null 2>&1 || true
+        chown 0:0 "$target" 2>/dev/null || true
+        chmod 644 "$target" 2>/dev/null || true
+        chcon u:object_r:apex_data_file:s0 "$target" 2>/dev/null || true
+        new_bytes=$(stat -c '%s' "$target" 2>/dev/null || echo 0)
+        echo "OK:${target##*/}:${target_gb}G:$new_bytes"
         ;;
 
     persist-reset)

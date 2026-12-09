@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import com.oneos.linux.R
 import com.oneos.linux.model.LinuxOptions
 import com.oneos.linux.model.StageStatus
 import java.io.File
@@ -19,7 +20,7 @@ class LinuxStageManager(private val context: Context) {
         if (!res.ok) {
             return StageStatus(
                 rootGranted = false,
-                errorMessage = res.stderr.ifBlank { "No se obtuvo acceso root (su exit=${res.exitCode})" },
+                errorMessage = res.stderr.ifBlank { context.getString(R.string.status_root_error, res.exitCode) },
             )
         }
         return StageStatus.parse(res.stdout)
@@ -39,6 +40,9 @@ class LinuxStageManager(private val context: Context) {
 
     fun resetPersistence(): ShellResult =
         shell.run("persist-reset", timeoutSeconds = 30L)
+
+    fun resizeImage(targetGb: Int): ShellResult =
+        shell.run("resize-image", targetGb.toString(), timeoutSeconds = 600L)
 
     fun installImageFile(
         sourceFile: File,
@@ -81,6 +85,11 @@ class LinuxStageManager(private val context: Context) {
         try {
             val md = MessageDigest.getInstance("SHA-256")
             var written = 0L
+            val phaseLabel = if (isGz) {
+                context.getString(R.string.phase_decompressing)
+            } else {
+                context.getString(R.string.phase_copying)
+            }
             resolver.openInputStream(uri)?.use { rawIn ->
                 val input = if (isGz) GZIPInputStream(rawIn, 1 shl 16) else rawIn
                 FileOutputStream(tmpOut).use { out ->
@@ -91,13 +100,13 @@ class LinuxStageManager(private val context: Context) {
                         out.write(buf, 0, n)
                         md.update(buf, 0, n)
                         written += n
-                        onProgress(written, if (isGz) -1L else totalBytes, if (isGz) "Descomprimiendo imagen…" else "Copiando imagen…")
+                        onProgress(written, if (isGz) -1L else totalBytes, phaseLabel)
                     }
                 }
-            } ?: return ShellResult(1, "", "No se pudo abrir el archivo seleccionado")
+            } ?: return ShellResult(1, "", context.getString(R.string.error_open_uri))
 
             val sha = md.digest().joinToString("") { "%02x".format(it) }
-            onProgress(written, written, "Instalando en /data/local/tmp/oneos/system.raw…")
+            onProgress(written, written, context.getString(R.string.phase_installing_raw))
             return installImageFile(tmpOut, distro, sha)
         } finally {
             tmpOut.delete()

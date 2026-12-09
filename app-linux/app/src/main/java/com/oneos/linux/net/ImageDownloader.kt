@@ -44,7 +44,7 @@ object ImageDownloader {
         fetchReleaseCatalog(apiUrl).images
 
     fun fetchReleaseCatalog(apiUrl: String = ImageCatalog.DEFAULT_RELEASES_API): ReleaseCatalog {
-        require(ImageCatalog.isValidHttpsUrl(apiUrl)) { "Solo se permiten URLs HTTPS" }
+        require(ImageCatalog.isValidHttpsUrl(apiUrl)) { "Only HTTPS URLs are allowed" }
         val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
             readTimeout = 20_000
@@ -55,7 +55,7 @@ object ImageDownloader {
         try {
             val code = conn.responseCode
             if (code !in 200..299) {
-                throw IOException("HTTP $code al consultar Releases")
+                throw IOException("HTTP $code while querying Releases")
             }
             val body = conn.inputStream.bufferedReader().use { it.readText() }
             return ImageCatalog.parseGitHubReleasesCatalog(body)
@@ -70,7 +70,7 @@ object ImageDownloader {
         gunzip: Boolean,
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
     ): DownloadOutcome {
-        require(ImageCatalog.isValidHttpsUrl(url)) { "Solo se permiten URLs HTTPS" }
+        require(ImageCatalog.isValidHttpsUrl(url)) { "Only HTTPS URLs are allowed" }
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 20_000
             readTimeout = 60_000
@@ -80,7 +80,7 @@ object ImageDownloader {
         try {
             val code = conn.responseCode
             if (code !in 200..299) {
-                throw IOException("HTTP $code al descargar imagen")
+                throw IOException("HTTP $code while downloading file")
             }
             val total = conn.contentLengthLong
             destFile.parentFile?.mkdirs()

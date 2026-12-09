@@ -74,13 +74,13 @@ class LogViewerActivity : AppCompatActivity() {
 
     private fun loadLog(key: String) {
         activeKey = key
-        logContent.text = "Cargando $key…"
+        logContent.text = getString(R.string.logs_loading, key)
         ioExecutor.execute {
             val res = stageManager.readLog(key)
             val text = if (res.ok) {
-                res.stdout.ifBlank { "(Log vacío)" }
+                res.stdout.ifBlank { getString(R.string.logs_empty) }
             } else {
-                "Error leyendo $key:\n${res.stderr}"
+                getString(R.string.logs_error, key, res.stderr)
             }
             runOnUiThread { logContent.text = text }
         }

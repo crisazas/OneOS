@@ -3,8 +3,11 @@ package com.oneos.linux.ui
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.text.InputType
 import android.view.View
 import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
@@ -23,6 +26,7 @@ import com.oneos.linux.root.LinuxStageManager
 import dev.oneuiproject.oneui.layout.ToolbarLayout
 import java.io.File
 import java.util.concurrent.Executors
+import kotlin.math.ceil
 
 class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks {
 
@@ -110,7 +114,7 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
                 if (!res.ok) {
                     Toast.makeText(
                         this,
-                        "Error al guardar user.env: ${res.stderr.ifBlank { "exit ${res.exitCode}" }}",
+                        getString(R.string.toast_save_options_error, res.stderr.ifBlank { "exit ${res.exitCode}" }),
                         Toast.LENGTH_LONG,
                     ).show()
                     refreshStatus()
@@ -126,10 +130,10 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
     override fun onRequestInstallStage() {
         if (busy) return
         if (currentStatus.mounted) {
-            showSimpleDialog("Sesión activa", "Regresa a One UI antes de actualizar el runtime Linux.")
+            showSimpleDialog(getString(R.string.dialog_active_session_title), getString(R.string.dialog_active_session_stage))
             return
         }
-        setBusy(true, "Buscando runtime en GitHub Releases…", indeterminate = true)
+        setBusy(true, getString(R.string.status_fetching_stage), indeterminate = true)
         ioExecutor.execute {
             val catalogResult = runCatching { ImageDownloader.fetchReleaseCatalog() }
             runOnUiThread {
@@ -138,39 +142,157 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
                     val stages = catalog.stages
                     if (stages.isEmpty()) {
                         showSimpleDialog(
-                            "Sin paquetes de runtime",
-                            "No se encontró ningún archivo oneos-*-stage-*.tar.gz en ${ImageCatalog.DEFAULT_RELEASES_API}.",
+                            getString(R.string.dialog_no_stages_title),
+                            getString(R.string.dialog_no_stages_message, ImageCatalog.DEFAULT_RELEASES_API),
                         )
                     } else {
                         val labels = stages.map { st ->
-                            val dev = st.deviceId.ifBlank { "genérico" }
+                            val dev = st.deviceId.ifBlank { getString(R.string.label_generic_device) }
                             "${st.name} ($dev · ${st.tag} · ${StageStatus.formatBytes(st.sizeBytes)})"
                         }.toTypedArray()
                         AlertDialog.Builder(this)
-                            .setTitle("Instalar / actualizar runtime (stage)")
+                            .setTitle(R.string.dialog_pick_stage_title)
                             .setItems(labels) { _, which -> startDownloadAndInstallStage(stages[which]) }
                             .setNegativeButton(R.string.dialog_cancel, null)
                             .show()
                     }
                 }.onFailure { err ->
-                    showSimpleDialog("Error al consultar Releases", err.message ?: "Error de red")
+                    showSimpleDialog(getString(R.string.dialog_releases_error_title), err.message ?: getString(R.string.error_network))
                 }
             }
         }
     }
 
+    override fun onRequestResizeImage() {
+        if (busy) return
+        if (!currentStatus.rootGranted) {
+            showSimpleDialog(getString(R.string.dialog_resize_unavailable_title), getString(R.string.subtitle_need_root))
+            return
+        }
+        if (currentStatus.mounted) {
+            showSimpleDialog(getString(R.string.dialog_active_session_title), getString(R.string.dialog_active_session_resize))
+            return
+        }
+        if (!currentStatus.imageExists) {
+            showSimpleDialog(getString(R.string.dialog_resize_unavailable_title), getString(R.string.dialog_resize_no_image_message))
+            return
+        }
+        val targetBytesCurrent = when {
+            currentStatus.imageFstype == "ext4" -> currentStatus.imageBytes
+            currentStatus.imageFstype == "erofs" && currentStatus.persistExists -> currentStatus.persistBytes
+            else -> {
+                showSimpleDialog(getString(R.string.dialog_resize_unavailable_title), getString(R.string.dialog_resize_erofs_message))
+                return
+            }
+        }
+        val currentGbCeil = ceil(targetBytesCurrent.toDouble() / BYTES_PER_GIB).toInt().coerceAtLeast(1)
+        val freeBytes = currentStatus.freeKb * 1024L
+        val usableAddBytes = (freeBytes - HEADROOM_BYTES).coerceAtLeast(0L)
+        val maxTargetGb = ((targetBytesCurrent + usableAddBytes) / BYTES_PER_GIB).toInt().coerceAtMost(512)
+        val minTargetGb = currentGbCeil + 1
+
+        if (maxTargetGb < minTargetGb) {
+            showSimpleDialog(
+                getString(R.string.dialog_resize_unavailable_title),
+                getString(R.string.dialog_resize_no_space_message, StageStatus.formatBytes(freeBytes)),
+            )
+            return
+        }
+
+        val presets = listOf(16, 24, 32, 48, 64, 96, 128, 192, 256)
+            .filter { it in minTargetGb..maxTargetGb }
+        val labels = presets.map { gb ->
+            val addBytes = (gb.toLong() * BYTES_PER_GIB) - targetBytesCurrent
+            getString(R.string.dialog_resize_preset_item, gb, StageStatus.formatBytes(addBytes))
+        } + getString(R.string.dialog_resize_custom_option)
+
+        AlertDialog.Builder(this)
+            .setTitle(R.string.dialog_resize_title)
+            .setItems(labels.toTypedArray()) { _, which ->
+                if (which < presets.size) {
+                    confirmAndResizeImage(presets[which], targetBytesCurrent, freeBytes)
+                } else {
+                    showCustomResizeDialog(minTargetGb, maxTargetGb, targetBytesCurrent, freeBytes)
+                }
+            }
+            .setNegativeButton(R.string.dialog_cancel, null)
+            .show()
+    }
+
+    private fun showCustomResizeDialog(minGb: Int, maxGb: Int, currentBytes: Long, freeBytes: Long) {
+        val input = EditText(this).apply {
+            hint = getString(R.string.dialog_resize_custom_hint)
+            inputType = InputType.TYPE_CLASS_NUMBER
+        }
+        val pad = (20 * resources.displayMetrics.density).toInt()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, 0)
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.dialog_resize_custom_title)
+            .setView(box)
+            .setPositiveButton(R.string.dialog_confirm) { _, _ ->
+                val gb = input.text.toString().trim().toIntOrNull()
+                if (gb == null || gb !in minGb..maxGb) {
+                    showSimpleDialog(
+                        getString(R.string.dialog_resize_unavailable_title),
+                        getString(R.string.dialog_resize_custom_invalid, minGb, maxGb),
+                    )
+                } else {
+                    confirmAndResizeImage(gb, currentBytes, freeBytes)
+                }
+            }
+            .setNegativeButton(R.string.dialog_cancel, null)
+            .show()
+    }
+
+    private fun confirmAndResizeImage(targetGb: Int, currentBytes: Long, freeBytes: Long) {
+        AlertDialog.Builder(this)
+            .setTitle(getString(R.string.dialog_resize_confirm_title, targetGb))
+            .setMessage(
+                getString(
+                    R.string.dialog_resize_confirm_message,
+                    StageStatus.formatBytes(currentBytes),
+                    targetGb,
+                    StageStatus.formatBytes(freeBytes),
+                ),
+            )
+            .setPositiveButton(R.string.dialog_resize_confirm_btn) { _, _ ->
+                setBusy(true, getString(R.string.status_resizing, targetGb), indeterminate = true)
+                ioExecutor.execute {
+                    val res = stageManager.resizeImage(targetGb)
+                    runOnUiThread {
+                        setBusy(false)
+                        if (res.ok) {
+                            Toast.makeText(this, getString(R.string.toast_resize_ok, targetGb), Toast.LENGTH_LONG).show()
+                            refreshStatus()
+                        } else {
+                            showSimpleDialog(
+                                getString(R.string.dialog_resize_error_title),
+                                res.stderr.ifBlank { res.stdout.ifBlank { "exit ${res.exitCode}" } },
+                            )
+                        }
+                    }
+                }
+            }
+            .setNegativeButton(R.string.dialog_cancel, null)
+            .show()
+    }
+
     override fun onRequestImportImage() {
         if (busy) return
         if (currentStatus.mounted) {
-            showSimpleDialog("Sesión activa", "Regresa a One UI antes de reemplazar la imagen Linux.")
+            showSimpleDialog(getString(R.string.dialog_active_session_title), getString(R.string.dialog_active_session_image))
             return
         }
         val distros = ImageCatalog.SUPPORTED_DISTROS.toTypedArray()
         var chosen = distros.indexOf(currentStatus.distro).takeIf { it >= 0 } ?: 0
         AlertDialog.Builder(this)
-            .setTitle("Tipo de imagen a importar")
+            .setTitle(R.string.dialog_import_type_title)
             .setSingleChoiceItems(distros, chosen) { _, which -> chosen = which }
-            .setPositiveButton("Elegir archivo") { _, _ ->
+            .setPositiveButton(R.string.dialog_choose_file) { _, _ ->
                 pendingImportDistro = distros[chosen]
                 openDocumentLauncher.launch(arrayOf("*/*"))
             }
@@ -181,15 +303,15 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
     override fun onRequestDownloadImage() {
         if (busy) return
         if (currentStatus.mounted) {
-            showSimpleDialog("Sesión activa", "Regresa a One UI antes de descargar e instalar una imagen Linux.")
+            showSimpleDialog(getString(R.string.dialog_active_session_title), getString(R.string.dialog_active_session_download))
             return
         }
         val choices = arrayOf(
-            "Buscar en GitHub Releases (crisazas/OneOS)",
-            "Ingresar URL HTTPS directa (.ext4 / .erofs / .gz)",
+            getString(R.string.choice_github_releases),
+            getString(R.string.choice_direct_url),
         )
         AlertDialog.Builder(this)
-            .setTitle("Descargar imagen Linux")
+            .setTitle(R.string.dialog_download_title)
             .setItems(choices) { _, which ->
                 when (which) {
                     0 -> fetchAndPickGitHubRelease()
@@ -207,22 +329,25 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
     override fun onRequestPersistReset() {
         if (busy) return
         if (currentStatus.mounted) {
-            showSimpleDialog("Sesión activa", "No se puede reiniciar persistencia mientras Linux está montado.")
+            showSimpleDialog(getString(R.string.dialog_active_session_title), getString(R.string.dialog_active_session_persist))
             return
         }
         AlertDialog.Builder(this)
             .setTitle(R.string.dialog_persist_title)
             .setMessage(R.string.dialog_persist_message)
             .setPositiveButton(R.string.dialog_confirm) { _, _ ->
-                setBusy(true, "Reiniciando capa persistente…", indeterminate = true)
+                setBusy(true, getString(R.string.status_persist_resetting), indeterminate = true)
                 ioExecutor.execute {
                     val res = stageManager.resetPersistence()
                     runOnUiThread {
                         setBusy(false)
                         if (res.ok) {
-                            Toast.makeText(this, "Capa persistente reiniciada", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, R.string.toast_persist_reset_ok, Toast.LENGTH_SHORT).show()
                         } else {
-                            showSimpleDialog("Error", res.stderr.ifBlank { "No se pudo reiniciar persist.img" })
+                            showSimpleDialog(
+                                getString(R.string.error_generic_title),
+                                res.stderr.ifBlank { getString(R.string.error_persist_reset) },
+                            )
                         }
                         refreshStatus()
                     }
@@ -235,22 +360,24 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
     override fun onRequestSecurityInfo() {
         showSimpleDialog(
             getString(R.string.pref_security_title),
-            "• El contenedor Linux corre bajo el dominio KernelSU u:r:ksu:s0 sin user/PID namespaces en kernels GKI stock.\n\n" +
-                "• Por defecto /mnt/oneui se monta en SOLO LECTURA (ONEOS_SHARE=ro) para proteger tus fotos y archivos de One UI.\n\n" +
-                "• Los binarios SUID/SGID del rootfs se desactivan automáticamente para evitar reinicios KDP (WPON) en Samsung.\n\n" +
-                "• Ejecuta únicamente software de confianza dentro del escritorio Linux.",
+            getString(R.string.dialog_security_message),
         )
     }
 
     private fun confirmAndLaunch() {
         if (busy || !currentStatus.readyToLaunch) return
-        val shareWarning = if (currentOptions.shareMode == ShareMode.RW) {
-            "\n\n⚠ ATENCIÓN: /mnt/oneui está en LECTURA Y ESCRITURA (rw)."
+        val shareInfo = if (currentOptions.shareMode == ShareMode.RW) {
+            getString(R.string.dialog_launch_rw_warn)
         } else {
-            "\n\nAlmacenamiento One UI: ${currentOptions.shareMode.label}"
+            getString(R.string.dialog_launch_share_info, getString(currentOptions.shareMode.labelRes))
         }
-        val msg = "Se cambiará a ${currentStatus.distro.ifBlank { "Linux" }} (${currentOptions.desktopMode.label}) a ${currentOptions.refreshHz} Hz.\n" +
-            "Para volver a One UI mantén Volumen Arriba + Volumen Abajo 3 s o usa «Volver a One UI» dentro de Linux.$shareWarning"
+        val msg = getString(
+            R.string.dialog_launch_message,
+            currentStatus.distro.ifBlank { "Linux" },
+            getString(currentOptions.desktopMode.labelRes),
+            currentOptions.refreshHz,
+            shareInfo,
+        )
         AlertDialog.Builder(this)
             .setTitle(R.string.dialog_launch_title)
             .setMessage(msg)
@@ -262,11 +389,11 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
                         if (!res.ok) {
                             setBusy(false)
                             showSimpleDialog(
-                                "No se pudo iniciar Linux",
+                                getString(R.string.dialog_launch_error_title),
                                 res.stderr.ifBlank { res.stdout.ifBlank { "exit ${res.exitCode}" } },
                             )
                         } else {
-                            operationStatus.text = "Cambio iniciado — espera la pantalla de Linux…"
+                            operationStatus.text = getString(R.string.status_launch_started)
                             launchButton.postDelayed({
                                 ioExecutor.execute {
                                     val logRes = stageManager.readLog("takeover")
@@ -275,7 +402,7 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
                                     runOnUiThread {
                                         setBusy(false)
                                         if (refused) {
-                                            showSimpleDialog("Inicio rechazado por preflight", logTail)
+                                            showSimpleDialog(getString(R.string.dialog_launch_preflight_title), logTail)
                                         }
                                         refreshStatus()
                                     }
@@ -290,7 +417,7 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
     }
 
     private fun startImportFromUri(uri: Uri, distro: String) {
-        setBusy(true, "Preparando importación ($distro)…", indeterminate = true)
+        setBusy(true, getString(R.string.status_import_preparing, distro), indeterminate = true)
         ioExecutor.execute {
             val res = stageManager.importFromUri(contentResolver, uri, distro) { copied, total, phase ->
                 runOnUiThread {
@@ -308,17 +435,17 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
             runOnUiThread {
                 setBusy(false)
                 if (res.ok) {
-                    Toast.makeText(this, "Imagen Linux instalada correctamente", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, R.string.toast_import_ok, Toast.LENGTH_LONG).show()
                     refreshStatus()
                 } else {
-                    showSimpleDialog("Error al importar imagen", res.stderr.ifBlank { res.stdout })
+                    showSimpleDialog(getString(R.string.dialog_import_error_title), res.stderr.ifBlank { res.stdout })
                 }
             }
         }
     }
 
     private fun fetchAndPickGitHubRelease() {
-        setBusy(true, "Consultando GitHub Releases…", indeterminate = true)
+        setBusy(true, getString(R.string.status_fetching_releases), indeterminate = true)
         ioExecutor.execute {
             val catalogResult = runCatching { ImageDownloader.fetchReleaseCatalog() }
             runOnUiThread {
@@ -327,50 +454,50 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
                     val entries = catalog.images
                     if (entries.isEmpty()) {
                         showSimpleDialog(
-                            "Sin imágenes en Releases",
-                            "No se encontraron archivos .ext4/.erofs/.gz en ${ImageCatalog.DEFAULT_RELEASES_API}.\n\nPuedes usar la opción de URL HTTPS directa o importar un archivo local.",
+                            getString(R.string.dialog_no_images_title),
+                            getString(R.string.dialog_no_images_message, ImageCatalog.DEFAULT_RELEASES_API),
                         )
                     } else {
                         val labels = entries.map { e ->
-                            val stageNote = if (e.stageBundle != null) " + runtime sin PC" else ""
+                            val stageNote = if (e.stageBundle != null) getString(R.string.label_with_stage_note) else ""
                             "${e.name} (${e.tag}, ${StageStatus.formatBytes(e.sizeBytes)}$stageNote)"
                         }.toTypedArray()
                         AlertDialog.Builder(this)
-                            .setTitle("Elige una imagen de Releases")
+                            .setTitle(R.string.dialog_pick_release_title)
                             .setItems(labels) { _, which -> startDownloadAndInstall(entries[which]) }
                             .setNegativeButton(R.string.dialog_cancel, null)
                             .show()
                     }
                 }.onFailure { err ->
-                    showSimpleDialog("Error al consultar Releases", err.message ?: "Error de red")
+                    showSimpleDialog(getString(R.string.dialog_releases_error_title), err.message ?: getString(R.string.error_network))
                 }
             }
         }
     }
 
     private fun showDirectUrlDialog() {
-        val urlInput = android.widget.EditText(this).apply {
-            hint = "https://.../plasma-mobile-rootfs.ext4.gz"
-            inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI
+        val urlInput = EditText(this).apply {
+            hint = getString(R.string.hint_url)
+            inputType = InputType.TYPE_TEXT_VARIATION_URI
         }
-        val shaInput = android.widget.EditText(this).apply {
-            hint = "SHA-256 esperado (opcional, 64 hex)"
+        val shaInput = EditText(this).apply {
+            hint = getString(R.string.hint_sha256)
         }
-        val container = android.widget.LinearLayout(this).apply {
-            orientation = android.widget.LinearLayout.VERTICAL
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             val pad = (20 * resources.displayMetrics.density).toInt()
             setPadding(pad, pad / 2, pad, 0)
             addView(urlInput)
             addView(shaInput)
         }
         AlertDialog.Builder(this)
-            .setTitle("URL HTTPS de la imagen")
+            .setTitle(R.string.dialog_url_title)
             .setView(container)
-            .setPositiveButton("Descargar") { _, _ ->
+            .setPositiveButton(R.string.dialog_download) { _, _ ->
                 val url = urlInput.text.toString().trim()
                 val sha = shaInput.text.toString().trim().ifBlank { null }
                 if (!ImageCatalog.isValidHttpsUrl(url)) {
-                    showSimpleDialog("URL inválida", "Ingresa una URL que empiece por https://")
+                    showSimpleDialog(getString(R.string.dialog_invalid_url_title), getString(R.string.dialog_invalid_url_message))
                     return@setPositiveButton
                 }
                 val fileName = url.substringAfterLast('/').substringBefore('?').ifBlank { "linux.ext4" }
@@ -394,7 +521,7 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
             runOnUiThread {
                 progressBar.isIndeterminate = false
                 progressBar.progress = 0
-                operationStatus.text = "Descargando runtime ${stage.name}…"
+                operationStatus.text = getString(R.string.status_downloading_stage, stage.name)
             }
             val stageOut = ImageDownloader.downloadImage(
                 url = stage.downloadUrl,
@@ -406,26 +533,31 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
                         val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
                         progressBar.isIndeterminate = false
                         progressBar.progress = pct
-                        operationStatus.text = "Descargando runtime… $pct% (${StageStatus.formatBytes(downloaded)})"
+                        operationStatus.text = getString(
+                            R.string.status_downloading_stage_pct,
+                            pct,
+                            StageStatus.formatBytes(downloaded),
+                        )
                     } else {
                         progressBar.isIndeterminate = true
-                        operationStatus.text = "Descargando runtime… ${StageStatus.formatBytes(downloaded)}"
+                        operationStatus.text = getString(
+                            R.string.status_downloading_stage_bytes,
+                            StageStatus.formatBytes(downloaded),
+                        )
                     }
                 }
             }
             val expected = stage.expectedSha256?.lowercase()
             if (!expected.isNullOrBlank() && !stageOut.sha256.equals(expected, ignoreCase = true)) {
-                throw java.io.IOException(
-                    "SHA-256 de runtime no coincide.\nEsperado: $expected\nDescargado: ${stageOut.sha256}",
-                )
+                throw java.io.IOException(getString(R.string.error_stage_sha, expected, stageOut.sha256))
             }
             runOnUiThread {
                 progressBar.isIndeterminate = true
-                operationStatus.text = "Instalando runtime en /data/local/tmp/oneos…"
+                operationStatus.text = getString(R.string.status_installing_stage)
             }
             val res = stageManager.installStageFile(stageOut.file, stageOut.sha256)
             if (!res.ok) {
-                throw java.io.IOException(res.stderr.ifBlank { res.stdout.ifBlank { "Error al instalar runtime (exit ${res.exitCode})" } })
+                throw java.io.IOException(res.stderr.ifBlank { res.stdout.ifBlank { "exit ${res.exitCode}" } })
             }
         } finally {
             stageTmp.delete()
@@ -433,26 +565,29 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
     }
 
     private fun startDownloadAndInstallStage(stage: RemoteStageEntry) {
-        setBusy(true, "Descargando ${stage.name}…", indeterminate = true)
+        setBusy(true, getString(R.string.status_downloading_stage, stage.name), indeterminate = true)
         ioExecutor.execute {
             try {
                 downloadAndInstallStageSync(stage)
                 runOnUiThread {
                     setBusy(false)
-                    Toast.makeText(this, "Runtime instalado (${stage.tag}) sin PC", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, getString(R.string.toast_stage_ok, stage.tag), Toast.LENGTH_LONG).show()
                     refreshStatus()
                 }
             } catch (e: Exception) {
                 runOnUiThread {
                     setBusy(false)
-                    showSimpleDialog("Error al instalar runtime", e.message ?: "Error de red/almacenamiento")
+                    showSimpleDialog(
+                        getString(R.string.dialog_stage_error_title),
+                        e.message ?: getString(R.string.error_network_storage),
+                    )
                 }
             }
         }
     }
 
     private fun startDownloadAndInstall(entry: RemoteImageEntry) {
-        setBusy(true, "Preparando descarga de ${entry.name}…", indeterminate = true)
+        setBusy(true, getString(R.string.status_preparing_download, entry.name), indeterminate = true)
         ioExecutor.execute {
             val tmpFile = File(cacheDir, "images/download_staging.raw")
             try {
@@ -462,7 +597,7 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
                 }
                 runOnUiThread {
                     progressBar.isIndeterminate = true
-                    operationStatus.text = "Descargando ${entry.name}…"
+                    operationStatus.text = getString(R.string.status_downloading_image, entry.name)
                 }
                 val out = ImageDownloader.downloadImage(
                     url = entry.downloadUrl,
@@ -474,16 +609,25 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
                             val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
                             progressBar.isIndeterminate = false
                             progressBar.progress = pct
-                            operationStatus.text = "Descargando ${entry.name}… $pct% (${StageStatus.formatBytes(downloaded)})"
+                            operationStatus.text = getString(
+                                R.string.status_downloading_image_pct,
+                                entry.name,
+                                pct,
+                                StageStatus.formatBytes(downloaded),
+                            )
                         } else {
                             progressBar.isIndeterminate = true
-                            operationStatus.text = "Descargando ${entry.name}… ${StageStatus.formatBytes(downloaded)}"
+                            operationStatus.text = getString(
+                                R.string.status_downloading_image_bytes,
+                                entry.name,
+                                StageStatus.formatBytes(downloaded),
+                            )
                         }
                     }
                 }
                 runOnUiThread {
                     progressBar.isIndeterminate = true
-                    operationStatus.text = "Verificando e instalando en system.raw…"
+                    operationStatus.text = getString(R.string.status_verifying_installing)
                 }
                 val expected = entry.expectedSha256?.lowercase()
                 if (!expected.isNullOrBlank()) {
@@ -491,7 +635,7 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
                     val matchesGz = out.compressedSha256?.equals(expected, ignoreCase = true) == true
                     if (!matchesRaw && !matchesGz) {
                         throw java.io.IOException(
-                            "SHA-256 no coincide.\nEsperado: $expected\nDescargado (.gz): ${out.compressedSha256 ?: "n/a"}\nImagen final: ${out.sha256}",
+                            getString(R.string.error_image_sha, expected, out.compressedSha256 ?: "n/a", out.sha256),
                         )
                     }
                 }
@@ -500,20 +644,23 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
                     setBusy(false)
                     if (res.ok) {
                         val doneMsg = if (stageBundle != null) {
-                            "Runtime e imagen instalados (${entry.distro}) — listo para iniciar"
+                            getString(R.string.toast_install_both_ok, entry.distro)
                         } else {
-                            "Imagen descargada e instalada (${entry.distro})"
+                            getString(R.string.toast_install_image_ok, entry.distro)
                         }
                         Toast.makeText(this, doneMsg, Toast.LENGTH_LONG).show()
                         refreshStatus()
                     } else {
-                        showSimpleDialog("Error al instalar imagen", res.stderr.ifBlank { res.stdout })
+                        showSimpleDialog(getString(R.string.dialog_install_error_title), res.stderr.ifBlank { res.stdout })
                     }
                 }
             } catch (e: Exception) {
                 runOnUiThread {
                     setBusy(false)
-                    showSimpleDialog("Error en descarga", e.message ?: "Error de red/almacenamiento")
+                    showSimpleDialog(
+                        getString(R.string.dialog_download_error_title),
+                        e.message ?: getString(R.string.error_network_storage),
+                    )
                 }
             } finally {
                 tmpFile.delete()
@@ -535,11 +682,16 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
         launchButton.isEnabled = !busy && st.readyToLaunch
         toolbarLayout.setExpandedSubtitle(
             when {
-                !st.rootGranted -> "Se requiere acceso root (KernelSU / Magisk / APatch)"
-                st.mounted -> "Sesión Linux activa actualmente"
-                !st.scriptsReady -> "Sin runtime — toca «Descargar imagen» o «Instalar runtime»"
-                !st.imageExists -> "Sin imagen Linux — importa o descarga una imagen"
-                else -> "${st.distro.ifBlank { "Linux" }} · ${st.imageFstype} · /mnt/oneui: ${st.options.shareMode.envValue}"
+                !st.rootGranted -> getString(R.string.subtitle_need_root)
+                st.mounted -> getString(R.string.subtitle_mounted)
+                !st.scriptsReady -> getString(R.string.subtitle_no_scripts)
+                !st.imageExists -> getString(R.string.subtitle_no_image)
+                else -> getString(
+                    R.string.subtitle_ready,
+                    st.distro.ifBlank { "Linux" },
+                    st.imageFstype,
+                    st.options.shareMode.envValue,
+                )
             },
         )
     }
@@ -550,5 +702,10 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
             .setMessage(message)
             .setPositiveButton(android.R.string.ok, null)
             .show()
+    }
+
+    companion object {
+        private const val BYTES_PER_GIB = 1024L * 1024L * 1024L
+        private const val HEADROOM_BYTES = 4L * BYTES_PER_GIB
     }
 }
