@@ -71,13 +71,16 @@ if [ "${USE_DOCKER}" = "1" ]; then
         VOLS+=(-v "${DRIVERS_PATH}:/input/drivers:ro")
         D_ARGS+=(--drivers /input/drivers)
     fi
-    exec docker run --rm \
-        -u "$(id -u):$(id -g)" \
+    exec docker run --rm --privileged \
+        -e "HOST_UID=$(id -u)" \
+        -e "HOST_GID=$(id -g)" \
         "${VOLS[@]}" \
         -w /workspace \
         "${IMAGE}" \
         bash windows/image/build-installer.sh "${D_ARGS[@]}"
 fi
+
+git config --global --add safe.directory '*' 2>/dev/null || true
 
 BUILDER_SRC="${REPO_ROOT}/out/windows/src/win11-arm64-image-builder"
 OUT_DIR="${REPO_ROOT}/out/windows/image"
@@ -93,22 +96,32 @@ if [ "${ACTUAL_COMMIT}" != "${WIN11_BUILDER_COMMIT}" ]; then
 fi
 
 WORK="$(mktemp -d /tmp/oneos-win-img.XXXXXX)"
-trap 'rm -rf "${WORK}"' EXIT
+MNT="${WORK}/mnt"
+mkdir -p "${MNT}"
+cleanup() {
+    umount "${MNT}" 2>/dev/null || true
+    rm -rf "${WORK}"
+}
+trap cleanup EXIT
 
-echo "==> Extracting ISO metadata (no loop mount required via xorriso)..."
-mkdir -p "${WORK}/iso"
-xorriso -osirrox on -indev "${SRC_ISO}" -extract / "${WORK}/iso" >/dev/null 2>&1
-chmod -R u+w "${WORK}/iso"
+echo "==> Mounting Windows 11 ARM64 ISO (UDF/ISO-9660)..."
+mount -o loop,ro "${SRC_ISO}" "${MNT}"
 
-WIM="${WORK}/iso/sources/install.wim"
-[ -f "${WIM}" ] || WIM="${WORK}/iso/sources/install.esd"
-[ -f "${WIM}" ] || { echo "ERROR: sources/install.wim not found in ISO" >&2; exit 1; }
+WIM="${MNT}/sources/install.wim"
+[ -f "${WIM}" ] || WIM="${MNT}/sources/install.esd"
+[ -f "${WIM}" ] || { echo "ERROR: sources/install.wim not found in ISO" >&2; ls -la "${MNT}" "${MNT}/sources" 2>&1 || true; exit 1; }
 
 if [ "${LIST_ONLY}" = "1" ]; then
     echo "Editions in $(basename "${SRC_ISO}"):"
     wimlib-imagex info "${WIM}" | awk '/^Index:/ {idx=$2} /^Name:/ {sub(/^Name:[[:space:]]*/,""); printf "  [%s] %s\n", idx, $0}'
     exit 0
 fi
+
+echo "==> Copying ISO payload into staging directory..."
+mkdir -p "${WORK}/iso"
+cp -a "${MNT}/." "${WORK}/iso/"
+chmod -R u+w "${WORK}/iso"
+WIM="${WORK}/iso/sources/$(basename "${WIM}")"
 
 # Resolve drivers zip or folder
 DRV_ROOT="${WORK}/drv-root"
@@ -216,6 +229,10 @@ INST_SHA="$(sha256sum "${INST_IMG}" | awk '{print $1}')"
     echo "system_qcow2=$(basename "${SYS_QCOW}")"
     echo "disk_size=${DISK_SIZE}"
 } > "${OUT_DIR}/BUILD-installer.stamp"
+
+if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ]; then
+    chown -R "${HOST_UID}:${HOST_GID}" "${OUT_DIR}" 2>/dev/null || true
+fi
 
 echo "==> Installer & target disk ready:"
 ls -lh "${INST_IMG}" "${SYS_QCOW}"

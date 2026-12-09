@@ -11,6 +11,12 @@ on:
         description: "Pinned Droid-VM/gunyah-guest-drivers-windows commit SHA (leave blank to use windows/VERSIONS.env)"
         required: false
         default: ""
+  push:
+    branches:
+      - windows
+    paths:
+      - ".github/workflows/build-win-drivers.yml"
+      - "windows/VERSIONS.env"
 
 env:
   CONFIG: "Win11 Release"
