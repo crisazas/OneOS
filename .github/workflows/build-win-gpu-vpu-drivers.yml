@@ -476,7 +476,7 @@ jobs:
       - name: Install build dependencies and llvm-mingw
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends meson ninja-build glslang-tools mingw-w64-tools python3 make git curl xz-utils
+          sudo apt-get install -y --no-install-recommends cmake meson ninja-build glslang-tools mingw-w64-tools python3 make git curl xz-utils
           curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VERSION}/llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-20.04-x86_64.tar.xz" \
             | sudo tar -xJ -C /opt
           sudo mv "/opt/llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-20.04-x86_64" /opt/llvm-mingw
@@ -564,6 +564,40 @@ jobs:
           cp -f virtio-d3d12/build/dist/dx12um_virtio.dll out-d3d12/
           ls -lh out-d3d12/dx12um_virtio.dll
 
+      - name: Build ARM64 Khronos Vulkan Loader (droidvm_vulkan.dll)
+        run: |
+          source windows/VERSIONS.env
+          export PATH="/opt/llvm-mingw/bin:${PATH}"
+
+          git clone --branch "${VULKAN_HEADERS_TAG}" --depth 1 "${VULKAN_HEADERS_URL}" Vulkan-Headers
+          git -C Vulkan-Headers checkout --detach "${VULKAN_HEADERS_COMMIT}"
+          cmake -S Vulkan-Headers -B Vulkan-Headers/build -DCMAKE_INSTALL_PREFIX="$(pwd)/vk-hdrs"
+          cmake --install Vulkan-Headers/build
+
+          git clone --branch "${VULKAN_LOADER_TAG}" --depth 1 "${VULKAN_LOADER_URL}" Vulkan-Loader
+          git -C Vulkan-Loader checkout --detach "${VULKAN_LOADER_COMMIT}"
+          cmake -S Vulkan-Loader -B Vulkan-Loader/build -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Windows \
+            -DCMAKE_SYSTEM_PROCESSOR=arm64 \
+            -DCMAKE_C_COMPILER=aarch64-w64-mingw32-clang \
+            -DCMAKE_ASM_COMPILER=aarch64-w64-mingw32-clang \
+            -DCMAKE_RC_COMPILER=aarch64-w64-mingw32-windres \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DVulkanHeaders_DIR="$(pwd)/vk-hdrs/share/cmake/VulkanHeaders" \
+            -DUSE_GAS=ON \
+            -DENABLE_WERROR=OFF \
+            -DBUILD_TESTS=OFF \
+            -DUPDATE_DEPS=OFF \
+            -DCMAKE_SHARED_LINKER_FLAGS="-static-libgcc"
+          ninja -C Vulkan-Loader/build -j"$(nproc)"
+
+          VK_DLL="$(find Vulkan-Loader/build/loader -maxdepth 2 -name '*vulkan-1.dll' | head -n 1)"
+          test -n "${VK_DLL}"
+          cp -f "${VK_DLL}" out-d3d12/droidvm_vulkan.dll
+          aarch64-w64-mingw32-strip --strip-unneeded out-d3d12/droidvm_vulkan.dll
+          aarch64-w64-mingw32-objdump -p out-d3d12/droidvm_vulkan.dll | grep "DLL Name:"
+          ls -lh out-d3d12/droidvm_vulkan.dll
+
       - name: Upload D3D12 UMD artifact
         uses: actions/upload-artifact@v4
         with:
@@ -618,6 +652,7 @@ jobs:
           Copy-Item "staged/mesa-turnip-arm64/freedreno_icd.aarch64.json" $gpuDir -Force
           Copy-Item "staged/d3d11-and-mft/dx11um_virtio.dll" $gpuDir -Force
           Copy-Item "staged/d3d12-umd/dx12um_virtio.dll" $gpuDir -Force
+          Copy-Item "staged/d3d12-umd/droidvm_vulkan.dll" $gpuDir -Force
 
           $buildDate = [DateTime]::UtcNow.ToString('MM/dd/yyyy')
           @"
@@ -628,7 +663,7 @@ jobs:
           Class=Display
           ClassGUID={4d36e968-e325-11ce-bfc1-08002be10318}
           Provider=%ManufacturerName%
-          DriverVer=$buildDate, 20.15.00001.00002
+          DriverVer=$buildDate, 20.15.00001.00003
           CatalogFile=virtio_wddm_rs.cat
           PnpLockdown=1
 
@@ -643,6 +678,7 @@ jobs:
           virtio_wddm_rs.sys = 1,,
           dx11um_virtio.dll = 1,,
           dx12um_virtio.dll = 1,,
+          droidvm_vulkan.dll = 1,,
           vulkan_freedreno.dll = 1,,
           freedreno_icd.aarch64.json = 1,,
 
@@ -659,6 +695,7 @@ jobs:
           [VirtioGpu_Files.Usermode]
           dx11um_virtio.dll,,,0
           dx12um_virtio.dll,,,0
+          droidvm_vulkan.dll,,,0
           vulkan_freedreno.dll,,,0
           freedreno_icd.aarch64.json,,,0
 
@@ -688,7 +725,7 @@ jobs:
           HKR,,TypesSupported,%REG_DWORD%,7
 
           [VirtioGpu_DeviceSettings]
-          HKR,, UserModeDriverName,          %REG_MULTI_SZ%, %13%\dx11um_virtio.dll,%13%\dx11um_virtio.dll,%13%\dx11um_virtio.dll,%13%\dx12um_virtio.dll
+          HKR,, UserModeDriverName,          %REG_MULTI_SZ%, <>,%13%\dx11um_virtio.dll,%13%\dx11um_virtio.dll,%13%\dx12um_virtio.dll
           HKR,, VulkanDriverName,            %REG_SZ%,       %13%\freedreno_icd.aarch64.json
           HKR,, D3D12Enable,                 %REG_DWORD%,    1
           HKR,, D3D12FeatureLevelOverride,   %REG_DWORD%,    0

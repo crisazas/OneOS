@@ -29,6 +29,7 @@ The Qualcomm Gunyah (`--protected-vm-without-firmware`, `rdmapool`, PCIe ECAM, `
   - **[Droid-VM/virtio-d3d11](https://github.com/Droid-VM/virtio-d3d11)** (`wip/winvpu`, fork of [anonymix007/virtio-d3d11](https://github.com/anonymix007/virtio-d3d11)) & **[Droid-VM/dxvk](https://github.com/Droid-VM/dxvk)** — Direct3D 11 WDDM UMD (`dx11um_virtio.dll`) with D3D11 Video hardware decode & Media Foundation Transform (MFT) H.264/HEVC encoder/decoder DLLs (AGPL-3.0-or-later / zlib).
   - **[Droid-VM/virtio-d3d12](https://github.com/Droid-VM/virtio-d3d12)** (`wingpu`), **[Droid-VM/vkd3d-proton](https://github.com/Droid-VM/vkd3d-proton)**, & **[HansKristian-Work/dxil-spirv](https://github.com/HansKristian-Work/dxil-spirv)** — Direct3D 12 WDDM UMD (`dx12um_virtio.dll`) & DXIL→SPIR-V compiler over Turnip/`vdrm` (LGPL-2.1-or-later / MIT).
   - **[Droid-VM/mesa](https://github.com/Droid-VM/mesa)** (`wip/winvpu`) / Mesa Turnip contributors — Freedreno/Turnip Adreno 8xx Windows ARM64 Vulkan ICD (`vulkan_freedreno.dll`) over `vdrm_wddm` (MIT).
+  - **[KhronosGroup/Vulkan-Loader](https://github.com/KhronosGroup/Vulkan-Loader)** & **[KhronosGroup/Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers)** — Official Khronos Vulkan Loader packaged alongside the driver as `droidvm_vulkan.dll` for `VK_LUNARG_direct_driver_loading` (Apache-2.0).
 
 ---
 
