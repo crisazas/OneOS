@@ -1,25 +1,59 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Safe isolated UEFI Shell + PCI/ACPI/VirtIO-blk R/W verification on Galaxy S25 (SM-S931B).
+# Safe isolated UEFI Shell + PCIe ECAM / MCFG / VirtIO-blk R/W verification on Galaxy S25 (SM-S931B).
 # Stages ONLY under /data/local/tmp/oneos-win (never touches /data/local/tmp/oneos).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
-FD_LOCAL="${1:-${REPO_ROOT}/out/windows/edk2/edk2-gunyah-release-cam.fd}"
-SHELL_LOCAL="${2:-${REPO_ROOT}/out/windows/edk2/Shell-release-cam.efi}"
+CROSVM_MODE="${ONEOS_WIN_CROSVM_MODE:-custom}" # custom (ECAM) or stock (CAM)
+PROTECT_FLAG="${ONEOS_WIN_PROTECT_FLAG:---protected-vm-without-firmware}"
 STAGE="/data/local/tmp/oneos-win"
 MEM_MB="${ONEOS_WIN_MEM:-4096}"
 CPUS="${ONEOS_WIN_CPUS:-8}"
 SWIOTLB_MB="${ONEOS_WIN_SWIOTLB:-64}"
 TIMEOUT_S="${ONEOS_WIN_TIMEOUT:-25}"
 
-if [ ! -f "${FD_LOCAL}" ]; then
-    echo "ERROR: firmware not found: ${FD_LOCAL}" >&2
-    echo "Build it first with: bash windows/edk2/build.sh --pci-mode cam --docker" >&2
-    exit 1
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --stock)
+            CROSVM_MODE="stock"
+            shift
+            ;;
+        --custom)
+            CROSVM_MODE="custom"
+            shift
+            ;;
+        --pseudo-unprotected)
+            PROTECT_FLAG="--protected-vm-pseudo-unprotected"
+            shift
+            ;;
+        -h|--help)
+            echo "Usage: windows/s25/probe-uefi.sh [--custom|--stock] [--pseudo-unprotected]"
+            exit 0
+            ;;
+        *)
+            echo "ERROR: unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ "${CROSVM_MODE}" = "custom" ]; then
+    CROSVM_LOCAL="${REPO_ROOT}/out/windows/crosvm/crosvm-android-arm64"
+    FD_LOCAL="${REPO_ROOT}/out/windows/edk2/edk2-gunyah-release-ecam.fd"
+    SHELL_LOCAL="${REPO_ROOT}/out/windows/edk2/Shell-release-ecam.efi"
+    CROSVM_DEV="${STAGE}/crosvm"
+    [ -x "${CROSVM_LOCAL}" ] || { echo "ERROR: build crosvm first: bash windows/crosvm/build.sh --docker" >&2; exit 1; }
+else
+    CROSVM_LOCAL=""
+    FD_LOCAL="${REPO_ROOT}/out/windows/edk2/edk2-gunyah-release-cam.fd"
+    SHELL_LOCAL="${REPO_ROOT}/out/windows/edk2/Shell-release-cam.efi"
+    CROSVM_DEV="/apex/com.android.virt/bin/crosvm"
 fi
+
+[ -f "${FD_LOCAL}" ] || { echo "ERROR: firmware not found: ${FD_LOCAL}" >&2; exit 1; }
 
 DISK_LOCAL="${REPO_ROOT}/out/windows/edk2/probe-efi.img"
 if [ -f "${SHELL_LOCAL}" ] && command -v sgdisk >/dev/null && command -v mkfs.vfat >/dev/null && command -v mmd >/dev/null && command -v mcopy >/dev/null; then
@@ -58,22 +92,26 @@ else
     truncate -s 64M "${DISK_LOCAL}"
 fi
 
-echo "==> Pushing firmware and probe disk to ${STAGE}/"
+echo "==> Pushing firmware, probe disk$([ -n "${CROSVM_LOCAL}" ] && echo ', and custom crosvm') to ${STAGE}/"
 adb shell su -c sh <<EOF
 mkdir -p "${STAGE}"
 chmod 0777 "${STAGE}"
 EOF
+if [ -n "${CROSVM_LOCAL}" ]; then
+    adb push "${CROSVM_LOCAL}" "${STAGE}/crosvm"
+fi
 adb push "${FD_LOCAL}" "${STAGE}/edk2-gunyah.fd"
 adb push "${DISK_LOCAL}" "${STAGE}/probe-efi.img"
 
-echo "==> Booting edk2-gunyah on S25 Gunyah (${CPUS} vCPUs, ${MEM_MB} MiB RAM, timeout ${TIMEOUT_S}s)..."
+echo "==> Booting edk2-gunyah (${CROSVM_MODE}, ${PROTECT_FLAG}) on S25 Gunyah (${CPUS} vCPUs, ${MEM_MB} MiB RAM)..."
 adb shell su -c sh <<EOF
 set -e
+chmod +x "${STAGE}/crosvm" 2>/dev/null || true
 ulimit -l unlimited
-timeout "${TIMEOUT_S}" /apex/com.android.virt/bin/crosvm run \
+timeout "${TIMEOUT_S}" "${CROSVM_DEV}" run \
     --disable-sandbox \
     --hypervisor gunyah \
-    --protected-vm-without-firmware \
+    ${PROTECT_FLAG} \
     --no-balloon \
     --mem "${MEM_MB}" \
     --swiotlb "${SWIOTLB_MB}" \

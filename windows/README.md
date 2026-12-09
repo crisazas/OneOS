@@ -19,8 +19,16 @@ Hardware-accelerated **Windows 11 ARM64** bring-up for the **Samsung Galaxy S25 
     - Booted source-built `Shell.efi` from a GPT FAT32 ESP over `virtio-blk` (`1AF4:1042`) on **8 Oryon vCPUs + 4096 MiB RAM + 64 MiB `swiotlb`** in ~2 s (excluding Shell countdown).
     - Verified 14 ACPI tables (`RSDP`, `XSDT`, `FACP`, `DSDT`, `GTDT`, `APIC`, `SPCR`, `DBG2`, 6× `SSDT`), VirtIO-blk DMA read+write (`ONEOS_GUNYAH_VIRTIO_RW_OK`), and clean `reset -s` PSCI shutdown (`EXIT=0`).
     - **Key finding:** Stock Android `/apex/com.android.virt/bin/crosvm` uses PCI CAM (no `MCFG` ACPI table) and lacks `virglrenderer`/Wayland display backends. Windows 11 ARM64 requires PCIe ECAM (`MCFG`), so **Milestone 1B** is building pinned `Droid-VM/crosvm` (ECAM + Gunyah + display/GPU) + `edk2-gunyah --pci-mode ecam` from source.
-  - **Milestone 1B (Next):** Reproducible source build of `Droid-VM/crosvm` (aarch64 Android/Linux binary) + `edk2-gunyah --pci-mode ecam` (`MCFG` verified in `acpiview -l`).
-  - **Milestone 1C:** Reproducible `gunyah-guest-drivers-windows` + Windows 11 ARM64 boot image.
+  - **Milestone 1B — Verified live on `SM-S931B` (2026-12-09):**
+    - 100 % reproducible source build of pinned `Droid-VM/crosvm` (`849e05f1`) + `droidvm-shim` (`aarch64-unknown-none-softfloat`) + static `libcap-2.75` + static `google/minijail` (`93470368`) targeting `aarch64-linux-android30` via NDK r28c ([crosvm/build.sh](crosvm/build.sh), `9.6 MiB`, `BUILD-android-arm64.stamp`).
+    - Reproducible source build of `edk2-gunyah` in **PCIe ECAM** mode (`edk2-gunyah-release-ecam.fd`, `BUILD-release-ecam.stamp`).
+    - Verified live on S25 via `bash windows/s25/probe-uefi.sh --custom`:
+      - **8 Oryon vCPUs + 4096 MiB RAM + 64 MiB `swiotlb`** (`--protected-vm-without-firmware`).
+      - **17 ACPI tables** including **`MCFG`** (PCIe ECAM) and **`IORT`** required by Windows 11 ARM64 `pci.sys`.
+      - PCIe ECAM enumeration: Host bridge (`8086:1237`), `virtio-blk` (`1AF4:1042`), `virtio-gunyah-accept` (`1AF4:107C`), USB `xHCI` (`1B36:000D`).
+      - VirtIO-blk DMA read+write (`ONEOS_GUNYAH_VIRTIO_RW_OK`) and clean `reset -s` PSCI shutdown (`EXIT=0`).
+    - Note: `--protected-vm-pseudo-unprotected` achieved 100 % 1 MiB mTHP coverage (`4026/4026 MiB`) but failed `GH_VM_START` with `ENOENT (-2)` on the stock S25 kernel/RM; standard `--protected-vm-without-firmware` + `virtio-gunyah-accept` + `rdmapool` is the verified working path.
+  - **Milestone 1C (Next):** Reproducible source build of `gunyah-guest-drivers-windows` (or image builder pipeline) + **Windows 11 ARM64** first boot on S25 (`crosvm` + `edk2-gunyah-ecam` + display/VNC/RDP).
 - **Phase 2 (Planned — OneOS Switcher + DeX + Peripherals):**
   - In-place One UI handoff (`DSI-1` + USB-C `DP-1` DeX, `virtio-input`, `virtio-snd` → host audio, `virtio-net`, **Vol+ + Vol-** return).
 - **Phase 3 (Planned — Adreno 830 3D Acceleration):**
