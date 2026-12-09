@@ -494,7 +494,7 @@ jobs:
             subprojects/dxil-spirv/libdxbc_spv_module.a \
             subprojects/dxil-spirv/subprojects/dxbc-spirv/libdxbc_spv.a
 
-          sed -i 's/#define __vkd3d_dxgitype_h__/#define __vkd3d_dxgitype_h__\n#define __vkd3d_dxgibase_h__/' virtio-d3d12/d3d12_umd.h
+          sed -i 's/#define __vkd3d_dxgitype_h__/#define __vkd3d_dxgitype_h__\n#define __vkd3d_dxgibase_h__\n#define D3D12DDI_RESOURCE_FLAG_0111_USE_TIGHT_ALIGNMENT 0x400/' virtio-d3d12/d3d12_umd.h
           make -C virtio-d3d12 \
             PREFIX=aarch64-w64-mingw32 \
             VKD3D_SRC="$(pwd)/vkd3d-proton" \
