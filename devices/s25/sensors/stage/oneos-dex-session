@@ -34,6 +34,9 @@ stop_existing() {
   pkill -TERM -f 'kwin_wayland.*--socket wayland-dex' 2>/dev/null || true
   pkill -TERM -f 'plasmashell -p org\.kde\.plasma\.desktop' 2>/dev/null || true
   pkill -TERM -f 'plasma_waitforname org\.kde\.KSplash' 2>/dev/null || true
+  sleep 0.3
+  pkill -KILL -f 'kwin_wayland.*--socket wayland-dex' 2>/dev/null || true
+  pkill -KILL -f 'plasmashell -p org\.kde\.plasma\.desktop' 2>/dev/null || true
   rm -f "$XDG_RUNTIME_DIR/wayland-dex" "$XDG_RUNTIME_DIR/wayland-dex.lock"
 }
 
@@ -182,7 +185,7 @@ exec dbus-run-session -- /bin/sh -c '
     WAYLAND_DISPLAY="$OUTER_WD" \
     QT_FONT_DPI="$FONT_DPI" \
     TU_DEBUG=noubwc \
-    kwin_wayland --wayland-display "$OUTER_WD" --socket wayland-dex \
+    kwin_wayland --desktopfile oneos-dex --wayland-display "$OUTER_WD" --socket wayland-dex \
     --xwayland --width "$DP_W" --height "$DP_H" --no-lockscreen \
     > /tmp/oneos-dex-kwin.log 2>&1 &
   KWIN_PID=$!

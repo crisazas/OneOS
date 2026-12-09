@@ -12,6 +12,21 @@ Loader {
 
     property var watchedMap: ({})
 
+    Timer {
+        id: dexRepinTimer
+        interval: 450
+        repeat: false
+        onTriggered: {
+            const windows = KWinComponents.Workspace.windows;
+            for (let i = 0; i < windows.length; i++) {
+                const w = windows[i];
+                if (w && w.normalWindow && root.isNestedDexWindow(w)) {
+                    root.pinNestedDexToExternal(w);
+                }
+            }
+        }
+    }
+
     function winKey(window) {
         if (!window) return "";
         if (window.internalId !== undefined && window.internalId !== null) {
@@ -28,19 +43,37 @@ Loader {
         return null;
     }
 
+    // KWin 6.8+: Output.geometry is KWin::Rect while Window.frameGeometry requires KWin::RectF.
+    // Assigning Output.geometry directly throws "Cannot assign KWin::Rect to KWin::RectF"!
+    // Mutating the existing frameGeometry object preserves its KWin::RectF type safely.
+    function setWindowRectF(window, rect) {
+        if (!window || !rect) return;
+        let fg = window.frameGeometry;
+        fg.x = rect.x;
+        fg.y = rect.y;
+        fg.width = rect.width;
+        fg.height = rect.height;
+        window.frameGeometry = fg;
+    }
+
     function isNestedDexWindow(window) {
         if (!window) return false;
         const rc = String(window.resourceClass || "").toLowerCase();
         const rn = String(window.resourceName || "").toLowerCase();
         const cap = String(window.caption || "").toLowerCase();
         const df = String(window.desktopFileName || "").toLowerCase();
-        return rc.indexOf("kwin") >= 0
-            || rn.indexOf("kwin") >= 0
-            || df.indexOf("kwin") >= 0
-            || cap.indexOf("kwin") >= 0
+        if (df.indexOf("oneos-dex") >= 0) {
+            return true;
+        }
+        // Never match KWin's own empty-caption lockscreen window (resourceClass === "kwin_wayland", caption === "")
+        const hasDexCaption = cap.indexOf("wayland compositor") >= 0
             || cap.indexOf("wayland output") >= 0
             || cap.indexOf("wl-0") >= 0
             || cap.indexOf("wl-1") >= 0;
+        if (hasDexCaption) {
+            return true;
+        }
+        return (rc === "kwin_wayland" || rn === "kwin_wayland") && cap.length > 0;
     }
 
     function isExternalOutput(window) {
@@ -55,21 +88,37 @@ Loader {
     }
 
     function pinNestedDexToExternal(window) {
+        if (!window) return;
         const extOut = findScreenByPredicate(s => s.name && s.name !== "DSI-1");
         if (!extOut) return;
+        const onExt = !!(window.output && window.output.name === extOut.name);
+        if (onExt && window.fullScreen && window.noBorder) {
+            return;
+        }
         window.setMaximize(false, false);
-        window.fullScreen = false;
+        if (!onExt) {
+            if (window.fullScreen) {
+                window.fullScreen = false;
+            }
+            KWinComponents.Workspace.sendClientToScreen(window, extOut);
+        }
         window.noBorder = true;
-        KWinComponents.Workspace.sendClientToScreen(window, extOut);
-        window.frameGeometry = extOut.geometry;
+        setWindowRectF(window, extOut.geometry);
+        window.fullScreen = true;
         Qt.callLater(() => {
             if (!window) return;
             const outNow = root.findScreenByPredicate(s => s.name && s.name !== "DSI-1");
             if (!outNow) return;
-            KWinComponents.Workspace.sendClientToScreen(window, outNow);
-            window.noBorder = true;
-            window.frameGeometry = outNow.geometry;
-            window.fullScreen = true;
+            const nowOnExt = !!(window.output && window.output.name === outNow.name);
+            if (!nowOnExt) {
+                KWinComponents.Workspace.sendClientToScreen(window, outNow);
+            }
+            if (!nowOnExt || !window.fullScreen || !window.noBorder) {
+                window.noBorder = true;
+                root.setWindowRectF(window, outNow.geometry);
+                window.fullScreen = true;
+                dexRepinTimer.restart();
+            }
         });
     }
 
