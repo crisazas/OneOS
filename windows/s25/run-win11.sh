@@ -153,9 +153,9 @@ if [ "\${MEM_ACTUAL}" = "auto" ]; then
         # Total 2 MiB pool covers: (MEM_ACTUAL - SWIOTLB) [LEND] + SWIOTLB [SHARE] + SHARE_RSV [GPU/VPU] + simplefb
         MEM_ACTUAL=\$(( POOL_MB - SHARE_RSV - 16 ))
         [ "\${MEM_ACTUAL}" -lt 1536 ] && MEM_ACTUAL=1536
-        # Round down to 16 MiB boundary, cap at 4096 MiB
+        # Round down to 16 MiB boundary, cap at 6144 MiB (safe on 12 GB S25 under --mode full)
         MEM_ACTUAL=\$(( (MEM_ACTUAL / 16) * 16 ))
-        [ "\${MEM_ACTUAL}" -gt 4096 ] && MEM_ACTUAL=4096
+        [ "\${MEM_ACTUAL}" -gt 6144 ] && MEM_ACTUAL=6144
         echo "==> Auto-sized guest RAM: \${MEM_ACTUAL} MiB (pool_avail=\${AVAIL_2M} x 2MiB = \${POOL_MB} MiB, gpu/vpu_pools=\${SHARE_RSV} MiB)"
     else
         MEM_ACTUAL=2464
