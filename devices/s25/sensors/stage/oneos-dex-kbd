@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""
+OneOS Linux (Galaxy S25): Isolated EIS Remote Keyboard Bridge for Nested DeX (wayland-dex).
+
+Connects directly to nested kwin_wayland's org.kde.KWin.EIS.RemoteDesktop D-Bus interface
+inside wayland-dex's private dbus-run-session and injects keystrokes via libei + libxkbcommon
+straight into the active window on DP-1.
+
+Because it never touches outer /dev/uinput or outer KWin:
+  - Zero infinite feedback loop into Touchpad DeX on DSI-1.
+  - Zero focus theft (the phone's on-screen keyboard stays open on DSI-1).
+  - Full UTF-8 + Spanish/Latam/US layout support via KWin's live XKB keymap (including ñ, ¿, ¡, accents).
+"""
+import ctypes
+import mmap
+import os
+import select
+import signal
+import socket
+import sys
+import time
+
+SOCK_PATH = os.environ.get("ONEOS_DEX_KBD_SOCK", "/run/user/12000/oneos-dex-kbd.sock")
+
+# Linux evdev modifier codes
+KEY_LEFTSHIFT = 42
+KEY_RIGHTALT = 100  # AltGr / ISO_Level3_Shift
+KEY_ENTER = 28
+KEY_TAB = 15
+KEY_BACKSPACE = 14
+KEY_SPACE = 57
+
+# libei constants (from /usr/include/libei-1.0/libei.h)
+EI_EVENT_CONNECT = 1
+EI_EVENT_DISCONNECT = 2
+EI_EVENT_SEAT_ADDED = 3
+EI_EVENT_DEVICE_ADDED = 5
+EI_EVENT_DEVICE_REMOVED = 6
+EI_EVENT_DEVICE_PAUSED = 7
+EI_EVENT_DEVICE_RESUMED = 8
+EI_DEVICE_CAP_KEYBOARD = 1 << 2  # 4
+
+# XKB dead-key composition fallbacks (for Spanish/Latam/European layouts)
+DEAD_ACUTE = 0xFE51
+DEAD_GRAVE = 0xFE50
+DEAD_CIRCUMFLEX = 0xFE52
+DEAD_TILDE = 0xFE53
+DEAD_DIAERESIS = 0xFE57
+
+DEAD_COMPOSE = {
+    "á": (DEAD_ACUTE, "a"), "é": (DEAD_ACUTE, "e"), "í": (DEAD_ACUTE, "i"),
+    "ó": (DEAD_ACUTE, "o"), "ú": (DEAD_ACUTE, "u"),
+    "Á": (DEAD_ACUTE, "A"), "É": (DEAD_ACUTE, "E"), "Í": (DEAD_ACUTE, "I"),
+    "Ó": (DEAD_ACUTE, "O"), "Ú": (DEAD_ACUTE, "U"),
+    "ü": (DEAD_DIAERESIS, "u"), "Ü": (DEAD_DIAERESIS, "U"),
+    "à": (DEAD_GRAVE, "a"), "è": (DEAD_GRAVE, "e"), "ì": (DEAD_GRAVE, "i"),
+    "ò": (DEAD_GRAVE, "o"), "ù": (DEAD_GRAVE, "u"),
+    "â": (DEAD_CIRCUMFLEX, "a"), "ê": (DEAD_CIRCUMFLEX, "e"),
+    "î": (DEAD_CIRCUMFLEX, "i"), "ô": (DEAD_CIRCUMFLEX, "o"), "û": (DEAD_CIRCUMFLEX, "u"),
+    "ã": (DEAD_TILDE, "a"), "õ": (DEAD_TILDE, "o"), "ñ": (DEAD_TILDE, "n"), "Ñ": (DEAD_TILDE, "N"),
+}
+
+
+class SdBusError(ctypes.Structure):
+    _fields_ = [("name", ctypes.c_char_p), ("message", ctypes.c_char_p), ("need_free", ctypes.c_int)]
+
+
+def load_libs():
+    libsystemd = ctypes.CDLL("libsystemd.so.0")
+    libei = ctypes.CDLL("libei.so.1")
+    libxkb = ctypes.CDLL("libxkbcommon.so.0")
+
+    libei.ei_new_sender.argtypes = [ctypes.c_void_p]
+    libei.ei_new_sender.restype = ctypes.c_void_p
+    libei.ei_setup_backend_fd.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libei.ei_setup_backend_fd.restype = ctypes.c_int
+    libei.ei_get_fd.argtypes = [ctypes.c_void_p]
+    libei.ei_get_fd.restype = ctypes.c_int
+    libei.ei_dispatch.argtypes = [ctypes.c_void_p]
+    libei.ei_get_event.argtypes = [ctypes.c_void_p]
+    libei.ei_get_event.restype = ctypes.c_void_p
+    libei.ei_event_get_type.argtypes = [ctypes.c_void_p]
+    libei.ei_event_get_type.restype = ctypes.c_int
+    libei.ei_event_get_seat.argtypes = [ctypes.c_void_p]
+    libei.ei_event_get_seat.restype = ctypes.c_void_p
+    libei.ei_event_get_device.argtypes = [ctypes.c_void_p]
+    libei.ei_event_get_device.restype = ctypes.c_void_p
+    libei.ei_event_unref.argtypes = [ctypes.c_void_p]
+    libei.ei_seat_bind_capabilities.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+    libei.ei_device_has_capability.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libei.ei_device_has_capability.restype = ctypes.c_bool
+    libei.ei_device_keyboard_get_keymap.argtypes = [ctypes.c_void_p]
+    libei.ei_device_keyboard_get_keymap.restype = ctypes.c_void_p
+    libei.ei_keymap_get_fd.argtypes = [ctypes.c_void_p]
+    libei.ei_keymap_get_fd.restype = ctypes.c_int
+    libei.ei_keymap_get_size.argtypes = [ctypes.c_void_p]
+    libei.ei_keymap_get_size.restype = ctypes.c_size_t
+    libei.ei_device_start_emulating.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    libei.ei_device_stop_emulating.argtypes = [ctypes.c_void_p]
+    libei.ei_device_keyboard_key.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_bool]
+    libei.ei_device_frame.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+    libei.ei_now.argtypes = [ctypes.c_void_p]
+    libei.ei_now.restype = ctypes.c_uint64
+    libei.ei_device_ref.argtypes = [ctypes.c_void_p]
+    libei.ei_device_ref.restype = ctypes.c_void_p
+
+    libxkb.xkb_context_new.argtypes = [ctypes.c_int]
+    libxkb.xkb_context_new.restype = ctypes.c_void_p
+    libxkb.xkb_keymap_new_from_string.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+    libxkb.xkb_keymap_new_from_string.restype = ctypes.c_void_p
+    libxkb.xkb_keymap_min_keycode.argtypes = [ctypes.c_void_p]
+    libxkb.xkb_keymap_min_keycode.restype = ctypes.c_uint32
+    libxkb.xkb_keymap_max_keycode.argtypes = [ctypes.c_void_p]
+    libxkb.xkb_keymap_max_keycode.restype = ctypes.c_uint32
+    libxkb.xkb_keymap_num_levels_for_key.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32]
+    libxkb.xkb_keymap_num_levels_for_key.restype = ctypes.c_uint32
+    libxkb.xkb_keymap_key_get_syms_by_level.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32)),
+    ]
+    libxkb.xkb_keymap_key_get_syms_by_level.restype = ctypes.c_int
+    libxkb.xkb_utf32_to_keysym.argtypes = [ctypes.c_uint32]
+    libxkb.xkb_utf32_to_keysym.restype = ctypes.c_uint32
+    libxkb.xkb_keymap_unref.argtypes = [ctypes.c_void_p]
+    libxkb.xkb_context_unref.argtypes = [ctypes.c_void_p]
+
+    return libsystemd, libei, libxkb
+
+
+def build_keysym_map(libxkb, keymap_bytes):
+    """Map XKB keysym -> (evdev_keycode, shift_bool, altgr_bool) from KWin's active keymap."""
+    sym_map = {}
+    ctx = libxkb.xkb_context_new(0)
+    if not ctx:
+        return sym_map
+    km = libxkb.xkb_keymap_new_from_string(ctx, keymap_bytes, 1, 0)  # XKB_KEYMAP_FORMAT_TEXT_V1 = 1
+    if not km:
+        libxkb.xkb_context_unref(ctx)
+        return sym_map
+
+    min_kc = libxkb.xkb_keymap_min_keycode(km)
+    max_kc = libxkb.xkb_keymap_max_keycode(km)
+    syms_ptr = ctypes.POINTER(ctypes.c_uint32)()
+
+    # Prefer level 0 (base), then 1 (Shift), then 2 (AltGr), then 3 (Shift+AltGr)
+    level_mods = [(0, False, False), (1, True, False), (2, False, True), (3, True, True)]
+    for lvl, sh, ag in level_mods:
+        for kc in range(min_kc, max_kc + 1):
+            evdev = kc - 8
+            if evdev < 1 or evdev > 248:
+                continue
+            nlevels = libxkb.xkb_keymap_num_levels_for_key(km, kc, 0)
+            if lvl >= nlevels:
+                continue
+            nsyms = libxkb.xkb_keymap_key_get_syms_by_level(km, kc, 0, lvl, ctypes.byref(syms_ptr))
+            if nsyms == 1:
+                ks = int(syms_ptr[0])
+                if ks and ks not in sym_map:
+                    sym_map[ks] = (evdev, sh, ag)
+
+    libxkb.xkb_keymap_unref(km)
+    libxkb.xkb_context_unref(ctx)
+    return sym_map
+
+
+class DexEisKeyboard:
+    def __init__(self):
+        self.libsystemd, self.libei, self.libxkb = load_libs()
+        self.bus = ctypes.c_void_p()
+        self.ei = None
+        self.kbd_dev = None
+        self.resumed = False
+        self.emulating = False
+        self.seq = 1
+        self.sym_map = {}
+        self.cookie = 0
+
+    def connect(self):
+        r = self.libsystemd.sd_bus_open_user(ctypes.byref(self.bus))
+        if r < 0:
+            raise RuntimeError(f"sd_bus_open_user failed: {r}")
+
+        # Wait briefly for nested KWin EIS interface to register
+        eis_fd = -1
+        for _ in range(30):
+            err = SdBusError()
+            reply = ctypes.c_void_p()
+            r = self.libsystemd.sd_bus_call_method(
+                self.bus,
+                b"org.kde.KWin",
+                b"/org/kde/KWin/EIS/RemoteDesktop",
+                b"org.kde.KWin.EIS.RemoteDesktop",
+                b"connectToEIS",
+                ctypes.byref(err),
+                ctypes.byref(reply),
+                b"i",
+                ctypes.c_int(7),
+            )
+            if r >= 0 and reply:
+                fd_c = ctypes.c_int(-1)
+                cookie_c = ctypes.c_int(0)
+                if self.libsystemd.sd_bus_message_read(reply, b"hi", ctypes.byref(fd_c), ctypes.byref(cookie_c)) >= 0 and fd_c.value >= 0:
+                    eis_fd = os.dup(fd_c.value)
+                    self.cookie = cookie_c.value
+                self.libsystemd.sd_bus_message_unref(reply)
+                if eis_fd >= 0:
+                    break
+            time.sleep(0.2)
+
+        if eis_fd < 0:
+            raise RuntimeError("connectToEIS failed on nested KWin")
+
+        self.ei = self.libei.ei_new_sender(None)
+        if not self.ei or self.libei.ei_setup_backend_fd(self.ei, eis_fd) != 0:
+            raise RuntimeError("ei_setup_backend_fd failed")
+
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not (self.kbd_dev and self.resumed):
+            rlist, _, _ = select.select([self.libei.ei_get_fd(self.ei)], [], [], 0.2)
+            if rlist:
+                self.poll_ei()
+
+        if not (self.kbd_dev and self.resumed):
+            raise RuntimeError("Timed out waiting for EIS keyboard device")
+
+        self.libei.ei_device_start_emulating(self.kbd_dev, self.seq)
+        self.seq += 1
+        self.emulating = True
+
+    def poll_ei(self):
+        self.libei.ei_dispatch(self.ei)
+        while True:
+            ev = self.libei.ei_get_event(self.ei)
+            if not ev:
+                break
+            et = self.libei.ei_event_get_type(ev)
+            if et == EI_EVENT_SEAT_ADDED:
+                seat = self.libei.ei_event_get_seat(ev)
+                self.libei.ei_seat_bind_capabilities(seat, EI_DEVICE_CAP_KEYBOARD, ctypes.c_void_p(0))
+            elif et == EI_EVENT_DEVICE_ADDED:
+                dev = self.libei.ei_event_get_device(ev)
+                if self.libei.ei_device_has_capability(dev, EI_DEVICE_CAP_KEYBOARD):
+                    self.kbd_dev = self.libei.ei_device_ref(dev)
+                    km = self.libei.ei_device_keyboard_get_keymap(dev)
+                    if km:
+                        kfd = self.libei.ei_keymap_get_fd(km)
+                        ksz = self.libei.ei_keymap_get_size(km)
+                        if kfd >= 0 and ksz > 0:
+                            try:
+                                mm = mmap.mmap(kfd, ksz, access=mmap.ACCESS_READ)
+                                raw = mm[:ksz].split(b"\x00", 1)[0]
+                                mm.close()
+                                self.sym_map = build_keysym_map(self.libxkb, raw)
+                            except Exception as e:
+                                print(f"oneos-dex-kbd: keymap read error: {e}", file=sys.stderr, flush=True)
+            elif et == EI_EVENT_DEVICE_RESUMED:
+                self.resumed = True
+                if self.kbd_dev and not self.emulating:
+                    self.libei.ei_device_start_emulating(self.kbd_dev, self.seq)
+                    self.seq += 1
+                    self.emulating = True
+            elif et == EI_EVENT_DEVICE_PAUSED:
+                self.resumed = False
+                self.emulating = False
+            elif et == EI_EVENT_DISCONNECT:
+                self.libei.ei_event_unref(ev)
+                raise SystemExit(0)
+            self.libei.ei_event_unref(ev)
+
+    def _key(self, code, pressed):
+        if not (self.kbd_dev and self.resumed):
+            return
+        self.libei.ei_device_keyboard_key(self.kbd_dev, int(code), bool(pressed))
+        self.libei.ei_device_frame(self.kbd_dev, self.libei.ei_now(self.ei))
+
+    def tap_code(self, code, shift=False, altgr=False):
+        if shift:
+            self._key(KEY_LEFTSHIFT, True)
+            time.sleep(0.003)
+        if altgr:
+            self._key(KEY_RIGHTALT, True)
+            time.sleep(0.003)
+        self._key(code, True)
+        time.sleep(0.006)
+        self._key(code, False)
+        time.sleep(0.003)
+        if altgr:
+            self._key(KEY_RIGHTALT, False)
+            time.sleep(0.003)
+        if shift:
+            self._key(KEY_LEFTSHIFT, False)
+            time.sleep(0.003)
+
+    def type_char(self, ch):
+        if ch == "\n" or ch == "\r":
+            self.tap_code(KEY_ENTER)
+            return
+        if ch == "\t":
+            self.tap_code(KEY_TAB)
+            return
+        if ch == " ":
+            self.tap_code(KEY_SPACE)
+            return
+
+        ks = int(self.libxkb.xkb_utf32_to_keysym(ord(ch)))
+        entry = self.sym_map.get(ks)
+        if entry:
+            self.tap_code(entry[0], entry[1], entry[2])
+            return
+
+        # Dead-key composition (e.g., Spanish á, é, í, ó, ú, ü)
+        comp = DEAD_COMPOSE.get(ch)
+        if comp:
+            dead_ks, base_ch = comp
+            dead_entry = self.sym_map.get(dead_ks)
+            base_ks = int(self.libxkb.xkb_utf32_to_keysym(ord(base_ch)))
+            base_entry = self.sym_map.get(base_ks)
+            if dead_entry and base_entry:
+                self.tap_code(dead_entry[0], dead_entry[1], dead_entry[2])
+                time.sleep(0.015)
+                self.tap_code(base_entry[0], base_entry[1], base_entry[2])
+                time.sleep(0.012)
+                return
+
+    def handle_line(self, line):
+        if not line:
+            return
+        if line.startswith("K "):
+            try:
+                code = int(line[2:].strip())
+                if 1 <= code <= 248:
+                    self.tap_code(code)
+            except ValueError:
+                pass
+        elif line.startswith("T "):
+            for ch in line[2:]:
+                self.type_char(ch)
+                time.sleep(0.008)
+
+
+def main():
+    stop = False
+
+    def on_sig(_s, _f):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, on_sig)
+    signal.signal(signal.SIGINT, on_sig)
+
+    kbd = DexEisKeyboard()
+    kbd.connect()
+
+    try:
+        os.unlink(SOCK_PATH)
+    except FileNotFoundError:
+        pass
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(SOCK_PATH)
+    os.chmod(SOCK_PATH, 0o666)
+    srv.listen(8)
+    srv.setblocking(False)
+    print(f"oneos-dex-kbd: EIS keyboard ready ({len(kbd.sym_map)} keysyms mapped) at {SOCK_PATH}", flush=True)
+
+    ei_fd = kbd.libei.ei_get_fd(kbd.ei)
+    try:
+        while not stop:
+            rlist, _, _ = select.select([srv, ei_fd], [], [], 1.0)
+            if ei_fd in rlist:
+                kbd.poll_ei()
+            if srv in rlist:
+                try:
+                    conn, _ = srv.accept()
+                except BlockingIOError:
+                    continue
+                with conn:
+                    conn.settimeout(0.5)
+                    buf = b""
+                    try:
+                        while True:
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                            buf += chunk
+                            if b"\n" in buf or len(buf) > 8192:
+                                break
+                    except Exception:
+                        pass
+                    if buf:
+                        text = buf.decode("utf-8", errors="ignore")
+                        for line in text.splitlines():
+                            kbd.handle_line(line)
+    finally:
+        try:
+            srv.close()
+        except Exception:
+            pass
+        try:
+            os.unlink(SOCK_PATH)
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()

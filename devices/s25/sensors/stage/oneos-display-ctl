@@ -138,13 +138,13 @@ pick_dp_scale() {
   pmax=$pw
   [ "$ph" -gt "$pmax" ] && pmax=$ph
   if [ "$pmax" -ge 3200 ]; then
-    auto_sc="2"
-  elif [ "$pmax" -ge 2200 ]; then
     auto_sc="1.75"
-  elif [ "$pmax" -ge 1600 ]; then
-    auto_sc="1.5"
-  else
+  elif [ "$pmax" -ge 2200 ]; then
     auto_sc="1.25"
+  elif [ "$pmax" -ge 1600 ]; then
+    auto_sc="1.25"
+  else
+    auto_sc="1"
   fi
   printf '%s\n' "$auto_sc" > /tmp/oneos-dp-scale 2>/dev/null || true
   echo "$auto_sc"

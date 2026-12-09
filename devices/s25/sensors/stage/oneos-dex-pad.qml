@@ -278,12 +278,20 @@ Controls.ApplicationWindow {
 
                         RowLayout {
                             Layout.fillWidth: true
-                            spacing: 5
+                            spacing: 4
                             Text { text: "Escala:"; color: "#cbd5e1"; font.pixelSize: 12; font.bold: true }
                             PadBtn { label: "1×"; Layout.fillWidth: true; implicitHeight: 34; active: win.dpScale === "1"; onClicked: win.runDisp("scale 1") }
                             PadBtn { label: "1.25×"; Layout.fillWidth: true; implicitHeight: 34; active: win.dpScale === "1.25"; onClicked: win.runDisp("scale 1.25") }
                             PadBtn { label: "1.5×"; Layout.fillWidth: true; implicitHeight: 34; active: win.dpScale === "1.5"; onClicked: win.runDisp("scale 1.5") }
+                            PadBtn { label: "1.75×"; Layout.fillWidth: true; implicitHeight: 34; active: win.dpScale === "1.75"; onClicked: win.runDisp("scale 1.75") }
                             PadBtn { label: "2×"; Layout.fillWidth: true; implicitHeight: 34; active: win.dpScale === "2"; onClicked: win.runDisp("scale 2") }
+                        }
+                        Text {
+                            text: "Cambia la escala desde aquí (reinicia el escritorio DeX con el nuevo DPI)."
+                            color: "#94a3b8"
+                            font.pixelSize: 10
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
                         }
                         RowLayout {
                             Layout.fillWidth: true
@@ -408,6 +416,14 @@ Controls.ApplicationWindow {
                             verticalAlignment: TextInput.AlignVCenter
                             clip: true
                             property string prevText: ""
+                            property bool ignoreChange: false
+
+                            function clearSilent() {
+                                ignoreChange = true;
+                                prevText = "";
+                                text = "";
+                                ignoreChange = false;
+                            }
 
                             Text {
                                 anchors.fill: parent
@@ -418,26 +434,41 @@ Controls.ApplicationWindow {
                                 visible: kbdInput.text.length === 0
                             }
 
-                            onTextChanged: {
-                                if (text.length > prevText.length && text.indexOf(prevText) === 0) {
-                                    win.sendPad("T " + text.substring(prevText.length));
-                                } else if (text.length < prevText.length) {
-                                    var del = prevText.length - text.length;
-                                    for (var i = 0; i < del; i++) win.sendPad("K 14");
+                            Keys.onPressed: (ev) => {
+                                if (ev.key === Qt.Key_Backspace && text.length === 0) {
+                                    win.sendPad("K 14");
+                                    ev.accepted = true;
                                 }
-                                prevText = text;
+                            }
+
+                            onTextChanged: {
+                                if (ignoreChange) return;
+                                var cur = text;
+                                var old = prevText;
+                                if (cur === old) return;
+                                // Compute longest common prefix so autocorrect / IME edits also sync cleanly
+                                var pref = 0;
+                                var minLen = Math.min(cur.length, old.length);
+                                while (pref < minLen && cur.charAt(pref) === old.charAt(pref)) pref++;
+                                var delCount = old.length - pref;
+                                for (var i = 0; i < delCount; i++) win.sendPad("K 14");
+                                var added = cur.substring(pref);
+                                if (added.length > 0) win.sendPad("T " + added);
+                                prevText = cur;
+                                if (cur.length > 48 && cur.charAt(cur.length - 1) === " ") {
+                                    clearSilent();
+                                }
                             }
                             onAccepted: {
                                 win.sendPad("K 28");
-                                prevText = "";
-                                text = "";
+                                clearSilent();
                             }
                         }
                     }
                     PadBtn { label: "⌫"; implicitWidth: 42; implicitHeight: 38; onClicked: win.sendPad("K 14") }
                     PadBtn {
                         label: "↵"; implicitWidth: 42; implicitHeight: 38
-                        onClicked: { win.sendPad("K 28"); kbdInput.prevText = ""; kbdInput.text = ""; }
+                        onClicked: { win.sendPad("K 28"); kbdInput.clearSilent(); }
                     }
                 }
             }

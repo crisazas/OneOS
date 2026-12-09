@@ -33,11 +33,13 @@ stop_existing() {
   fi
   pkill -TERM -f 'kwin_wayland.*--socket wayland-dex' 2>/dev/null || true
   pkill -TERM -f 'plasmashell -p org\.kde\.plasma\.desktop' 2>/dev/null || true
+  pkill -TERM -f 'oneos-dex-kbd' 2>/dev/null || true
   pkill -TERM -f 'plasma_waitforname org\.kde\.KSplash' 2>/dev/null || true
   sleep 0.3
   pkill -KILL -f 'kwin_wayland.*--socket wayland-dex' 2>/dev/null || true
   pkill -KILL -f 'plasmashell -p org\.kde\.plasma\.desktop' 2>/dev/null || true
-  rm -f "$XDG_RUNTIME_DIR/wayland-dex" "$XDG_RUNTIME_DIR/wayland-dex.lock"
+  pkill -KILL -f 'oneos-dex-kbd' 2>/dev/null || true
+  rm -f "$XDG_RUNTIME_DIR/wayland-dex" "$XDG_RUNTIME_DIR/wayland-dex.lock" "$XDG_RUNTIME_DIR/oneos-dex-kbd.sock"
 }
 
 if [ "${1:-start}" = "stop" ]; then
@@ -75,18 +77,56 @@ case "$DP_SCALE" in
   ''|*[!0-9.]*)
     PMAX=$DP_W
     [ "$DP_H" -gt "$PMAX" ] && PMAX=$DP_H
-    if [ "$PMAX" -ge 3200 ]; then DP_SCALE=2
-    elif [ "$PMAX" -ge 2200 ]; then DP_SCALE=1.75
-    elif [ "$PMAX" -ge 1600 ]; then DP_SCALE=1.5
-    else DP_SCALE=1.25
+    if [ "$PMAX" -ge 3200 ]; then DP_SCALE=1.75
+    elif [ "$PMAX" -ge 1600 ]; then DP_SCALE=1.25
+    else DP_SCALE=1
     fi
     printf '%s\n' "$DP_SCALE" > /tmp/oneos-dp-scale 2>/dev/null || true
     ;;
 esac
 
-# Compute integer cursor size (24 * scale) and KWin titlebar DPI (96 * scale)
+# Compute integer cursor size (24 * scale) and native Qt/KWin font DPI (96 * scale).
+# NOTE: KWin's nested Wayland backend locks WL-0 to Scale 1, so we NEVER set QT_SCALE_FACTOR
+# or PLASMA_USE_QT_SCALING (which desync Qt coordinates from KWin WL-0 and misalign popups/panels!).
+# Instead, native QT_FONT_DPI scales all Plasma/Kirigami/QtQuick/QtWidgets/Breeze UI crisply with
+# 100% pixel-exact Wayland alignment.
 CURSOR_PX=$(awk -v s="$DP_SCALE" 'BEGIN { v=int(24*s + 0.5); if (v<24) v=24; if (v>64) v=64; print v }')
-FONT_DPI=$(awk -v s="$DP_SCALE" 'BEGIN { v=int(96*s + 0.5); if (v<96) v=96; if (v>288) v=288; print v }')
+FONT_DPI=$(awk -v s="$DP_SCALE" 'BEGIN { v=int(96*s + 0.5); if (v<96) v=96; if (v>240) v=240; print v }')
+
+# Isolate Plasma Desktop's taskbar panel ID (Panel 20) from Plasma Mobile's 18px navigation bar
+# (Panel 2 in shared ~/.config/plasmashellrc) so Mobile NEVER crushes Desktop's taskbar to 18px!
+python3 - <<'PY' >/dev/null 2>&1 || true
+import os, re
+cfg = os.path.expanduser("~/.config")
+applets = os.path.join(cfg, "plasma-org.kde.plasma.desktop-appletsrc")
+if os.path.isfile(applets):
+    txt = open(applets, errors="ignore").read()
+    if "[Containments][2]" in txt and "[Containments][20]" not in txt:
+        txt = re.sub(r"\[Containments\]\[2\](?=\]|$)", "[Containments][20]", txt, flags=re.M)
+        txt = txt.replace("[Containments][2][", "[Containments][20][")
+        open(applets, "w").write(txt)
+psrc = os.path.join(cfg, "plasmashellrc")
+lines = open(psrc, errors="ignore").read().splitlines() if os.path.isfile(psrc) else []
+# Ensure Panel 20 has standard desktop thickness (44 logical units, scaled cleanly by QT_FONT_DPI)
+out = []
+skip = False
+for ln in lines:
+    if ln.startswith("["):
+        skip = ln.startswith("[PlasmaViews][Panel 20]")
+    if not skip:
+        out.append(ln)
+out.extend([
+    "",
+    "[PlasmaViews][Panel 20]",
+    "floating=0",
+    "shell=org.kde.plasma.desktop",
+    "",
+    "[PlasmaViews][Panel 20][Defaults]",
+    "thickness=44",
+    "",
+])
+open(psrc, "w").write("\n".join(out).lstrip("\n"))
+PY
 
 # Chromium/Electron DeX-only scale wrapper (does NOT affect Chromium on phone screen DSI-1!)
 mkdir -p /tmp/oneos-dex-bin
@@ -124,11 +164,11 @@ export QT_QUICK_CONTROLS_STYLE=org.kde.breeze
 export QT_QUICK_CONTROLS_MOBILE=0
 
 # Crisp HiDPI scaling inside nested Wayland (KWin's Wayland backend locks WL-0 to Scale 1):
-# PLASMA_USE_QT_SCALING=1 makes plasmashell panels/Kickoff/widgets honor QT_SCALE_FACTOR too!
-export PLASMA_USE_QT_SCALING=1
-export QT_SCALE_FACTOR="$DP_SCALE"
-export QT_ENABLE_HIGHDPI_SCALING=1
-export QT_AUTO_SCREEN_SCALE_FACTOR=0
+# Use pure native QT_FONT_DPI (NEVER QT_SCALE_FACTOR / PLASMA_USE_QT_SCALING, which desync
+# Qt coordinates from KWin WL-0 and misalign menus/popups/panels!).
+unset PLASMA_USE_QT_SCALING QT_SCALE_FACTOR QT_ENABLE_HIGHDPI_SCALING QT_AUTO_SCREEN_SCALE_FACTOR
+export QT_FONT_DPI="$FONT_DPI"
+export XKB_DEFAULT_LAYOUT="${XKB_DEFAULT_LAYOUT:-es}"
 export GDK_DPI_SCALE="$DP_SCALE"
 export XCURSOR_SIZE="$CURSOR_PX"
 export ONEOS_DEX_SCALE="$DP_SCALE"
@@ -168,22 +208,22 @@ exec dbus-run-session -- /bin/sh -c '
   PIDFILE="'"$PIDFILE"'"
 
   cleanup() {
-    kill $PLASMA_LOOP_PID $KDED_PID $KGA_PID $KAM_PID $KWIN_PID 2>/dev/null || true
+    kill $KBD_PID $PLASMA_LOOP_PID $KDED_PID $KGA_PID $KAM_PID $KWIN_PID 2>/dev/null || true
     pkill -TERM -f "plasmashell -p org\.kde\.plasma\.desktop" 2>/dev/null || true
-    rm -f "$XDG_RUNTIME_DIR/wayland-dex" "$XDG_RUNTIME_DIR/wayland-dex.lock" "$PIDFILE"
+    rm -f "$XDG_RUNTIME_DIR/wayland-dex" "$XDG_RUNTIME_DIR/wayland-dex.lock" "$XDG_RUNTIME_DIR/oneos-dex-kbd.sock" "$PIDFILE"
     exit 0
   }
   trap cleanup TERM INT HUP EXIT
 
-  rm -f "$XDG_RUNTIME_DIR/wayland-dex" "$XDG_RUNTIME_DIR/wayland-dex.lock"
+  rm -f "$XDG_RUNTIME_DIR/wayland-dex" "$XDG_RUNTIME_DIR/wayland-dex.lock" "$XDG_RUNTIME_DIR/oneos-dex-kbd.sock"
 
   # Nested KWin Wayland compositor on DP-1:
-  # - Unset QT_SCALE_FACTOR/PLASMA_USE_QT_SCALING so nested KWin coordinates stay exact 1:1 on DP-1
-  # - Set QT_FONT_DPI so Breeze window titlebars/buttons scale crisply to match DP_SCALE
-  # - Set TU_DEBUG=noubwc so nested Zink DMABUF imports NEVER fail with VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT
+  # - Pure QT_FONT_DPI scaling (zero QT_SCALE_FACTOR coordinate mismatch!)
+  # - TU_DEBUG=noubwc so nested Zink DMABUF imports NEVER fail with VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT
   env -u QSG_RHI_BACKEND -u QT_SCALE_FACTOR -u PLASMA_USE_QT_SCALING -u LD_PRELOAD \
     WAYLAND_DISPLAY="$OUTER_WD" \
     QT_FONT_DPI="$FONT_DPI" \
+    XKB_DEFAULT_LAYOUT="$XKB_DEFAULT_LAYOUT" \
     TU_DEBUG=noubwc \
     kwin_wayland --desktopfile oneos-dex --wayland-display "$OUTER_WD" --socket wayland-dex \
     --xwayland --width "$DP_W" --height "$DP_H" --no-lockscreen \
@@ -204,7 +244,14 @@ exec dbus-run-session -- /bin/sh -c '
   fi
 
   command -v dbus-update-activation-environment >/dev/null 2>&1 && \
-    dbus-update-activation-environment PATH TMPDIR WAYLAND_DISPLAY DBUS_SYSTEM_BUS_ADDRESS QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_MENU_PREFIX KDE_FULL_SESSION KDE_SESSION_VERSION KDE_APPLICATIONS_AS_SCOPE KWIN_WAYLAND_NO_PERMISSION_CHECKS QML_XHR_ALLOW_FILE_READ PLASMA_PLATFORM PLASMA_DEFAULT_SHELL QT_QUICK_CONTROLS_MOBILE QT_QUICK_CONTROLS_STYLE QT_QPA_PLATFORMTHEME PLASMA_USE_QT_SCALING QT_SCALE_FACTOR QT_ENABLE_HIGHDPI_SCALING QT_AUTO_SCREEN_SCALE_FACTOR GDK_DPI_SCALE XCURSOR_SIZE ONEOS_DEX_SCALE QSG_RHI_BACKEND XDG_DATA_DIRS XDG_CONFIG_DIRS VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER MOZ_ENABLE_WAYLAND MOZ_USE_XINPUT2 MOZ_DISABLE_RDD_SANDBOX QTWEBENGINE_DISABLE_SANDBOX ELECTRON_DISABLE_SANDBOX ${VPU_SHIM:+LD_PRELOAD} 2>/dev/null || true
+    dbus-update-activation-environment PATH TMPDIR WAYLAND_DISPLAY DBUS_SYSTEM_BUS_ADDRESS QT_QPA_PLATFORM XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_MENU_PREFIX KDE_FULL_SESSION KDE_SESSION_VERSION KDE_APPLICATIONS_AS_SCOPE KWIN_WAYLAND_NO_PERMISSION_CHECKS QML_XHR_ALLOW_FILE_READ PLASMA_PLATFORM PLASMA_DEFAULT_SHELL QT_QUICK_CONTROLS_MOBILE QT_QUICK_CONTROLS_STYLE QT_QPA_PLATFORMTHEME QT_FONT_DPI XKB_DEFAULT_LAYOUT GDK_DPI_SCALE XCURSOR_SIZE ONEOS_DEX_SCALE QSG_RHI_BACKEND XDG_DATA_DIRS XDG_CONFIG_DIRS VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER MOZ_ENABLE_WAYLAND MOZ_USE_XINPUT2 MOZ_DISABLE_RDD_SANDBOX QTWEBENGINE_DISABLE_SANDBOX ELECTRON_DISABLE_SANDBOX ${VPU_SHIM:+LD_PRELOAD} 2>/dev/null || true
+
+  # Isolated EIS remote keyboard bridge for Touchpad DeX -> wayland-dex (zero focus theft / feedback loop!)
+  KBD_PID=""
+  if [ -x /usr/local/bin/oneos-dex-kbd ]; then
+    env -u LD_PRELOAD /usr/local/bin/oneos-dex-kbd > /tmp/oneos-dex-kbd.log 2>&1 &
+    KBD_PID=$!
+  fi
 
   # Lightweight desktop support daemons inside isolated D-Bus
   kded6 > /tmp/oneos-dex-kded.log 2>&1 &

@@ -2074,41 +2074,6 @@ static void uinput_emit(uint16_t type, uint16_t code, int32_t val) {
     (void)write(g_uinput_fd, &ev, sizeof(ev));
 }
 
-static void uinput_tap_key(uint16_t code, bool shift) {
-    if (shift) { uinput_emit(EV_KEY, KEY_LEFTSHIFT, 1); uinput_emit(EV_SYN, SYN_REPORT, 0); }
-    uinput_emit(EV_KEY, code, 1); uinput_emit(EV_SYN, SYN_REPORT, 0);
-    usleep(6000);
-    uinput_emit(EV_KEY, code, 0); uinput_emit(EV_SYN, SYN_REPORT, 0);
-    if (shift) { uinput_emit(EV_KEY, KEY_LEFTSHIFT, 0); uinput_emit(EV_SYN, SYN_REPORT, 0); }
-}
-
-static void uinput_type_char(unsigned char ch) {
-    static const struct { unsigned char ch; uint16_t code; bool sh; } map[] = {
-        {'a',KEY_A,0},{'b',KEY_B,0},{'c',KEY_C,0},{'d',KEY_D,0},{'e',KEY_E,0},{'f',KEY_F,0},
-        {'g',KEY_G,0},{'h',KEY_H,0},{'i',KEY_I,0},{'j',KEY_J,0},{'k',KEY_K,0},{'l',KEY_L,0},
-        {'m',KEY_M,0},{'n',KEY_N,0},{'o',KEY_O,0},{'p',KEY_P,0},{'q',KEY_Q,0},{'r',KEY_R,0},
-        {'s',KEY_S,0},{'t',KEY_T,0},{'u',KEY_U,0},{'v',KEY_V,0},{'w',KEY_W,0},{'x',KEY_X,0},
-        {'y',KEY_Y,0},{'z',KEY_Z,0},
-        {'0',KEY_0,0},{'1',KEY_1,0},{'2',KEY_2,0},{'3',KEY_3,0},{'4',KEY_4,0},
-        {'5',KEY_5,0},{'6',KEY_6,0},{'7',KEY_7,0},{'8',KEY_8,0},{'9',KEY_9,0},
-        {' ',KEY_SPACE,0},{'\n',KEY_ENTER,0},{'\t',KEY_TAB,0},
-        {'.',KEY_DOT,0},{',',KEY_COMMA,0},{'-',KEY_MINUS,0},{'=',KEY_EQUAL,0},
-        {'/',KEY_SLASH,0},{';',KEY_SEMICOLON,0},{'\'',KEY_APOSTROPHE,0},
-        {'[',KEY_LEFTBRACE,0},{']',KEY_RIGHTBRACE,0},{'\\',KEY_BACKSLASH,0},
-        {'!',KEY_1,1},{'@',KEY_2,1},{'#',KEY_3,1},{'$',KEY_4,1},{'%',KEY_5,1},
-        {'&',KEY_7,1},{'*',KEY_8,1},{'(',KEY_9,1},{')',KEY_0,1},
-        {'_',KEY_MINUS,1},{'+',KEY_EQUAL,1},{':',KEY_SEMICOLON,1},{'"',KEY_APOSTROPHE,1},
-        {'?',KEY_SLASH,1},{'<',KEY_COMMA,1},{'>',KEY_DOT,1}
-    };
-    if (ch >= 'A' && ch <= 'Z') {
-        unsigned char lo = (unsigned char)(ch - 'A' + 'a');
-        for (size_t i = 0; i < sizeof(map)/sizeof(map[0]); i++)
-            if (map[i].ch == lo) { uinput_tap_key(map[i].code, true); return; }
-    }
-    for (size_t i = 0; i < sizeof(map)/sizeof(map[0]); i++)
-        if (map[i].ch == ch) { uinput_tap_key(map[i].code, map[i].sh); return; }
-}
-
 static int read_dp_side_dir(void) {
     char b[8] = "";
     int fd = open("/tmp/oneos-dp-side", O_RDONLY | O_CLOEXEC);
@@ -2155,6 +2120,26 @@ static void uinput_jump_external(int dir) {
         uinput_emit(EV_SYN, SYN_REPORT, 0);
         usleep(3000);
     }
+}
+
+static bool dex_kbd_forward(const char *cmd) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 250000 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof(sa.sun_path), "/run/user/12000/oneos-dex-kbd.sock");
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        close(fd);
+        return false;
+    }
+    char line[2100];
+    int n = snprintf(line, sizeof(line), "%s\n", cmd);
+    bool ok = (n > 0 && write(fd, line, (size_t)n) == n);
+    close(fd);
+    return ok;
 }
 
 static void uinput_handle_cmd(const char *s) {
@@ -2205,13 +2190,11 @@ static void uinput_handle_cmd(const char *s) {
     } else if (strncmp(s, "SENS", 4) == 0) {
         double v = 2.3;
         if (sscanf(s + 4, "%lf", &v) == 1 && v >= 0.5 && v <= 6.0) g_dex_sens = v;
-    } else if (s[0] == 'K') {
-        int code = 0;
-        if (sscanf(s + 1, "%d", &code) == 1 && code >= 1 && code <= 127)
-            uinput_tap_key((uint16_t)code, false);
-    } else if (s[0] == 'T' && s[1] == ' ') {
-        for (const unsigned char *p = (const unsigned char *)(s + 2); *p; p++)
-            uinput_type_char(*p);
+    } else if (s[0] == 'K' || (s[0] == 'T' && s[1] == ' ')) {
+        // Always route DeX keyboard input directly to nested wayland-dex via EIS (oneos-dex-kbd).
+        // Never inject into outer /dev/uinput while Touchpad DeX holds focus on DSI-1, which
+        // would echo back into Touchpad DeX's own TextInput in an infinite feedback loop.
+        (void)dex_kbd_forward(s);
     }
 }
 
