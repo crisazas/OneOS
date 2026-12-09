@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Builds the pinned Phase 3 Windows 11 ARM64 Adreno 830 WDDM 2.0 3D GPU +
-# Hardware VPU (MediaCodec) guest driver stack 100% from source:
+# Hardware VPU (MediaCodec) guest driver stack 100% from source (4-way parallel):
 #   - virtio_wddm_rs.sys  (Droid-VM/virtio-drivers-windows-rs wip/winvpu)
 #   - virtio_media.sys    (Droid-VM/virtio-drivers-windows-rs wip/winvpu)
 #   - vulkan_freedreno.dll + freedreno_icd.aarch64.json (Droid-VM/mesa wip/winvpu Turnip vdrm)
 #   - dx11um_virtio.dll   (Droid-VM/virtio-d3d11 wip/winvpu + DXVK + D3D11 Video VPU)
-#   - dx12um_virtio.dll   (Droid-VM/virtio-d3d12 wingpu + vkd3d-proton)
+#   - dx12um_virtio.dll   (Droid-VM/virtio-d3d12 wingpu + Droid-VM/vkd3d-proton wingpu)
 #   - mft_{h264_decoder,h264_encoder,hevc_encoder}_{arm64,x86}.dll (Media Foundation VPU MFTs)
 name: Build OneOS Windows ARM64 GPU and VPU Drivers
 
@@ -25,6 +25,51 @@ env:
   PFX_PW: "oneos-win"
 
 jobs:
+  export-wdk-headers:
+    name: Export WDK UMDDI Headers (20s)
+    runs-on: windows-2022
+    steps:
+      - name: Export WDK UMDDI headers for Linux cross-builds
+        shell: pwsh
+        run: |
+          $sdkRoot = "C:/Program Files (x86)/Windows Kits/10"
+          $incDir = Get-ChildItem "$sdkRoot/Include" -Directory | Where-Object { $_.Name -match '^10\.0\.' -and (Test-Path "$($_.FullName)/km/wdm.h") } | Sort-Object Name -Desc | Select-Object -First 1
+          New-Item -ItemType Directory -Force wdk-umddi-headers | Out-Null
+          $wanted = @(
+            'd3d10TokenizedProgramFormat.hpp',
+            'd3d10umddi.h',
+            'd3d11TokenizedProgramFormat.hpp',
+            'd3d12TokenizedProgramFormat.hpp',
+            'd3d12umddi.h',
+            'd3dkmddi.h',
+            'd3dkmdt.h',
+            'd3dkmthk.h',
+            'd3dukmdt.h',
+            'd3dumddi.h',
+            'dxgiddi.h',
+            'dxgiformat.h',
+            'dxgitype.h',
+            'dxmini.h',
+            'wmidata.h'
+          )
+          foreach ($w in $wanted) {
+            $hit = Get-ChildItem "$($incDir.FullName)" -Recurse -File -Filter $w -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($hit) {
+              Copy-Item $hit.FullName (Join-Path "wdk-umddi-headers" $w) -Force
+              if ($w -eq 'd3d12TokenizedProgramFormat.hpp') {
+                Copy-Item $hit.FullName "wdk-umddi-headers/d3d12tokenizedprogramformat.hpp" -Force
+              }
+            }
+          }
+          Get-ChildItem wdk-umddi-headers
+
+      - name: Upload WDK UMDDI headers artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wdk-umddi-headers
+          path: wdk-umddi-headers/**
+          if-no-files-found: error
+
   build-kmd-arm64:
     name: Build ARM64 Kernel Drivers (virtio_wddm_rs.sys + virtio_media.sys)
     runs-on: windows-2022
@@ -63,8 +108,6 @@ jobs:
           rustup toolchain install nightly --profile minimal --component rust-src,llvm-tools-preview
           rustup target add aarch64-pc-windows-msvc --toolchain nightly
           rustup default nightly
-          rustc --version
-          cargo --version
 
       - name: Configure Windows Kits / WDK environment (native Windows)
         id: wdk
@@ -89,7 +132,6 @@ jobs:
           "sdk_root=$sdkRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "sdk_ver=$sdkVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
-          # Patch util/ewdk/src/lib.rs to read env vars directly on native Windows (no bash or Linux VFS overlay)
           @"
           #![allow(unused_imports, dead_code)]
           use std::env;
@@ -179,49 +221,6 @@ jobs:
           }
           "@ | Set-Content -Path "util/ewdk/src/lib.rs" -Encoding utf8
 
-      - name: Export WDK UMDDI headers for Linux cross-builds
-        shell: pwsh
-        run: |
-          $sdkRoot = "C:/Program Files (x86)/Windows Kits/10"
-          $incDir = Get-ChildItem "$sdkRoot/Include" -Directory | Where-Object { $_.Name -match '^10\.0\.' -and (Test-Path "$($_.FullName)/km/wdm.h") } | Sort-Object Name -Desc | Select-Object -First 1
-          New-Item -ItemType Directory -Force wdk-umddi-headers | Out-Null
-          $wanted = @(
-            'd3d10TokenizedProgramFormat.hpp',
-            'd3d10umddi.h',
-            'd3d11TokenizedProgramFormat.hpp',
-            'd3d12TokenizedProgramFormat.hpp',
-            'd3d12umddi.h',
-            'd3dkmddi.h',
-            'd3dkmdt.h',
-            'd3dkmthk.h',
-            'd3dukmdt.h',
-            'd3dumddi.h',
-            'dxgiddi.h',
-            'dxgiformat.h',
-            'dxgitype.h',
-            'dxmini.h',
-            'wmidata.h'
-          )
-          foreach ($w in $wanted) {
-            $hit = Get-ChildItem "$($incDir.FullName)" -Recurse -File -Filter $w -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($hit) {
-              Copy-Item $hit.FullName (Join-Path "wdk-umddi-headers" $w) -Force
-              if ($w -eq 'd3d12TokenizedProgramFormat.hpp') {
-                Copy-Item $hit.FullName "wdk-umddi-headers/d3d12tokenizedprogramformat.hpp" -Force
-              }
-            } else {
-              Write-Host "::warning::Header not found in WDK: $w"
-            }
-          }
-          Get-ChildItem wdk-umddi-headers
-
-      - name: Upload WDK UMDDI headers artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: wdk-umddi-headers
-          path: wdk-umddi-headers/**
-          if-no-files-found: error
-
       - name: Build virtio_media.sys (ARM64 KMDF)
         shell: pwsh
         working-directory: wddm-src
@@ -282,7 +281,7 @@ jobs:
   build-mesa-turnip-arm64:
     name: Build ARM64 Turnip Vulkan ICD (vulkan_freedreno.dll)
     runs-on: ubuntu-latest
-    needs: [build-kmd-arm64]
+    needs: [export-wdk-headers]
     steps:
       - name: Checkout OneOS (windows branch)
         uses: actions/checkout@v4
@@ -302,7 +301,6 @@ jobs:
           curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VERSION}/llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-20.04-x86_64.tar.xz" \
             | sudo tar -xJ -C /opt
           sudo mv "/opt/llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-20.04-x86_64" /opt/llvm-mingw
-          /opt/llvm-mingw/bin/aarch64-w64-mingw32-clang --version
 
       - name: Checkout pinned Droid-VM/mesa and WDDM UAPI headers
         run: |
@@ -314,7 +312,6 @@ jobs:
           git -C d3d11-hdrs checkout --detach "${VIRTIO_D3D11_COMMIT}"
           cp -f d3d11-hdrs/include/*.h wddm-inc/
           cp -f d3d11-hdrs/include/winddk/*.h wddm-inc/
-          ls -la wddm-inc/
 
       - name: Cross-compile vulkan_freedreno.dll (Turnip over vdrm WDDM)
         run: |
@@ -384,10 +381,10 @@ jobs:
           path: out-mesa/**
           if-no-files-found: error
 
-  build-umd-and-mft:
-    name: Build ARM64 D3D11 + D3D12 UMDs and Hardware VPU MFTs
+  build-d3d11-mft:
+    name: Build ARM64 D3D11 UMD + Hardware VPU MFTs
     runs-on: ubuntu-latest
-    needs: [build-kmd-arm64]
+    needs: [export-wdk-headers]
     steps:
       - name: Checkout OneOS (windows branch)
         uses: actions/checkout@v4
@@ -401,20 +398,88 @@ jobs:
       - name: Install build dependencies and llvm-mingw
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            meson ninja-build glslang-tools mingw-w64-tools python3 \
-            make git curl xz-utils gcc
+          sudo apt-get install -y --no-install-recommends glslang-tools python3 make git curl xz-utils
           curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VERSION}/llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-20.04-x86_64.tar.xz" \
             | sudo tar -xJ -C /opt
           sudo mv "/opt/llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-20.04-x86_64" /opt/llvm-mingw
-          /opt/llvm-mingw/bin/aarch64-w64-mingw32-clang --version
 
-      - name: Checkout pinned virtio-d3d11, virtio-d3d12, vkd3d-proton
+      - name: Checkout pinned virtio-d3d11
         run: |
           source windows/VERSIONS.env
           git clone --recurse-submodules --branch "${VIRTIO_D3D11_BRANCH}" "${VIRTIO_D3D11_URL}" virtio-d3d11
           git -C virtio-d3d11 checkout --detach "${VIRTIO_D3D11_COMMIT}"
           git -C virtio-d3d11 submodule update --init --recursive
+          cp -f wdk-umddi-headers/* virtio-d3d11/include/winddk/
+
+      - name: Build dx11um_virtio.dll (D3D11 + D3D11 Video VPU)
+        run: |
+          export PATH="/opt/llvm-mingw/bin:${PATH}"
+          make -C virtio-d3d11 PREFIX=aarch64-w64-mingw32 -j"$(nproc)"
+          mkdir -p out-d3d11
+          cp -f virtio-d3d11/build/dist/dx11um_virtio.dll out-d3d11/
+          ls -lh out-d3d11/dx11um_virtio.dll
+
+      - name: Build Media Foundation Hardware VPU MFTs (ARM64 + x86 WOW64)
+        run: |
+          export PATH="/opt/llvm-mingw/bin:${PATH}"
+          MFT_CFLAGS="-O2 -std=c99 -Wall -Wextra -Wno-unused-parameter -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -fno-strict-aliasing -DVMEDIA_CLIENT_STATIC"
+          MFT_LIBS="-lmfplat -lmfuuid -lole32 -luuid -ladvapi32 -Wl,--no-insert-timestamp"
+          cd virtio-d3d11
+          for pair in "arm64:aarch64-w64-mingw32" "x86:i686-w64-mingw32"; do
+            arch="${pair%%:*}"
+            pfx="${pair#*:}"
+            "${pfx}-clang" -shared -o "../out-d3d11/mft_h264_decoder_${arch}.dll" \
+              ${MFT_CFLAGS} -DMFT_BUILD_MODE=decoder -I. -Imft \
+              mft/h264_bits.c mft/droidvm_mft_log.c mft/droidvm_mft_object.c \
+              mft/droidvm_mft_class.c mft/droidvm_mft_reg.c vmedia_client.c \
+              mft/mft_h264_decoder.def ${MFT_LIBS}
+            "${pfx}-clang" -shared -o "../out-d3d11/mft_h264_encoder_${arch}.dll" \
+              ${MFT_CFLAGS} -DMFT_BUILD_MODE=encoder -I. -Imft \
+              mft/droidvm_mft_log.c mft/droidvm_mft_encoder.c \
+              mft/droidvm_mft_class.c mft/droidvm_mft_reg.c vmedia_client.c \
+              mft/mft_h264_decoder.def ${MFT_LIBS}
+            "${pfx}-clang" -shared -o "../out-d3d11/mft_hevc_encoder_${arch}.dll" \
+              ${MFT_CFLAGS} -DMFT_BUILD_MODE=hevc_encoder -I. -Imft \
+              mft/droidvm_mft_log.c mft/droidvm_mft_encoder.c \
+              mft/droidvm_mft_class.c mft/droidvm_mft_reg.c vmedia_client.c \
+              mft/mft_h264_decoder.def ${MFT_LIBS}
+          done
+          ls -lh ../out-d3d11/
+
+      - name: Upload D3D11 + MFT artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: d3d11-and-mft
+          path: out-d3d11/**
+          if-no-files-found: error
+
+  build-d3d12:
+    name: Build ARM64 D3D12 UMD (vkd3d-proton + dx12um_virtio.dll)
+    runs-on: ubuntu-latest
+    needs: [export-wdk-headers]
+    steps:
+      - name: Checkout OneOS (windows branch)
+        uses: actions/checkout@v4
+
+      - name: Download WDK UMDDI headers
+        uses: actions/download-artifact@v4
+        with:
+          name: wdk-umddi-headers
+          path: wdk-umddi-headers
+
+      - name: Install build dependencies and llvm-mingw
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends meson ninja-build glslang-tools mingw-w64-tools python3 make git curl xz-utils
+          curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VERSION}/llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-20.04-x86_64.tar.xz" \
+            | sudo tar -xJ -C /opt
+          sudo mv "/opt/llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-20.04-x86_64" /opt/llvm-mingw
+
+      - name: Checkout pinned virtio-d3d12, vkd3d-proton wingpu, dxil-spirv, and d3d11 headers
+        run: |
+          source windows/VERSIONS.env
+          git clone --filter=blob:none --branch "${VIRTIO_D3D11_BRANCH}" "${VIRTIO_D3D11_URL}" virtio-d3d11
+          git -C virtio-d3d11 checkout --detach "${VIRTIO_D3D11_COMMIT}"
 
           git clone --branch "${VIRTIO_D3D12_BRANCH}" "${VIRTIO_D3D12_URL}" virtio-d3d12
           git -C virtio-d3d12 checkout --detach "${VIRTIO_D3D12_COMMIT}"
@@ -427,46 +492,27 @@ jobs:
           git -C vkd3d-proton/subprojects/dxil-spirv checkout --detach "${DXIL_SPIRV_COMMIT}"
           git -C vkd3d-proton/subprojects/dxil-spirv submodule update --init --recursive
 
+          # Compat fields for vkd3d-proton wingpu UMD stream-output remapper (Droid-VM local dxil-spirv patch)
+          python3 - <<'PY'
+          p_h = "vkd3d-proton/subprojects/dxil-spirv/dxil_spirv_c.h"
+          s = open(p_h).read()
+          old = "typedef struct dxil_spv_d3d_stream_output\n{\n\tconst char *semantic;\n\tunsigned semantic_index;\n} dxil_spv_d3d_stream_output;"
+          new = "typedef struct dxil_spv_d3d_stream_output\n{\n\tconst char *semantic;\n\tunsigned semantic_index;\n\tunsigned start_row;\n\tunsigned start_col;\n} dxil_spv_d3d_stream_output;"
+          assert old in s, "dxil_spv_d3d_stream_output pattern not found"
+          open(p_h, "w").write(s.replace(old, new, 1))
+
+          p_c = "vkd3d-proton/subprojects/dxil-spirv/dxil_spirv_c.cpp"
+          sc = open(p_c).read()
+          oldc = "dxil_spv_d3d_stream_output c_output = { d3d_output.semantic, d3d_output.semantic_index };"
+          newc = "dxil_spv_d3d_stream_output c_output = { d3d_output.semantic, d3d_output.semantic_index, 0, 0 };"
+          assert oldc in sc, "dxil_spirv_c.cpp c_output pattern not found"
+          open(p_c, "w").write(sc.replace(oldc, newc, 1))
+          PY
+
           cp -f wdk-umddi-headers/* virtio-d3d11/include/winddk/
           cp -f wdk-umddi-headers/d3d12umddi.h virtio-d3d12/include/winddk/
 
-      - name: Build dx11um_virtio.dll (D3D11 + D3D11 Video VPU)
-        run: |
-          export PATH="/opt/llvm-mingw/bin:${PATH}"
-          make -C virtio-d3d11 PREFIX=aarch64-w64-mingw32 -j"$(nproc)"
-          mkdir -p out-umd
-          cp -f virtio-d3d11/build/dist/dx11um_virtio.dll out-umd/
-          ls -lh out-umd/dx11um_virtio.dll
-
-      - name: Build Media Foundation Hardware VPU MFTs (ARM64 + x86 WOW64)
-        run: |
-          export PATH="/opt/llvm-mingw/bin:${PATH}"
-          mkdir -p out-umd
-          MFT_CFLAGS="-O2 -std=c99 -Wall -Wextra -Wno-unused-parameter -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -fno-strict-aliasing -DVMEDIA_CLIENT_STATIC"
-          MFT_LIBS="-lmfplat -lmfuuid -lole32 -luuid -ladvapi32 -Wl,--no-insert-timestamp"
-          cd virtio-d3d11
-          for pair in "arm64:aarch64-w64-mingw32" "x86:i686-w64-mingw32"; do
-            arch="${pair%%:*}"
-            pfx="${pair#*:}"
-            "${pfx}-clang" -shared -o "../out-umd/mft_h264_decoder_${arch}.dll" \
-              ${MFT_CFLAGS} -DMFT_BUILD_MODE=decoder -I. -Imft \
-              mft/h264_bits.c mft/droidvm_mft_log.c mft/droidvm_mft_object.c \
-              mft/droidvm_mft_class.c mft/droidvm_mft_reg.c vmedia_client.c \
-              mft/mft_h264_decoder.def ${MFT_LIBS}
-            "${pfx}-clang" -shared -o "../out-umd/mft_h264_encoder_${arch}.dll" \
-              ${MFT_CFLAGS} -DMFT_BUILD_MODE=encoder -I. -Imft \
-              mft/droidvm_mft_log.c mft/droidvm_mft_encoder.c \
-              mft/droidvm_mft_class.c mft/droidvm_mft_reg.c vmedia_client.c \
-              mft/mft_h264_decoder.def ${MFT_LIBS}
-            "${pfx}-clang" -shared -o "../out-umd/mft_hevc_encoder_${arch}.dll" \
-              ${MFT_CFLAGS} -DMFT_BUILD_MODE=hevc_encoder -I. -Imft \
-              mft/droidvm_mft_log.c mft/droidvm_mft_encoder.c \
-              mft/droidvm_mft_class.c mft/droidvm_mft_reg.c vmedia_client.c \
-              mft/mft_h264_decoder.def ${MFT_LIBS}
-          done
-          ls -lh ../out-umd/mft_*.dll
-
-      - name: Build vkd3d-proton static libs and dx12um_virtio.dll (D3D12)
+      - name: Build vkd3d-proton static libs and dx12um_virtio.dll
         run: |
           export PATH="/opt/llvm-mingw/bin:${PATH}"
           cat > aarch64-vkd3d.cross <<'EOF'
@@ -506,20 +552,22 @@ jobs:
             VKD3D_BUILD="$(pwd)/vkd3d-proton/build.umd-arm64" \
             D3D11_DIR="$(pwd)/virtio-d3d11" \
             -j"$(nproc)"
-          cp -f virtio-d3d12/build/dist/dx12um_virtio.dll out-umd/
-          ls -lh out-umd/dx12um_virtio.dll
 
-      - name: Upload UMD and MFT artifacts
+          mkdir -p out-d3d12
+          cp -f virtio-d3d12/build/dist/dx12um_virtio.dll out-d3d12/
+          ls -lh out-d3d12/dx12um_virtio.dll
+
+      - name: Upload D3D12 UMD artifact
         uses: actions/upload-artifact@v4
         with:
-          name: umd-and-mft
-          path: out-umd/**
+          name: d3d12-umd
+          path: out-d3d12/**
           if-no-files-found: error
 
   package-and-sign:
     name: Test-Sign and Package ARM64 GPU + VPU Drivers
     runs-on: windows-2022
-    needs: [build-kmd-arm64, build-mesa-turnip-arm64, build-umd-and-mft]
+    needs: [build-kmd-arm64, build-mesa-turnip-arm64, build-d3d11-mft, build-d3d12]
     steps:
       - name: Checkout OneOS (windows branch)
         uses: actions/checkout@v4
@@ -542,7 +590,6 @@ jobs:
 
           New-Item -ItemType Directory -Force out/drivers/virtio_wddm_rs, out/drivers/virtio_media | Out-Null
 
-          # Certificate
           $pfx = "out/OneOS_Win_GPU_Test.pfx"
           $pfxPw = if ($env:PFX_PW_SECRET) { $env:PFX_PW_SECRET } else { $env:PFX_PW }
           $pw = ConvertTo-SecureString "$pfxPw" -AsPlainText -Force
@@ -562,8 +609,8 @@ jobs:
           Copy-Item "staged/kmd-arm64/virtio_wddm_rs.sys" $gpuDir -Force
           Copy-Item "staged/mesa-turnip-arm64/vulkan_freedreno.dll" $gpuDir -Force
           Copy-Item "staged/mesa-turnip-arm64/freedreno_icd.aarch64.json" $gpuDir -Force
-          Copy-Item "staged/umd-and-mft/dx11um_virtio.dll" $gpuDir -Force
-          Copy-Item "staged/umd-and-mft/dx12um_virtio.dll" $gpuDir -Force
+          Copy-Item "staged/d3d11-and-mft/dx11um_virtio.dll" $gpuDir -Force
+          Copy-Item "staged/d3d12-umd/dx12um_virtio.dll" $gpuDir -Force
 
           $buildDate = [DateTime]::UtcNow.ToString('MM/dd/yyyy')
           @"
@@ -662,9 +709,8 @@ jobs:
           $mediaDir = "out/drivers/virtio_media"
           Copy-Item "staged/kmd-arm64/virtio_media.sys" $mediaDir -Force
           Copy-Item "staged/kmd-arm64/virtio_media.inf" $mediaDir -Force
-          Copy-Item "staged/umd-and-mft/mft_*.dll" $mediaDir -Force
+          Copy-Item "staged/d3d11-and-mft/mft_*.dll" $mediaDir -Force
 
-          # Sign binaries, generate catalogs, sign catalogs
           foreach ($dir in @($gpuDir, $mediaDir)) {
             Get-ChildItem "$dir\*" -Include *.sys,*.dll | ForEach-Object {
               & $signtool sign /fd SHA256 /f $pfx /p "$pfxPw" $_.FullName
@@ -675,7 +721,6 @@ jobs:
             }
           }
 
-          # One-click installer script for inside Windows 11 ARM64
           @"
           @echo off
           setlocal
