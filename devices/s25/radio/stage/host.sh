@@ -119,6 +119,16 @@ if { [ -f "$DIR/enable-cellular" ] || [ -f "$OUT/enable-cellular" ]; } && [ -x "
         cp "$TDB" "$OUT/telephony.db" && chmod 600 "$OUT/telephony.db"
         echo "radio host.sh: copied telephony.db for APN auto-seeding"
     fi
+    # Samsung RILD's LoadSimOperator() reads gsm.sim.operator.numeric during IMS PDN setup;
+    # if empty after a quick switch from One UI, pre-seed it from gsm.operator.numeric before oneos_ril starts.
+    cur_sim_op=$(getprop gsm.sim.operator.numeric 2>/dev/null | tr -d '\r\n' || true)
+    if [ -z "$cur_sim_op" ] || [ "$cur_sim_op" = "," ]; then
+        net_op=$(getprop gsm.operator.numeric 2>/dev/null | tr -d '\r\n' || true)
+        if [ -n "$net_op" ] && [ "$net_op" != "," ]; then
+            setprop gsm.sim.operator.numeric "$net_op" 2>/dev/null || true
+            echo "radio host.sh: pre-seeded gsm.sim.operator.numeric=$net_op"
+        fi
+    fi
     "$DIR/oneos_ril" --socket "$OUT/ril.sock" --pidfile "$OUT/ril.host.pid" </dev/null > "$OUT/ril-host.log" 2>&1 &
     RILPID=$!
     echo "$RILPID" > "$OUT/ril.host.pid"

@@ -24,7 +24,9 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/system_properties.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -52,6 +54,7 @@ struct RadioAbi {
     static constexpr const char *kModemRespDesc = "android.hardware.radio.modem.IRadioModemResponse";
     static constexpr const char *kModemIndDesc  = "android.hardware.radio.modem.IRadioModemIndication";
     static constexpr const char *kModemHash     = "8586a5528f0085c15cff4b6628f1b8153aca29ad";
+    static constexpr uint32_t kModemSetPower    = 16;
     static constexpr uint32_t kModemSetResp     = 17;
     static constexpr uint32_t kModemGetImei     = 18;
     static constexpr uint32_t kModemGetDevId    = 3;
@@ -1658,9 +1661,37 @@ static std::string handle_cmd(const std::string &line) {
         iss >> slot;
         if (iss >> apn) {}
         if (slot < 0 || slot >= kNumSlots) return "{\"ok\":false,\"error\":\"bad_slot\"}";
-        int32_t err = do_data_up(g_slots[slot], apn, "", "", true, 2, true);
+        // Try IPv6 first (3GPP IMS standard; avoids FailCause 51 ONLY_IPV6_ALLOWED on carriers like Telcel),
+        // falling back to IPV4V6 only if the carrier explicitly rejects IPv6-only while LTE is registered.
+        int32_t err = do_data_up(g_slots[slot], apn, "", "", true, 1, true);
+        if (err != 0 && err != -7 && err != -8 && err != 33) {
+            err = do_data_up(g_slots[slot], apn, "", "", true, 2, true);
+        }
         return std::string("{\"ok\":") + (err == 0 ? "true" : "false") +
                ",\"error\":" + std::to_string(err) + ",\"ims\":" + ims_to_json(g_slots[slot]) + "}";
+    }
+    if (cmd == "RADIO_CYCLE") {
+        int slot = 0;
+        iss >> slot;
+        if (slot < 0 || slot >= kNumSlots) return "{\"ok\":false,\"error\":\"bad_slot\"}";
+        SlotState &s = g_slots[slot];
+        if (!s.modem_svc) return "{\"ok\":false,\"error\":\"no_modem\"}";
+        auto send_power = [&](bool on) -> bool {
+            AParcel *in = nullptr, *out = nullptr;
+            if (AIBinder_prepareTransaction(s.modem_svc, &in) != STATUS_OK) return false;
+            AParcel_writeInt32(in, g_serial.fetch_add(1));
+            AParcel_writeBool(in, on);
+            AParcel_writeBool(in, false);
+            AParcel_writeBool(in, false);
+            binder_status_t st = AIBinder_transact(s.modem_svc, RadioAbi::kModemSetPower, &in, &out, FLAG_ONEWAY);
+            if (out) AParcel_delete(out);
+            return st == STATUS_OK;
+        };
+        logi("slot%d RADIO_CYCLE: setRadioPower(false) -> 1.5s -> setRadioPower(true)", slot + 1);
+        bool ok1 = send_power(false);
+        usleep(1500000);
+        bool ok2 = send_power(true);
+        return std::string("{\"ok\":") + ((ok1 && ok2) ? "true" : "false") + "}";
     }
     if (cmd == "IMS_STATUS") {
         int slot = 0;
@@ -1781,6 +1812,54 @@ int main(int argc, char **argv) {
 
     if (!init_binder_syms()) return 1;
     for (int i = 0; i < kNumSlots; i++) connect_slot(g_slots[i], i);
+
+    // Ensure Samsung RILD's LoadSimOperator() sees gsm.sim.operator.numeric even when Android
+    // Telephony isn't running (otherwise RILD logs "Failed to set IMSI from [gsm.sim.operator.numeric]"
+    // and rejects IMS PDN setup). Derive MCC+MNC from live SIM IMSIs when the property is blank.
+    if (!probe && !test_data && !test_down) {
+        char cur_prop[PROP_VALUE_MAX] = "";
+        __system_property_get("gsm.sim.operator.numeric", cur_prop);
+        bool blank = (cur_prop[0] == '\0' || strcmp(cur_prop, ",") == 0);
+        if (blank) {
+            for (int i = 0; i < kNumSlots; i++) refresh_slot(g_slots[i], 1200);
+            std::string m0, m1;
+            {
+                std::lock_guard<std::mutex> lk0(g_slots[0].mtx);
+                if (!g_slots[0].imsi.empty() && g_slots[0].imsi.size() >= 6) {
+                    // Use 6-digit op_numeric if it matches the IMSI prefix (e.g. Mexico 334020), else 5-digit MCC+MNC
+                    if (!g_slots[0].op_numeric.empty() && g_slots[0].imsi.rfind(g_slots[0].op_numeric, 0) == 0)
+                        m0 = g_slots[0].op_numeric;
+                    else
+                        m0 = g_slots[0].imsi.substr(0, 5);
+                } else {
+                    m0 = g_slots[0].op_numeric;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk1(g_slots[1].mtx);
+                if (!g_slots[1].imsi.empty() && g_slots[1].imsi.size() >= 6) {
+                    if (!g_slots[1].op_numeric.empty() && g_slots[1].imsi.rfind(g_slots[1].op_numeric, 0) == 0)
+                        m1 = g_slots[1].op_numeric;
+                    else
+                        m1 = g_slots[1].imsi.substr(0, 5);
+                } else {
+                    m1 = g_slots[1].op_numeric;
+                }
+            }
+            std::string val = m0 + "," + m1;
+            if (val != ",") {
+                pid_t p = fork();
+                if (p == 0) {
+                    execl("/system/bin/setprop", "setprop", "gsm.sim.operator.numeric", val.c_str(), (char *)nullptr);
+                    _exit(127);
+                } else if (p > 0) {
+                    int wst = 0;
+                    waitpid(p, &wst, 0);
+                    logi("populated empty gsm.sim.operator.numeric=%s for Samsung RILD", val.c_str());
+                }
+            }
+        }
+    }
 
     if (probe) {
         for (int i = 0; i < kNumSlots; i++) refresh_slot(g_slots[i], 1000);

@@ -854,6 +854,7 @@ class VolteDaemon:
         self.next_rereg = 0.0
         self.rereg_pending = 0
         self.force_pdn_reset = False
+        self.last_radio_cycle = 0.0
         self.last_auth_hdr = ""
         self.xfrm_entries = []  # (src, dst, spi, sel, dir) owned by this slot
 
@@ -1104,7 +1105,27 @@ class VolteDaemon:
             ims = st.get("ims", {})
         if not ims.get("active") or not ims.get("pcscf"):
             vlog(f"IMS PDN unavailable: {st}")
-            return False
+            # If an ISIM-capable SIM is stuck on 2G/3G (e.g. post-CSFB or EMM #10 T3402 backoff),
+            # cycle radio power once (5 min cooldown) so the baseband immediately reattaches to LTE/5G.
+            if ims.get("isim_aid") and (time.monotonic() - self.last_radio_cycle) > 300.0:
+                rst = self.ril_cmd(f"STATUS {self.slot}", timeout=4.0)
+                sinfo = None
+                for entry in rst.get("slots", []):
+                    if entry.get("slot") == self.slot:
+                        sinfo = entry
+                        break
+                if sinfo and (sinfo.get("data_reg") in (1, 5) or sinfo.get("voice_reg") in (1, 5)):
+                    drat = int(sinfo.get("data_rat") or 0)
+                    if drat < 14:
+                        self.last_radio_cycle = time.monotonic()
+                        vlog(f"slot{self.slot+1} stuck on non-LTE RAT={drat} (IMS needs LTE/5G); cycling radio power...")
+                        self.ril_cmd(f"RADIO_CYCLE {self.slot}", timeout=6.0)
+                        time.sleep(6.0)
+                        vlog("retrying IMS PDN after radio cycle...")
+                        st = self.ril_cmd(f"IMS_UP {self.slot}", timeout=12.0)
+                        ims = st.get("ims", {})
+            if not ims.get("active") or not ims.get("pcscf"):
+                return False
         if not self._setup_ims_net(ims):
             vlog("failed to configure IMS IPv6 interface")
             return False
@@ -1146,7 +1167,7 @@ class VolteDaemon:
         if "401" not in first1:
             vlog(f"REGISTER #1 unexpected: {first1 or 'timeout'}")
             self._close_sip_sockets()
-            if not first1:
+            if not first1 or "500" in first1 or "503" in first1 or "504" in first1:
                 self.force_pdn_reset = True
             return False
 
