@@ -108,7 +108,7 @@ if [ "\${SWITCH_MODE}" = "freeze" ]; then
     echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
 elif [ "\${SWITCH_MODE}" = "full" ]; then
     echo "==> [full] Stopping Android zygote/framework (keeping AAudio, Qualcomm MediaCodec HAL & active network alive)..."
-    for z in zygote zygote64 zygote_secondary; do
+    for z in zygote zygote64 zygote_secondary zygote_next; do
         if [ "\$(getprop init.svc.\$z 2>/dev/null)" = "running" ]; then
             setprop ctl.stop "\$z" 2>/dev/null || true
             STOPPED_ZYGOTES="\${STOPPED_ZYGOTES} \$z"
