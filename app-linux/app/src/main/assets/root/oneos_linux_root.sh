@@ -267,7 +267,7 @@ case "$cmd" in
 
         # Replace managed runtime subdirectories cleanly, preserving user.env and direct-rw
         for sub in session lib turnip vpu-ffmpeg libcamera groups mesa25 hybris; do
-            rm -rf "$LSTAGE/$sub"
+            rm -rf "${LSTAGE:?}/${sub:?}"
             if [ -d "$tmp/linux/$sub" ]; then
                 mv -f "$tmp/linux/$sub" "$LSTAGE/$sub"
             fi
