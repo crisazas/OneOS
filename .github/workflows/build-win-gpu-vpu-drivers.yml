@@ -511,6 +511,7 @@ jobs:
 
           cp -f wdk-umddi-headers/* virtio-d3d11/include/winddk/
           cp -f wdk-umddi-headers/d3d12umddi.h virtio-d3d12/include/winddk/
+          sed -i 's/^const /static const /' virtio-d3d12/include/winddk/d3d12umddi.h
 
       - name: Build vkd3d-proton static libs and dx12um_virtio.dll
         run: |
