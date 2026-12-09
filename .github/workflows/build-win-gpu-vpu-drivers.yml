@@ -344,6 +344,7 @@ jobs:
             --cross-file aarch64-mingw.cross \
             --buildtype=release \
             --force-fallback-for=zlib \
+            -Dzlib:default_library=static \
             -Dplatforms=windows \
             -Dgallium-drivers= \
             -Dvulkan-drivers=freedreno \
@@ -363,6 +364,11 @@ jobs:
           mkdir -p out-mesa
           cp -f mesa-build/src/freedreno/vulkan/libvulkan_freedreno.dll out-mesa/vulkan_freedreno.dll
           aarch64-w64-mingw32-strip --strip-unneeded out-mesa/vulkan_freedreno.dll
+          aarch64-w64-mingw32-objdump -p out-mesa/vulkan_freedreno.dll | grep "DLL Name:"
+          if aarch64-w64-mingw32-objdump -p out-mesa/vulkan_freedreno.dll | grep -qi "libz"; then
+            echo "ERROR: vulkan_freedreno.dll dynamically links libz!" >&2
+            exit 1
+          fi
           cat > out-mesa/freedreno_icd.aarch64.json <<'EOF'
           {
               "ICD": {
@@ -622,7 +628,7 @@ jobs:
           Class=Display
           ClassGUID={4d36e968-e325-11ce-bfc1-08002be10318}
           Provider=%ManufacturerName%
-          DriverVer=$buildDate, 20.15.00001.00001
+          DriverVer=$buildDate, 20.15.00001.00002
           CatalogFile=virtio_wddm_rs.cat
           PnpLockdown=1
 
