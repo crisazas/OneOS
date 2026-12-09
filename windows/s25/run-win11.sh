@@ -267,7 +267,7 @@ if [ "${ENABLE_GPU}" = "1" ]; then
     if [ "${GPU_GUEST_MB}" -gt 0 ] 2>/dev/null; then
         PREALLOC_ITEMS="\${PREALLOC_ITEMS},gpu-guest-mb=${GPU_GUEST_MB}"
     fi
-    GPU_ARGS="--gpu backend=virglrenderer,context-types=drm,egl=true,gles=true,external-blob=true,pci-bar-size=0x10000000,displays=[[mode=windowed[${WIDTH},${HEIGHT}],dpi=[160,160],refresh-rate=60]]"
+    GPU_ARGS="--gpu backend=virglrenderer,context-types=drm,egl=true,gles=true,external-blob=true,udmabuf=true,pci-bar-size=0x10000000,displays=[[mode=windowed[${WIDTH},${HEIGHT}],dpi=[160,160],refresh-rate=60]]"
     VNC_ARGS="--vnc-server host=127.0.0.1,port=${VNC_PORT},screen=simplefb --vnc-server host=127.0.0.1,port=\$(( ${VNC_PORT} + 1 )),screen=gpu-0"
     echo "==> Adreno 830 3D GPU enabled: virglrenderer drm2kgsl (drm-host=${DRM_HOST_MB} MiB, gpu-guest=${GPU_GUEST_MB} MiB)"
     echo "==> VNC screens: simplefb=127.0.0.1:${VNC_PORT}, gpu-0=127.0.0.1:\$(( ${VNC_PORT} + 1 ))"
