@@ -419,9 +419,13 @@ jobs:
           git clone --branch "${VIRTIO_D3D12_BRANCH}" "${VIRTIO_D3D12_URL}" virtio-d3d12
           git -C virtio-d3d12 checkout --detach "${VIRTIO_D3D12_COMMIT}"
 
-          git clone --recurse-submodules --branch "${VKD3D_WINGPU_BRANCH}" "${VKD3D_WINGPU_URL}" vkd3d-proton
+          git clone --branch "${VKD3D_WINGPU_BRANCH}" "${VKD3D_WINGPU_URL}" vkd3d-proton
           git -C vkd3d-proton checkout --detach "${VKD3D_WINGPU_COMMIT}"
-          git -C vkd3d-proton submodule update --init --recursive
+          git -C vkd3d-proton submodule update --init khronos/SPIRV-Headers khronos/Vulkan-Headers
+          rm -rf vkd3d-proton/subprojects/dxil-spirv
+          git clone "${DXIL_SPIRV_URL}" vkd3d-proton/subprojects/dxil-spirv
+          git -C vkd3d-proton/subprojects/dxil-spirv checkout --detach "${DXIL_SPIRV_COMMIT}"
+          git -C vkd3d-proton/subprojects/dxil-spirv submodule update --init --recursive
 
           cp -f wdk-umddi-headers/* virtio-d3d11/include/winddk/
           cp -f wdk-umddi-headers/d3d12umddi.h virtio-d3d12/include/winddk/
@@ -484,6 +488,7 @@ jobs:
             --cross-file aarch64-vkd3d.cross \
             --buildtype=release \
             --default-library=static \
+            -Denable_umd=true \
             -Denable_tests=false \
             -Denable_extras=false
           ninja -C vkd3d-proton/build.umd-arm64 -j"$(nproc)" \
