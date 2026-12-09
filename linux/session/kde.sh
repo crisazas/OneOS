@@ -113,6 +113,8 @@ ip.set(tp, "TapDragLock", "false")
 ip.set(tp, "LmrTapButtonMap", "false")
 ip.set(tp, "NaturalScroll", "true")
 ip.set(tp, "ScrollMethod", "TwoFinger")
+ip.set(tp, "DisableWhileTyping", "false")
+ip.set(tp, "ScrollFactor", "1.8")
 ip.set(tp, "PointerAcceleration", "0.45")
 with open(kci, "w") as f:
     ip.write(f, space_around_delimiters=False)
