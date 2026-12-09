@@ -98,13 +98,56 @@ jobs:
           ) | Set-Content -Path "ewdk.env" -Encoding ascii
           Get-Content ewdk.env
 
+      - name: Export WDK UMDDI headers for Linux cross-builds
+        shell: pwsh
+        run: |
+          $sdkRoot = "C:/Program Files (x86)/Windows Kits/10"
+          $incDir = Get-ChildItem "$sdkRoot/Include" -Directory | Where-Object { $_.Name -match '^10\.0\.' -and (Test-Path "$($_.FullName)/km/wdm.h") } | Sort-Object Name -Desc | Select-Object -First 1
+          New-Item -ItemType Directory -Force wdk-umddi-headers | Out-Null
+          $wanted = @(
+            'd3d10TokenizedProgramFormat.hpp',
+            'd3d10umddi.h',
+            'd3d11TokenizedProgramFormat.hpp',
+            'd3d12TokenizedProgramFormat.hpp',
+            'd3d12umddi.h',
+            'd3dkmddi.h',
+            'd3dkmdt.h',
+            'd3dkmthk.h',
+            'd3dukmdt.h',
+            'd3dumddi.h',
+            'dxgiddi.h',
+            'dxgiformat.h',
+            'dxgitype.h',
+            'dxmini.h',
+            'wmidata.h'
+          )
+          foreach ($w in $wanted) {
+            $hit = Get-ChildItem "$($incDir.FullName)" -Recurse -File -Filter $w -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($hit) {
+              Copy-Item $hit.FullName (Join-Path "wdk-umddi-headers" $w) -Force
+              if ($w -eq 'd3d12TokenizedProgramFormat.hpp') {
+                Copy-Item $hit.FullName "wdk-umddi-headers/d3d12tokenizedprogramformat.hpp" -Force
+              }
+            } else {
+              Write-Host "::warning::Header not found in WDK: $w"
+            }
+          }
+          Get-ChildItem wdk-umddi-headers
+
+      - name: Upload WDK UMDDI headers artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wdk-umddi-headers
+          path: wdk-umddi-headers/**
+          if-no-files-found: error
+
       - name: Build virtio_media.sys (ARM64 KMDF)
         shell: pwsh
         working-directory: wddm-src
         env:
           LIBCLANG_PATH: "C:\\Program Files\\LLVM\\bin"
-          PATH: "C:\\Program Files\\Git\\usr\\bin;C:\\Program Files\\Git\\bin;C:\\Program Files\\LLVM\\bin;${{ env.PATH }}"
         run: |
+          $env:PATH = "C:\Program Files\Git\usr\bin;C:\Program Files\Git\bin;C:\Program Files\LLVM\bin;$env:PATH"
           cargo build --release --target aarch64-pc-windows-msvc --package virtio-media-wdm
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item "target/aarch64-pc-windows-msvc/release/virtio_media_wdm.dll" "out/virtio_media.sys" -Force
@@ -116,8 +159,8 @@ jobs:
         working-directory: wddm-src
         env:
           LIBCLANG_PATH: "C:\\Program Files\\LLVM\\bin"
-          PATH: "C:\\Program Files\\Git\\usr\\bin;C:\\Program Files\\Git\\bin;C:\\Program Files\\LLVM\\bin;${{ env.PATH }}"
         run: |
+          $env:PATH = "C:\Program Files\Git\usr\bin;C:\Program Files\Git\bin;C:\Program Files\LLVM\bin;$env:PATH"
           $env:CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS = @(
             "--cfg windows_raw_dylib"
             "-C linker-flavor=msvc-lld"
@@ -216,10 +259,10 @@ jobs:
             -Dzlib=disabled \
             -Dshared-glapi=disabled \
             -Dbuild-tests=false
-          ninja -C mesa-build src/freedreno/vulkan/vulkan_freedreno.dll src/freedreno/vulkan/freedreno_icd.aarch64.json
+          ninja -C mesa-build src/freedreno/vulkan/libvulkan_freedreno.dll src/freedreno/vulkan/freedreno_icd.aarch64.json
 
           mkdir -p out-mesa
-          cp -f mesa-build/src/freedreno/vulkan/vulkan_freedreno.dll out-mesa/
+          cp -f mesa-build/src/freedreno/vulkan/libvulkan_freedreno.dll out-mesa/vulkan_freedreno.dll
           aarch64-w64-mingw32-strip --strip-unneeded out-mesa/vulkan_freedreno.dll
           cat > out-mesa/freedreno_icd.aarch64.json <<'EOF'
           {
@@ -242,9 +285,16 @@ jobs:
   build-umd-and-mft:
     name: Build ARM64 D3D11 + D3D12 UMDs and Hardware VPU MFTs
     runs-on: ubuntu-latest
+    needs: [build-kmd-arm64]
     steps:
       - name: Checkout OneOS (windows branch)
         uses: actions/checkout@v4
+
+      - name: Download WDK UMDDI headers
+        uses: actions/download-artifact@v4
+        with:
+          name: wdk-umddi-headers
+          path: wdk-umddi-headers
 
       - name: Install build dependencies and llvm-mingw
         run: |
@@ -270,6 +320,9 @@ jobs:
           git clone --recurse-submodules --branch "${VKD3D_WINGPU_BRANCH}" "${VKD3D_WINGPU_URL}" vkd3d-proton
           git -C vkd3d-proton checkout --detach "${VKD3D_WINGPU_COMMIT}"
           git -C vkd3d-proton submodule update --init --recursive
+
+          cp -f wdk-umddi-headers/* virtio-d3d11/include/winddk/
+          cp -f wdk-umddi-headers/d3d12umddi.h virtio-d3d12/include/winddk/
 
       - name: Build dx11um_virtio.dll (D3D11 + D3D11 Video VPU)
         run: |

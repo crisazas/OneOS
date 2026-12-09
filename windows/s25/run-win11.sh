@@ -231,8 +231,8 @@ fi
 
 SND_ARGS=""
 if [ "${ENABLE_SOUND}" = "1" ]; then
-    SND_ARGS="--virtio-snd backend=aaudio"
-    echo "==> Audio enabled: virtio-snd (Android AAudio)"
+    SND_ARGS="--virtio-snd backend=aaudio,uid=${MEDIA_UID},gid=${MEDIA_UID}"
+    echo "==> Audio enabled: virtio-snd (Android AAudio, uid=${MEDIA_UID})"
 fi
 
 PREALLOC_ITEMS=""
