@@ -13,30 +13,16 @@ Hardware-accelerated **Windows 11 ARM64** bring-up for the **Samsung Galaxy S25 
 - **Phase 0 (Verified live on `SM-S931B`, One UI Enforcing):**
   - Confirmed `/dev/gunyah` accepts unsigned ARM64 payloads via `/apex/com.android.virt/bin/crosvm --hypervisor gunyah --protected-vm-without-firmware` with `ulimit -l unlimited`.
   - Verified **8 Oryon vCPUs + 4096 MiB RAM** boot and clean `PSCI SYSTEM_OFF` (`EXIT=0`) in `< 1 s`.
-- **Phase 1 (In Progress — UEFI + Windows 11 ARM64 Boot):**
-  - **Milestone 1A — Verified live on `SM-S931B` (2026-12-09):**
-    - 100 % reproducible source build of `edk2-gunyah` (`90c4d52c` / `edk2` `b7a715f7`) inside pinned `windows/docker/Dockerfile` (`1m18s`, `BUILD-release-cam.stamp`).
-    - Booted source-built `Shell.efi` from a GPT FAT32 ESP over `virtio-blk` (`1AF4:1042`) on **8 Oryon vCPUs + 4096 MiB RAM + 64 MiB `swiotlb`** in ~2 s (excluding Shell countdown).
-    - Verified 14 ACPI tables (`RSDP`, `XSDT`, `FACP`, `DSDT`, `GTDT`, `APIC`, `SPCR`, `DBG2`, 6× `SSDT`), VirtIO-blk DMA read+write (`ONEOS_GUNYAH_VIRTIO_RW_OK`), and clean `reset -s` PSCI shutdown (`EXIT=0`).
-    - **Key finding:** Stock Android `/apex/com.android.virt/bin/crosvm` uses PCI CAM (no `MCFG` ACPI table) and lacks `virglrenderer`/Wayland display backends. Windows 11 ARM64 requires PCIe ECAM (`MCFG`), so **Milestone 1B** is building pinned `Droid-VM/crosvm` (ECAM + Gunyah + display/GPU) + `edk2-gunyah --pci-mode ecam` from source.
-  - **Milestone 1B — Verified live on `SM-S931B` (2026-12-09):**
-    - 100 % reproducible source build of pinned `Droid-VM/crosvm` (`849e05f1`) + `droidvm-shim` (`aarch64-unknown-none-softfloat`) + static `libcap-2.75` + static `google/minijail` (`93470368`) targeting `aarch64-linux-android30` via NDK r28c ([crosvm/build.sh](crosvm/build.sh), `9.6 MiB`, `BUILD-android-arm64.stamp`).
-    - Reproducible source build of `edk2-gunyah` in **PCIe ECAM** mode (`edk2-gunyah-release-ecam.fd`, `BUILD-release-ecam.stamp`).
-    - Verified live on S25 via `bash windows/s25/probe-uefi.sh --custom`:
-      - **8 Oryon vCPUs + 4096 MiB RAM + 64 MiB `swiotlb`** (`--protected-vm-without-firmware`).
-      - **17 ACPI tables** including **`MCFG`** (PCIe ECAM) and **`IORT`** required by Windows 11 ARM64 `pci.sys`.
-      - PCIe ECAM enumeration: Host bridge (`8086:1237`), `virtio-blk` (`1AF4:1042`), `virtio-gunyah-accept` (`1AF4:107C`), USB `xHCI` (`1B36:000D`).
-      - VirtIO-blk DMA read+write (`ONEOS_GUNYAH_VIRTIO_RW_OK`) and clean `reset -s` PSCI shutdown (`EXIT=0`).
-    - Note: `--protected-vm-pseudo-unprotected` achieved 100 % 1 MiB mTHP coverage (`4026/4026 MiB`) but failed `GH_VM_START` with `ENOENT (-2)` on the stock S25 kernel/RM; standard `--protected-vm-without-firmware` + `virtio-gunyah-accept` + `rdmapool` is the verified working path.
-  - **Milestone 1C (In Progress — Display + Drivers + Linux Image Builder):**
-    - **Verified live on `SM-S931B` (2026-12-09):** Rebuilt `crosvm-android-arm64` (`11 MiB`) from source with `gpu,vnc` + static `Droid-VM/libvncserver` (`082e869d`). Verified live `simplefb` `1280×720@60 Hz`, VNC server (`127.0.0.1:5900` + Open H.264 RFB 50), dual `virtio-input` (`1AF4:1052` tablet + keyboard), and **`BGRT`** (UEFI GOP framebuffer) alongside `MCFG` + `IORT` (18 ACPI tables total).
-    - Added 100 % reproducible GitHub Actions WDK build workflow ([.github/workflows/build-win-drivers.yml](../.github/workflows/build-win-drivers.yml)) for pinned `Droid-VM/gunyah-guest-drivers-windows` (`9922545e`).
-    - Added Linux-native Windows 11 ARM64 unattended installer & offline ESP BCD patcher ([image/build-installer.sh](image/build-installer.sh), [image/patch-esp-bcd.sh](image/patch-esp-bcd.sh)) and S25 launcher ([s25/run-win11.sh](s25/run-win11.sh)).
-    - Full upstream attribution and licenses documented in [CREDITS.md](CREDITS.md).
-- **Phase 2 (Planned — OneOS Switcher + DeX + Peripherals):**
-  - In-place One UI handoff (`DSI-1` + USB-C `DP-1` DeX, `virtio-input`, `virtio-snd` → host audio, `virtio-net`, **Vol+ + Vol-** return).
-- **Phase 3 (Planned — Adreno 830 3D Acceleration):**
-  - `virglrenderer` (Venus) / `gfxstream` over native Mesa Turnip (`Adreno 830`) ↔ experimental Windows ARM64 WDDM 3D (`viogpu3d` + Venus ICD / Triton) with Gunyah `rdmapool`.
+- **Phase 1 (Completed — UEFI + Windows 11 Pro ARM64 Desktop):**
+  - 100 % reproducible source builds of `edk2-gunyah` (PCIe ECAM), `Droid-VM/crosvm` (`wip/winvpu`), `gh_hugepage_reserve.ko` (`android15-6.6`), and all 11 signed ARM64 Gunyah guest drivers.
+  - Booted Windows 11 Pro ARM64 (`Build 26100.9457`) to Desktop over `/dev/gunyah`.
+- **Phase 2 (Completed — OneOS Native Display, Audio & Networking):**
+  - Direct DRM/KMS native S25 OLED (`DSI-1`, landscape 90° CW) & USB-C DeX (`DP-1`) switcher ([display/oneos-win-drm.c](display/oneos-win-drm.c) + [s25/oneos-win-switch.sh](s25/oneos-win-switch.sh)) with `--mode fast | freeze | full` and **Vol+ + Vol- (1.5 s)** clean return to One UI (safe for Diabl0w RAM temp-root).
+  - Live **AAudio** sound (`virtio-snd`, `uid=2000`) and live **Wi-Fi/5G internet** (`virtio-net` → `oneos_win_tap` NAT + `dnsmasq`).
+- **Phase 3 (Verified Live — Real Adreno 830 3D GPU + Qualcomm 8K Hardware VPU):**
+  - Host GKI 6.6 kernel modules built from source ([host-mods/build.sh](host-mods/build.sh)): `gunyah-host-share-gki-6.6.ko` (`/dev/gunyah_share` for `--protected-vm-pseudo-unprotected`), `gh-unmovable-gki-6.6.ko`, and `udmabuf-gki-6.6.ko`.
+  - Unified `crosvm` (`wip/winvpu`) + `virglrenderer` (`drm2kgsl` over `/dev/kgsl-3d0`, Adreno 830 `chip_id=0x44050001`) + `virtio-media` (Qualcomm MediaCodec 8K H.264/HEVC/VP9/AV1 hardware decoder + H.264/HEVC encoder).
+  - 100 % from-source signed Windows 11 ARM64 GPU+VPU driver suite ([.github/workflows/build-win-gpu-vpu-drivers.yml](../.github/workflows/build-win-gpu-vpu-drivers.yml)): `virtio_wddm_rs.sys` (WDDM 2.0), `virtio_media.sys` (KMDF VPU), `vulkan_freedreno.dll` (Turnip ICD), `droidvm_vulkan.dll` (Khronos Vulkan Loader), `dx11um_virtio.dll` (DXVK + D3D11 Video), `dx12um_virtio.dll` (`vkd3d-proton`), and 6 Media Foundation MFTs.
 
 ## Building `edk2-gunyah` from Source
 
