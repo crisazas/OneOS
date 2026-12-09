@@ -174,9 +174,9 @@ trap cleanup EXIT INT TERM
 if [ "${ENABLE_NET}" = "1" ] && [ -e /dev/tun ]; then
     if [ ! -d "/sys/class/net/\${IFNAME}" ]; then
         ip tuntap add mode tap vnet_hdr "\${IFNAME}"
-        ip addr add "\${HOST_IP}" dev "\${IFNAME}"
-        ip link set "\${IFNAME}" up
     fi
+    ip addr replace "\${HOST_IP}" dev "\${IFNAME}" 2>/dev/null || true
+    ip link set "\${IFNAME}" up
     iptables -D INPUT -j ACCEPT -i "\${IFNAME}" 2>/dev/null || true
     iptables -D OUTPUT -j ACCEPT -o "\${IFNAME}" 2>/dev/null || true
     iptables -I INPUT -j ACCEPT -i "\${IFNAME}"
@@ -189,16 +189,16 @@ if [ "${ENABLE_NET}" = "1" ] && [ -e /dev/tun ]; then
     iptables -I FORWARD -j ACCEPT -o "\${IFNAME}" -m state --state ESTABLISHED,RELATED
     sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || echo 1 > /proc/sys/net/ipv4/ip_forward
 
-    ip rule del to "\${SUBNET}" lookup main priority 100 2>/dev/null || true
-    ip rule add to "\${SUBNET}" lookup main priority 100
+    while ip rule del to "\${SUBNET}" lookup main priority 100 2>/dev/null; do :; done
+    ip rule add to "\${SUBNET}" lookup main priority 100 2>/dev/null || true
 
     get_wan_table() {
         ip route get 8.8.8.8 2>/dev/null | sed -n 's/.* table \([^ ]*\).*/\1/p' | head -n1
     }
     WAN_TBL="\$(get_wan_table)"
     [ -z "\${WAN_TBL}" ] && WAN_TBL="main"
-    ip rule del iif "\${IFNAME}" priority 9999 2>/dev/null || true
-    ip rule add iif "\${IFNAME}" lookup "\${WAN_TBL}" priority 9999
+    while ip rule del iif "\${IFNAME}" priority 9999 2>/dev/null; do :; done
+    ip rule add iif "\${IFNAME}" lookup "\${WAN_TBL}" priority 9999 2>/dev/null || true
 
     (
         CUR="\${WAN_TBL}"
@@ -265,6 +265,10 @@ fi
 EXTRA_DISKS=""
 if [ "${MODE}" = "install" ]; then
     EXTRA_DISKS="--scsi-block ${STAGE}/win11-arm64-installer.img,ro=true,lock=false"
+fi
+if [ -f "${STAGE}/gpu-drivers.img" ]; then
+    EXTRA_DISKS="\${EXTRA_DISKS} --block ${STAGE}/gpu-drivers.img,ro=true,lock=false"
+    echo "==> Attached read-only GPU+VPU drivers disk: ${STAGE}/gpu-drivers.img (D:\\ in Windows)"
 fi
 
 echo "==> Starting Windows 11 ARM64 (${MODE}) on S25 Gunyah (${CPUS} vCPUs, \${MEM_ACTUAL} MiB RAM, ${WIDTH}x${HEIGHT}@60Hz)..."
