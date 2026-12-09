@@ -10,7 +10,7 @@ source "${REPO_ROOT}/windows/VERSIONS.env"
 
 USE_DOCKER=0
 CLEAN=0
-FEATURES="${CROSVM_FEATURES:-gunyah,qcow,net,audio,audio_aaudio,balloon,config-file,usb,android-sparse,default-no-sandbox}"
+FEATURES="${CROSVM_FEATURES:-gunyah,gpu,vnc,qcow,net,audio,audio_aaudio,balloon,config-file,usb,android-sparse,default-no-sandbox}"
 
 usage() {
     cat <<'EOF'
@@ -97,6 +97,7 @@ SRC_ROOT="${REPO_ROOT}/out/windows/src"
 CROSVM_SRC="${SRC_ROOT}/crosvm"
 MINIJAIL_SRC="${SRC_ROOT}/minijail"
 LIBCAP_SRC="${SRC_ROOT}/libcap"
+LIBVNC_SRC="${SRC_ROOT}/libvncserver"
 DEPS_DIR="${REPO_ROOT}/out/windows/crosvm-deps-android-arm64"
 TARGET_DIR="${REPO_ROOT}/out/windows/crosvm-target"
 OUT_DIR="${REPO_ROOT}/out/windows/crosvm"
@@ -125,9 +126,10 @@ fetch_pinned() {
     fi
 }
 
-fetch_pinned "crosvm"   "${CROSVM_URL}"   "${CROSVM_BRANCH}" "${CROSVM_COMMIT}"   "${CROSVM_SRC}"
-fetch_pinned "minijail" "${MINIJAIL_URL}" ""                 "${MINIJAIL_COMMIT}" "${MINIJAIL_SRC}"
-fetch_pinned "libcap"   "${LIBCAP_URL}"   "${LIBCAP_TAG}"    "${LIBCAP_COMMIT}"   "${LIBCAP_SRC}"
+fetch_pinned "crosvm"       "${CROSVM_URL}"       "${CROSVM_BRANCH}"       "${CROSVM_COMMIT}"       "${CROSVM_SRC}"
+fetch_pinned "minijail"     "${MINIJAIL_URL}"     ""                       "${MINIJAIL_COMMIT}"     "${MINIJAIL_SRC}"
+fetch_pinned "libcap"       "${LIBCAP_URL}"       "${LIBCAP_TAG}"          "${LIBCAP_COMMIT}"       "${LIBCAP_SRC}"
+fetch_pinned "libvncserver" "${LIBVNCSERVER_URL}" "${LIBVNCSERVER_BRANCH}" "${LIBVNCSERVER_COMMIT}" "${LIBVNC_SRC}"
 
 TOOLCHAIN_BIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin"
 NDK_SYSROOT="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
@@ -271,6 +273,65 @@ else
     rm -f "${PG_SRC}.new"
 fi
 
+# 2c. Build static libvncserver.a + libvnc_server_bridge.a for aarch64-linux-android (when vnc feature is enabled)
+EXTRA_LINK_FLAGS="-C link-arg=-laaudio"
+if printf ',%s,' "${FEATURES}" | grep -q ',vnc,'; then
+    VNC_BUILD="${DEPS_DIR}/vnc-build"
+    if [ ! -f "${DEPS_DIR}/lib/libvncserver.a" ] || [ ! -f "${DEPS_DIR}/lib/libvnc_server_bridge.a" ]; then
+        echo "==> Building pinned Droid-VM/libvncserver (${LIBVNCSERVER_COMMIT:0:12}) + crosvm VNC bridge..."
+        rm -rf "${VNC_BUILD}"
+        mkdir -p "${VNC_BUILD}/inc/rfb"
+        cp -a "${LIBVNC_SRC}/include/rfb/"* "${VNC_BUILD}/inc/rfb/"
+        # Strip LIBJPEG define so libvncserver links only against NDK libz (Raw/Hextile/ZRLE/Zlib/Ultra/H264)
+        sed -i '/LIBVNCSERVER_HAVE_LIBJPEG/d' "${VNC_BUILD}/inc/rfb/rfbconfig.h"
+
+        VNC_CFLAGS=(
+            -O2 -fPIC
+            -DLIBVNCSERVER_HAVE_LIBZ
+            -I"${VNC_BUILD}/inc"
+            -I"${LIBVNC_SRC}/src/libvncserver"
+            -I"${LIBVNC_SRC}/src/common"
+            -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers
+            -Wno-implicit-function-declaration -Wno-pointer-sign
+            -Wno-incompatible-pointer-types-discards-qualifiers
+            -Wno-user-defined-warnings -Wno-int-conversion
+        )
+        VNC_SRCS=(
+            src/libvncserver/main.c src/libvncserver/rfbserver.c src/libvncserver/rfbregion.c
+            src/libvncserver/auth.c src/libvncserver/sockets.c src/libvncserver/stats.c
+            src/libvncserver/corre.c src/libvncserver/hextile.c src/libvncserver/rre.c
+            src/libvncserver/translate.c src/libvncserver/cutpaste.c src/libvncserver/httpd.c
+            src/libvncserver/cursor.c src/libvncserver/font.c src/libvncserver/draw.c
+            src/libvncserver/selbox.c src/libvncserver/cargs.c src/libvncserver/ultra.c
+            src/libvncserver/scale.c src/common/vncauth.c src/common/sockets.c
+            src/common/crypto_included.c src/common/sha1.c src/common/d3des.c
+            src/libvncserver/rfbssl_none.c src/libvncserver/zlib.c src/libvncserver/zrle.c
+            src/libvncserver/zrleoutstream.c src/libvncserver/zrlepalettehelper.c
+            src/common/minilzo.c
+        )
+        VNC_OBJS=()
+        for s in "${VNC_SRCS[@]}"; do
+            obj="${VNC_BUILD}/$(echo "${s}" | tr '/' '_').o"
+            "${CC_TARGET}" "${VNC_CFLAGS[@]}" -c "${LIBVNC_SRC}/${s}" -o "${obj}"
+            VNC_OBJS+=("${obj}")
+        done
+        "${AR_TARGET}" rcs "${DEPS_DIR}/lib/libvncserver.a" "${VNC_OBJS[@]}"
+
+        # Build crosvm's vnc_server_bridge.c + vnc_h264_rfb.c
+        BRIDGE_DIR="${CROSVM_SRC}/gpu_display/src"
+        BRIDGE_OBJS=()
+        for s in vnc_server_bridge.c vnc_h264_rfb.c; do
+            obj="${VNC_BUILD}/${s%.c}.o"
+            "${CC_TARGET}" -O2 -fPIC -std=gnu11 \
+                -I"${BRIDGE_DIR}" -I"${VNC_BUILD}/inc" \
+                -c "${BRIDGE_DIR}/${s}" -o "${obj}"
+            BRIDGE_OBJS+=("${obj}")
+        done
+        "${AR_TARGET}" rcs "${DEPS_DIR}/lib/libvnc_server_bridge.a" "${BRIDGE_OBJS[@]}"
+    fi
+    EXTRA_LINK_FLAGS="${EXTRA_LINK_FLAGS} -C link-arg=-lvnc_server_bridge -C link-arg=-lvncserver -C link-arg=-lz"
+fi
+
 # 3. Build droidvm-shim bare-metal Gunyah boot shim from source
 SHIM_OUT="${CROSVM_SRC}/hypervisor/src/gunyah/shim.bin"
 if [ ! -f "${SHIM_OUT}" ] || [ "${CLEAN}" = "1" ]; then
@@ -304,7 +365,7 @@ export LIBCLANG_PATH="${LIBCLANG_DIR}"
 export RUSTUP_TOOLCHAIN="${RUST_VERSION}"
 export CARGO_TARGET_DIR="${TARGET_DIR}"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${CC_TARGET}"
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-laaudio"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${EXTRA_LINK_FLAGS}"
 export CC_aarch64_linux_android="${CC_TARGET}"
 export AR_aarch64_linux_android="${AR_TARGET}"
 export RANLIB_aarch64_linux_android="${RANLIB_TARGET}"

@@ -28,7 +28,11 @@ Hardware-accelerated **Windows 11 ARM64** bring-up for the **Samsung Galaxy S25 
       - PCIe ECAM enumeration: Host bridge (`8086:1237`), `virtio-blk` (`1AF4:1042`), `virtio-gunyah-accept` (`1AF4:107C`), USB `xHCI` (`1B36:000D`).
       - VirtIO-blk DMA read+write (`ONEOS_GUNYAH_VIRTIO_RW_OK`) and clean `reset -s` PSCI shutdown (`EXIT=0`).
     - Note: `--protected-vm-pseudo-unprotected` achieved 100 % 1 MiB mTHP coverage (`4026/4026 MiB`) but failed `GH_VM_START` with `ENOENT (-2)` on the stock S25 kernel/RM; standard `--protected-vm-without-firmware` + `virtio-gunyah-accept` + `rdmapool` is the verified working path.
-  - **Milestone 1C (Next):** Reproducible source build of `gunyah-guest-drivers-windows` (or image builder pipeline) + **Windows 11 ARM64** first boot on S25 (`crosvm` + `edk2-gunyah-ecam` + display/VNC/RDP).
+  - **Milestone 1C (In Progress — Display + Drivers + Linux Image Builder):**
+    - **Verified live on `SM-S931B` (2026-12-09):** Rebuilt `crosvm-android-arm64` (`11 MiB`) from source with `gpu,vnc` + static `Droid-VM/libvncserver` (`082e869d`). Verified live `simplefb` `1280×720@60 Hz`, VNC server (`127.0.0.1:5900` + Open H.264 RFB 50), dual `virtio-input` (`1AF4:1052` tablet + keyboard), and **`BGRT`** (UEFI GOP framebuffer) alongside `MCFG` + `IORT` (18 ACPI tables total).
+    - Added 100 % reproducible GitHub Actions WDK build workflow ([.github/workflows/build-win-drivers.yml](../.github/workflows/build-win-drivers.yml)) for pinned `Droid-VM/gunyah-guest-drivers-windows` (`9922545e`).
+    - Added Linux-native Windows 11 ARM64 unattended installer & offline ESP BCD patcher ([image/build-installer.sh](image/build-installer.sh), [image/patch-esp-bcd.sh](image/patch-esp-bcd.sh)) and S25 launcher ([s25/run-win11.sh](s25/run-win11.sh)).
+    - Full upstream attribution and licenses documented in [CREDITS.md](CREDITS.md).
 - **Phase 2 (Planned — OneOS Switcher + DeX + Peripherals):**
   - In-place One UI handoff (`DSI-1` + USB-C `DP-1` DeX, `virtio-input`, `virtio-snd` → host audio, `virtio-net`, **Vol+ + Vol-** return).
 - **Phase 3 (Planned — Adreno 830 3D Acceleration):**
