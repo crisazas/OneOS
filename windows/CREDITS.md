@@ -18,6 +18,8 @@ The Qualcomm Gunyah (`--protected-vm-without-firmware`, `rdmapool`, PCIe ECAM, `
 - **[Droid-VM/win11-arm64-image-builder](https://github.com/Droid-VM/win11-arm64-image-builder)** — Unattended Windows 11 ARM64 image preparation, `hivex` offline `testsigning` BCD patcher (`bcd-testsigning.py`), `autounattend.xml` / `gunyah-oobe.xml`, and `debloat.ps1` / `setup-ssh.ps1`.
 - **[Droid-VM/libvncserver](https://github.com/Droid-VM/libvncserver)** — Android-targeted LibVNCServer fork used by `crosvm`'s `gpu_display_vnc` backend.
   - License: GPL-2.0-or-later.
+- **[Droid-VM/gh-hugepage-reserve](https://github.com/Droid-VM/gh-hugepage-reserve)** (BigfootACA, lateautumn, wasdwasd0105, HuJK) — 2 MiB hugepage pool kernel module (`gh_hugepage_reserve.ko` + `kapi_check` BTF ABI verifier) guaranteeing 2 MiB order-9 folios for Gunyah demand-paging VMs (preventing Stage-2 page-table exhaustion) and GPU/framebuffer pools on GKI 6.1–6.12 kernels.
+  - License: GPL-2.0.
 - **Upcoming Phase 2/3 Adreno 830 GPU & VPU stack (Droid-VM & contributors):**
   - **[Droid-VM/virglrenderer](https://github.com/Droid-VM/virglrenderer)** (`wingpu` / `droidvm`) — KGSL native-context backend (`vdrm` over `/dev/kgsl-3d0`).
   - **[Droid-VM/virtio-drivers-windows-rs](https://github.com/Droid-VM/virtio-drivers-windows-rs)** (fork of [anonymix007/virtio-drivers-windows-rs](https://github.com/anonymix007/virtio-drivers-windows-rs)) — Rust WDDM 2.0 3D + Display Kernel-Mode Driver (AGPL-3.0-or-later).

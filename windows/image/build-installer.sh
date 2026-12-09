@@ -161,20 +161,39 @@ echo "==> [2/4] Staging autounattend.xml, Gunyah drivers (rdmapool/viostor/NetKV
 mkdir -p "${WORK}/iso/\$WinpeDriver\$" "${WORK}/iso/sources/\$OEM\$/\$1/DroidVM/drivers" "${WORK}/iso/sources/\$OEM\$/\$1/DroidVM/certs"
 
 UA_IMAGE_INDEX="${IMAGE_INDEX}" UA_USERNAME="${USERNAME}" UA_PASSWORD="${PASSWORD}" \
-perl -pe '
+perl -0777 -pe '
   BEGIN { for my $k (qw(UA_USERNAME UA_PASSWORD)) {
     $ENV{$k} =~ s/&/&amp;/g; $ENV{$k} =~ s/</&lt;/g; $ENV{$k} =~ s/>/&gt;/g; $ENV{$k} =~ s/"/&quot;/g; } }
   s/\@\@IMAGE_INDEX\@\@/$ENV{UA_IMAGE_INDEX}/g;
   s/\@\@USERNAME\@\@/$ENV{UA_USERNAME}/g;
   s/\@\@PASSWORD\@\@/$ENV{UA_PASSWORD}/g;
+  # Shut down cleanly after WinPE applies the image so we can patch ESP BCD before Phase B
+  s{(</UserData>)}{$1\n      <Restart>Shutdown</Restart>}s;
+  # Running natively on Gunyah S25: skip sysprep /generalize and install pvmpower devnode instead
+  s{<CommandLine>cmd /c %WINDIR%\\System32\\Sysprep\\sysprep\.exe[^<]*</CommandLine>}{<CommandLine>cmd /c if exist C:\\DroidVM\\pvmpower-devnode.ps1 powershell -NoProfile -ExecutionPolicy Bypass -File C:\\DroidVM\\pvmpower-devnode.ps1</CommandLine>}s;
 ' "${ASSETS}/autounattend.xml" > "${WORK}/iso/autounattend.xml"
 
-# Gunyah WinPE boot-critical drivers: rdmapool MUST be present alongside viostor/vioscsi/vioinput
-for d in rdmapool viostor vioscsi vioinput pvmpower; do
-    if [ -d "${DRIVER_DIR}/${d}" ]; then
-        cp -a "${DRIVER_DIR}/${d}" "${WORK}/iso/\$WinpeDriver\$/${d}"
-    fi
-done
+# Gunyah WinPE boot-critical drivers are loaded via winpeshl.ini from boot.wim (X:\OneOSDrivers).
+# Do NOT populate \$WinpeDriver\$ with duplicate or root-enumerated INFs (pvmpower), which triggers
+# Windows 11 24H2/25H2 Setup error 0x80070103 - 0x40031.
+rm -rf "${WORK}/iso/\$WinpeDriver\$"
+
+# Inject rdmapool + viostor + vioinput into boot.wim index 2 (RAM WinPE) via winpeshl.ini + drvload
+# so WinPE on Gunyah can bind ACPI\RDMA0000 and mount the virtio-blk disks before setup.exe scans media.
+BOOT_WIM="${WORK}/iso/sources/boot.wim"
+if [ -f "${BOOT_WIM}" ]; then
+    echo "==> Injecting Gunyah WinPE drivers (rdmapool/viostor/vioscsi/vioinput) + winpeshl.ini into boot.wim..."
+    mkdir -p "${WORK}/bootwim/OneOSDrivers" "${WORK}/bootwim/Windows/System32"
+    for d in rdmapool viostor vioscsi vioinput; do
+        [ -d "${DRIVER_DIR}/${d}" ] && cp -a "${DRIVER_DIR}/${d}" "${WORK}/bootwim/OneOSDrivers/${d}"
+    done
+    printf '[LaunchApps]\r\n%%SYSTEMROOT%%\\System32\\cmd.exe, "/c drvload X:\\OneOSDrivers\\rdmapool\\rdmapool.inf & drvload X:\\OneOSDrivers\\viostor\\viostor.inf & drvload X:\\OneOSDrivers\\vioscsi\\vioscsi.inf & drvload X:\\OneOSDrivers\\vioinput\\vioinput.inf & ping -n 4 127.0.0.1 >nul"\r\n%%SYSTEMDRIVE%%\\setup.exe\r\n' \
+        > "${WORK}/bootwim/Windows/System32/winpeshl.ini"
+    wimlib-imagex update "${BOOT_WIM}" 2 >/dev/null <<WIMCMD
+add "${WORK}/bootwim/OneOSDrivers" /OneOSDrivers
+add "${WORK}/bootwim/Windows/System32/winpeshl.ini" /Windows/System32/winpeshl.ini
+WIMCMD
+fi
 
 # All Gunyah drivers for installed OS
 for d in NetKVM rdmapool pvmpower vioinput viostor vioscsi viosnd viofs viorng vioserial viosock; do
@@ -210,7 +229,9 @@ mcopy -s -i "${ESP_PART}" "${WORK}/iso/"* ::/
 
 truncate -s "${DISK_MB}M" "${INST_IMG}"
 sgdisk -Z "${INST_IMG}" >/dev/null 2>&1 || true
-sgdisk -n 1:2048:0 -t 1:EF00 -c 1:WIN11INST "${INST_IMG}" >/dev/null
+# Use Microsoft Basic Data (0700) rather than EF00: UEFI boots FAT32 from 0700 cleanly
+# AND Windows PE automatically assigns a drive letter instead of hiding the partition.
+sgdisk -n 1:2048:0 -t 1:0700 -c 1:WIN11INST "${INST_IMG}" >/dev/null
 dd if="${ESP_PART}" of="${INST_IMG}" bs=512 seek=2048 conv=notrunc status=none
 
 SYS_QCOW="${OUT_DIR}/win11-arm64-system.qcow2"
