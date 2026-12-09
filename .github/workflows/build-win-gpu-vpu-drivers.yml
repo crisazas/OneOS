@@ -345,6 +345,7 @@ jobs:
           meson setup mesa-build mesa-src \
             --cross-file aarch64-mingw.cross \
             --buildtype=release \
+            --force-fallback-for=zlib \
             -Dplatforms=windows \
             -Dgallium-drivers= \
             -Dvulkan-drivers=freedreno \
@@ -356,7 +357,7 @@ jobs:
             -Dopengl=false \
             -Dllvm=disabled \
             -Dzstd=disabled \
-            -Dzlib=disabled \
+            -Dzlib=enabled \
             -Dshared-glapi=disabled \
             -Dbuild-tests=false
           ninja -C mesa-build src/freedreno/vulkan/libvulkan_freedreno.dll src/freedreno/vulkan/freedreno_icd.aarch64.json
@@ -435,11 +436,30 @@ jobs:
       - name: Build Media Foundation Hardware VPU MFTs (ARM64 + x86 WOW64)
         run: |
           export PATH="/opt/llvm-mingw/bin:${PATH}"
-          SRC="$(pwd)/virtio-d3d11" OUT="$(pwd)/out-mft" \
-            MODES="decoder encoder hevc_encoder" ARCH="arm64 x86" \
-            bash virtio-d3d11/mft/build-mft.sh
-          cp -f out-mft/mft_*.dll out-umd/
-          ls -lh out-umd/mft_*.dll
+          mkdir -p out-umd
+          MFT_CFLAGS="-O2 -std=c99 -Wall -Wextra -Wno-unused-parameter -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -fno-strict-aliasing -DVMEDIA_CLIENT_STATIC"
+          MFT_LIBS="-lmfplat -lmfuuid -lole32 -luuid -ladvapi32 -Wl,--no-insert-timestamp"
+          cd virtio-d3d11
+          for pair in "arm64:aarch64-w64-mingw32" "x86:i686-w64-mingw32"; do
+            arch="${pair%%:*}"
+            pfx="${pair#*:}"
+            "${pfx}-clang" -shared -o "../out-umd/mft_h264_decoder_${arch}.dll" \
+              ${MFT_CFLAGS} -DMFT_BUILD_MODE=decoder -I. -Imft \
+              mft/h264_bits.c mft/droidvm_mft_log.c mft/droidvm_mft_object.c \
+              mft/droidvm_mft_class.c mft/droidvm_mft_reg.c vmedia_client.c \
+              mft/mft_h264_decoder.def ${MFT_LIBS}
+            "${pfx}-clang" -shared -o "../out-umd/mft_h264_encoder_${arch}.dll" \
+              ${MFT_CFLAGS} -DMFT_BUILD_MODE=encoder -I. -Imft \
+              mft/droidvm_mft_log.c mft/droidvm_mft_encoder.c \
+              mft/droidvm_mft_class.c mft/droidvm_mft_reg.c vmedia_client.c \
+              mft/mft_h264_decoder.def ${MFT_LIBS}
+            "${pfx}-clang" -shared -o "../out-umd/mft_hevc_encoder_${arch}.dll" \
+              ${MFT_CFLAGS} -DMFT_BUILD_MODE=hevc_encoder -I. -Imft \
+              mft/droidvm_mft_log.c mft/droidvm_mft_encoder.c \
+              mft/droidvm_mft_class.c mft/droidvm_mft_reg.c vmedia_client.c \
+              mft/mft_h264_decoder.def ${MFT_LIBS}
+          done
+          ls -lh ../out-umd/mft_*.dll
 
       - name: Build vkd3d-proton static libs and dx12um_virtio.dll (D3D12)
         run: |

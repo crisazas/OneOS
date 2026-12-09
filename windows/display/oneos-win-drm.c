@@ -5,7 +5,7 @@
 //  - Claims /dev/dri/card0 (prefers external USB-C DP-1/HDMI; falls back to DSI-1 rotated landscape)
 //  - Connects to local crosvm RFB 3.8 server (127.0.0.1:5900) in native XRGB8888
 //  - Routes sec_touchscreen (1-finger left-click/drag, 2-finger right-click), USB/BT mouse & keyboard
-//  - Exits cleanly on Vol+ + Vol- chord (>= 400 ms) so oneos-win-switch.sh restores One UI instantaneously.
+//  - Exits cleanly on Vol+ + Vol- chord (>= 1500 ms) so oneos-win-switch.sh restores One UI instantaneously.
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -835,7 +835,7 @@ int main(int argc, char **argv) {
             }
         }
 
-        if (vol_up && vol_down && chord_start > 0 && (now_ms() - chord_start) >= 400) {
+        if (vol_up && vol_down && chord_start > 0 && (now_ms() - chord_start) >= 1500) {
             fprintf(stderr, "[oneos-win-drm] Vol+ + Vol- chord detected -> returning to One UI!\n");
             break;
         }
