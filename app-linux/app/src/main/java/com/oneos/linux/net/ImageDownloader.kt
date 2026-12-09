@@ -1,6 +1,7 @@
 package com.oneos.linux.net
 
 import com.oneos.linux.model.ImageCatalog
+import com.oneos.linux.model.ReleaseCatalog
 import com.oneos.linux.model.RemoteImageEntry
 import java.io.File
 import java.io.FileOutputStream
@@ -39,7 +40,10 @@ private class DigestInputStream(
 
 object ImageDownloader {
 
-    fun fetchReleases(apiUrl: String = ImageCatalog.DEFAULT_RELEASES_API): List<RemoteImageEntry> {
+    fun fetchReleases(apiUrl: String = ImageCatalog.DEFAULT_RELEASES_API): List<RemoteImageEntry> =
+        fetchReleaseCatalog(apiUrl).images
+
+    fun fetchReleaseCatalog(apiUrl: String = ImageCatalog.DEFAULT_RELEASES_API): ReleaseCatalog {
         require(ImageCatalog.isValidHttpsUrl(apiUrl)) { "Solo se permiten URLs HTTPS" }
         val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
@@ -54,7 +58,7 @@ object ImageDownloader {
                 throw IOException("HTTP $code al consultar Releases")
             }
             val body = conn.inputStream.bufferedReader().use { it.readText() }
-            return ImageCatalog.parseGitHubReleases(body)
+            return ImageCatalog.parseGitHubReleasesCatalog(body)
         } finally {
             conn.disconnect()
         }

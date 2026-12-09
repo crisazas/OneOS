@@ -15,6 +15,7 @@ import com.oneos.linux.R
 import com.oneos.linux.model.ImageCatalog
 import com.oneos.linux.model.LinuxOptions
 import com.oneos.linux.model.RemoteImageEntry
+import com.oneos.linux.model.RemoteStageEntry
 import com.oneos.linux.model.ShareMode
 import com.oneos.linux.model.StageStatus
 import com.oneos.linux.net.ImageDownloader
@@ -122,6 +123,42 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
         }
     }
 
+    override fun onRequestInstallStage() {
+        if (busy) return
+        if (currentStatus.mounted) {
+            showSimpleDialog("Sesión activa", "Regresa a One UI antes de actualizar el runtime Linux.")
+            return
+        }
+        setBusy(true, "Buscando runtime en GitHub Releases…", indeterminate = true)
+        ioExecutor.execute {
+            val catalogResult = runCatching { ImageDownloader.fetchReleaseCatalog() }
+            runOnUiThread {
+                setBusy(false)
+                catalogResult.onSuccess { catalog ->
+                    val stages = catalog.stages
+                    if (stages.isEmpty()) {
+                        showSimpleDialog(
+                            "Sin paquetes de runtime",
+                            "No se encontró ningún archivo oneos-*-stage-*.tar.gz en ${ImageCatalog.DEFAULT_RELEASES_API}.",
+                        )
+                    } else {
+                        val labels = stages.map { st ->
+                            val dev = st.deviceId.ifBlank { "genérico" }
+                            "${st.name} ($dev · ${st.tag} · ${StageStatus.formatBytes(st.sizeBytes)})"
+                        }.toTypedArray()
+                        AlertDialog.Builder(this)
+                            .setTitle("Instalar / actualizar runtime (stage)")
+                            .setItems(labels) { _, which -> startDownloadAndInstallStage(stages[which]) }
+                            .setNegativeButton(R.string.dialog_cancel, null)
+                            .show()
+                    }
+                }.onFailure { err ->
+                    showSimpleDialog("Error al consultar Releases", err.message ?: "Error de red")
+                }
+            }
+        }
+    }
+
     override fun onRequestImportImage() {
         if (busy) return
         if (currentStatus.mounted) {
@@ -213,7 +250,7 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
             "\n\nAlmacenamiento One UI: ${currentOptions.shareMode.label}"
         }
         val msg = "Se cambiará a ${currentStatus.distro.ifBlank { "Linux" }} (${currentOptions.desktopMode.label}) a ${currentOptions.refreshHz} Hz.\n" +
-            "Para volver a One UI usa el botón «Volver a One UI» dentro de Linux.$shareWarning"
+            "Para volver a One UI mantén Volumen Arriba + Volumen Abajo 3 s o usa «Volver a One UI» dentro de Linux.$shareWarning"
         AlertDialog.Builder(this)
             .setTitle(R.string.dialog_launch_title)
             .setMessage(msg)
@@ -283,10 +320,11 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
     private fun fetchAndPickGitHubRelease() {
         setBusy(true, "Consultando GitHub Releases…", indeterminate = true)
         ioExecutor.execute {
-            val entriesResult = runCatching { ImageDownloader.fetchReleases() }
+            val catalogResult = runCatching { ImageDownloader.fetchReleaseCatalog() }
             runOnUiThread {
                 setBusy(false)
-                entriesResult.onSuccess { entries ->
+                catalogResult.onSuccess { catalog ->
+                    val entries = catalog.images
                     if (entries.isEmpty()) {
                         showSimpleDialog(
                             "Sin imágenes en Releases",
@@ -294,7 +332,8 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
                         )
                     } else {
                         val labels = entries.map { e ->
-                            "${e.name} (${e.tag}, ${StageStatus.formatBytes(e.sizeBytes)})"
+                            val stageNote = if (e.stageBundle != null) " + runtime sin PC" else ""
+                            "${e.name} (${e.tag}, ${StageStatus.formatBytes(e.sizeBytes)}$stageNote)"
                         }.toTypedArray()
                         AlertDialog.Builder(this)
                             .setTitle("Elige una imagen de Releases")
@@ -349,11 +388,82 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
             .show()
     }
 
+    private fun downloadAndInstallStageSync(stage: RemoteStageEntry) {
+        val stageTmp = File(cacheDir, "images/stage_download.tar.gz")
+        try {
+            runOnUiThread {
+                progressBar.isIndeterminate = false
+                progressBar.progress = 0
+                operationStatus.text = "Descargando runtime ${stage.name}…"
+            }
+            val stageOut = ImageDownloader.downloadImage(
+                url = stage.downloadUrl,
+                destFile = stageTmp,
+                gunzip = false,
+            ) { downloaded, total ->
+                runOnUiThread {
+                    if (total > 0) {
+                        val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
+                        progressBar.isIndeterminate = false
+                        progressBar.progress = pct
+                        operationStatus.text = "Descargando runtime… $pct% (${StageStatus.formatBytes(downloaded)})"
+                    } else {
+                        progressBar.isIndeterminate = true
+                        operationStatus.text = "Descargando runtime… ${StageStatus.formatBytes(downloaded)}"
+                    }
+                }
+            }
+            val expected = stage.expectedSha256?.lowercase()
+            if (!expected.isNullOrBlank() && !stageOut.sha256.equals(expected, ignoreCase = true)) {
+                throw java.io.IOException(
+                    "SHA-256 de runtime no coincide.\nEsperado: $expected\nDescargado: ${stageOut.sha256}",
+                )
+            }
+            runOnUiThread {
+                progressBar.isIndeterminate = true
+                operationStatus.text = "Instalando runtime en /data/local/tmp/oneos…"
+            }
+            val res = stageManager.installStageFile(stageOut.file, stageOut.sha256)
+            if (!res.ok) {
+                throw java.io.IOException(res.stderr.ifBlank { res.stdout.ifBlank { "Error al instalar runtime (exit ${res.exitCode})" } })
+            }
+        } finally {
+            stageTmp.delete()
+        }
+    }
+
+    private fun startDownloadAndInstallStage(stage: RemoteStageEntry) {
+        setBusy(true, "Descargando ${stage.name}…", indeterminate = true)
+        ioExecutor.execute {
+            try {
+                downloadAndInstallStageSync(stage)
+                runOnUiThread {
+                    setBusy(false)
+                    Toast.makeText(this, "Runtime instalado (${stage.tag}) sin PC", Toast.LENGTH_LONG).show()
+                    refreshStatus()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    setBusy(false)
+                    showSimpleDialog("Error al instalar runtime", e.message ?: "Error de red/almacenamiento")
+                }
+            }
+        }
+    }
+
     private fun startDownloadAndInstall(entry: RemoteImageEntry) {
-        setBusy(true, "Descargando ${entry.name}…", indeterminate = true)
+        setBusy(true, "Preparando descarga de ${entry.name}…", indeterminate = true)
         ioExecutor.execute {
             val tmpFile = File(cacheDir, "images/download_staging.raw")
             try {
+                val stageBundle = entry.stageBundle
+                if (stageBundle != null) {
+                    downloadAndInstallStageSync(stageBundle)
+                }
+                runOnUiThread {
+                    progressBar.isIndeterminate = true
+                    operationStatus.text = "Descargando ${entry.name}…"
+                }
                 val out = ImageDownloader.downloadImage(
                     url = entry.downloadUrl,
                     destFile = tmpFile,
@@ -389,7 +499,12 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
                 runOnUiThread {
                     setBusy(false)
                     if (res.ok) {
-                        Toast.makeText(this, "Imagen descargada e instalada (${entry.distro})", Toast.LENGTH_LONG).show()
+                        val doneMsg = if (stageBundle != null) {
+                            "Runtime e imagen instalados (${entry.distro}) — listo para iniciar"
+                        } else {
+                            "Imagen descargada e instalada (${entry.distro})"
+                        }
+                        Toast.makeText(this, doneMsg, Toast.LENGTH_LONG).show()
                         refreshStatus()
                     } else {
                         showSimpleDialog("Error al instalar imagen", res.stderr.ifBlank { res.stdout })
@@ -422,7 +537,7 @@ class MainActivity : AppCompatActivity(), MainPreferencesFragment.HostCallbacks 
             when {
                 !st.rootGranted -> "Se requiere acceso root (KernelSU / Magisk / APatch)"
                 st.mounted -> "Sesión Linux activa actualmente"
-                !st.scriptsReady -> "Falta desplegar scripts (deploy.sh --scripts-only)"
+                !st.scriptsReady -> "Sin runtime — toca «Descargar imagen» o «Instalar runtime»"
                 !st.imageExists -> "Sin imagen Linux — importa o descarga una imagen"
                 else -> "${st.distro.ifBlank { "Linux" }} · ${st.imageFstype} · /mnt/oneui: ${st.options.shareMode.envValue}"
             },

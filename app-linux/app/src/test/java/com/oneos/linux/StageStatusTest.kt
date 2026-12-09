@@ -74,4 +74,39 @@ class StageStatusTest {
         assertEquals("plasma-mobile", entries[0].distro)
         assertTrue(entries[0].isGzipped)
     }
+
+    @Test
+    fun pairsStageBundleWithMatchingDeviceImage() {
+        val stageSha = "57d4097d1548e7076a67db1649d108f00059c42993242fd9316be2a9ac60c48a"
+        val imgSha = "e678ed1d603dc1f603e1828793553588d1483dfef7eecaed7ada02f1bac2fd1d"
+        val json = """
+            [
+              {
+                "tag_name": "v0.1.0-pre1",
+                "assets": [
+                  {
+                    "name": "oneos-s25-stage-v0.1.0-pre1.tar.gz",
+                    "browser_download_url": "https://github.com/crisazas/OneOS/releases/download/v0.1.0-pre1/oneos-s25-stage-v0.1.0-pre1.tar.gz",
+                    "size": 21000000,
+                    "digest": "sha256:$stageSha"
+                  },
+                  {
+                    "name": "oneos-s25-plasma-mobile-v0.1.0-pre1.ext4.gz",
+                    "browser_download_url": "https://github.com/crisazas/OneOS/releases/download/v0.1.0-pre1/oneos-s25-plasma-mobile-v0.1.0-pre1.ext4.gz",
+                    "size": 1651961085,
+                    "digest": "sha256:$imgSha"
+                  }
+                ]
+              }
+            ]
+        """.trimIndent()
+        val catalog = ImageCatalog.parseGitHubReleasesCatalog(json)
+        assertEquals(1, catalog.stages.size)
+        assertEquals("s25", catalog.stages[0].deviceId)
+        assertEquals(stageSha, catalog.stages[0].expectedSha256)
+        assertEquals(1, catalog.images.size)
+        assertEquals("s25", catalog.images[0].deviceId)
+        assertEquals(imgSha, catalog.images[0].expectedSha256)
+        assertEquals(catalog.stages[0], catalog.images[0].stageBundle)
+    }
 }

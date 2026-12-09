@@ -50,6 +50,15 @@ class LinuxStageManager(private val context: Context) {
         return shell.run(*args.toTypedArray(), timeoutSeconds = 600L)
     }
 
+    fun installStageFile(
+        sourceFile: File,
+        expectedSha256: String? = null,
+    ): ShellResult {
+        val args = mutableListOf("install-stage", sourceFile.absolutePath)
+        if (!expectedSha256.isNullOrBlank()) args.add(expectedSha256.lowercase())
+        return shell.run(*args.toTypedArray(), timeoutSeconds = 180L)
+    }
+
     fun importFromUri(
         resolver: ContentResolver,
         uri: Uri,

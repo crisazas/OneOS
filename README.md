@@ -60,13 +60,11 @@ See [app-linux/README.md](app-linux/README.md) for build and usage details.
 
 ## Quick Start (Galaxy S25)
 
-### Option A: Use a Prerelease Image + `app-linux`
-1. Download `oneos-linux-app-*.apk` and `oneos-s25-plasma-mobile-*.ext4.gz` from [GitHub Releases](https://github.com/crisazas/OneOS/releases).
-2. Stage the device scripts & host/guest binaries once over ADB (in One UI with root):
-   ```sh
-   sh linux/common/deploy.sh --device s25 --distro plasma-mobile --scripts-only
-   ```
-3. Open **OneOS Linux** (`com.oneos.linux`) on the phone, import the `.ext4.gz` image (either from **GitHub Releases** or **Importar imagen local**), verify the `SHA-256`, and tap **Iniciar Linux**.
+### Option A: Zero-PC Install via `app-linux` + GitHub Releases
+1. Install `oneos-linux-app-*.apk` from [GitHub Releases](https://github.com/crisazas/OneOS/releases) on your rooted Galaxy S25 (KernelSU / Magisk / APatch).
+2. Open **OneOS Linux** (`com.oneos.linux`), grant root access, and tap **Descargar imagen desde Releases / URL** → **Buscar en GitHub Releases (`crisazas/OneOS`)**.
+3. Pick `oneos-s25-plasma-mobile-*.ext4.gz`: the app **automatically** downloads, SHA-256 verifies, and installs both the **S25 runtime (`oneos-s25-stage-*.tar.gz`, ~20 MB)** and the **Plasma Mobile rootfs image** in-place — **zero PC, zero ADB**.
+4. Tap **Iniciar Linux**! (Default user/PIN: `x400` / `0000`. Return to One UI anytime by holding **Volume Up + Volume Down for 3 seconds** or tapping **Volver a One UI**.)
 
 ### Option B: 100% Reproducible Build from Source
 Requirements on an Ubuntu/Debian x86_64 host: `qemu-user-static`, `e2fsprogs`, `gcc-aarch64-linux-gnu`, `meson`, `ninja-build`, Android NDK r28c (or use the pinned build container in [linux/docker/README.md](linux/docker/README.md)).

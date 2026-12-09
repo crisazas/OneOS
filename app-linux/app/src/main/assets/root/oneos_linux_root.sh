@@ -211,7 +211,90 @@ case "$cmd" in
                 printf 'ONEOS_DISTRO=ubuntu\nONEOS_LIBDIR=/usr/lib/aarch64-linux-gnu\nONEOS_VULKAN_ICD=/usr/share/vulkan/icd.d/virtio_icd.json\nONEOS_MAXFR=zero\nONEOS_NEED_SYNCFD_SHIM=1\n' > "$LSTAGE/distro.env" ;;
         esac
         chmod 644 "$LSTAGE/distro.env"
+        if [ "$fstype" = "ext4" ] && { [ "$distro" = "plasma-mobile" ] || [ "$distro" = "omarchy" ]; }; then
+            : > "$LSTAGE/direct-rw"
+            chmod 644 "$LSTAGE/direct-rw"
+        elif [ "$fstype" = "erofs" ]; then
+            rm -f "$LSTAGE/direct-rw"
+        fi
         echo "OK:$fstype:$got_sha"
+        ;;
+
+    install-stage)
+        src=${2:-}
+        want_sha=${3:-}
+        [ -n "$src" ] && [ -f "$src" ] || die "source stage archive missing"
+        case "$src" in
+            /data/user/*/com.oneos.linux/*|/data/data/com.oneos.linux/*|/data/local/tmp/*|/storage/emulated/0/*|/sdcard/*) ;;
+            *) die "refusing stage archive outside allowed app/storage directories: $src" ;;
+        esac
+        is_mounted && die "a Linux session is currently mounted ($ROOTFS); return to One UI first"
+
+        got_sha=$(sha256sum "$src" | awk '{print $1}')
+        if [ -n "$want_sha" ] && [ "$got_sha" != "$want_sha" ]; then
+            die "stage SHA-256 mismatch (expected $want_sha, got $got_sha)"
+        fi
+
+        tmp="/data/local/tmp/oneos_stage_extract.$$"
+        trap 'rm -rf "$tmp"' EXIT
+        rm -rf "$tmp" && mkdir -p "$tmp"
+        if [ -n "$BB" ]; then
+            "$BB" tar -C "$tmp" -xzf "$src"
+        else
+            tar -C "$tmp" -xzf "$src"
+        fi
+
+        # Validate archive integrity before touching /data/local/tmp/oneos
+        [ -f "$tmp/oneos_switch.sh" ] && [ -f "$tmp/guest_prepare.sh" ] && [ -f "$tmp/guest_start.sh" ] && \
+            [ -f "$tmp/linux/device.env" ] && [ -f "$tmp/linux/session-inner.sh" ] && [ -f "$tmp/linux/session/common.sh" ] \
+            || die "invalid OneOS stage archive (missing required runtime scripts)"
+
+        mkdir -p "$STAGE" "$LSTAGE"
+        # Copy top-level switcher scripts & helpers (never touches system.raw, data/, logs/, rootfs.id, persist.img)
+        for f in "$tmp"/*; do
+            [ -e "$f" ] || continue
+            bn=${f##*/}
+            case "$bn" in
+                linux|system.raw|data|logs|rootfs|persist.img|rootfs.id|rootfs.distro) continue ;;
+            esac
+            cp -af "$f" "$STAGE/$bn"
+            chown 0:0 "$STAGE/$bn" 2>/dev/null || true
+        done
+        chmod 755 "$STAGE"/*.sh 2>/dev/null || true
+        for exe in zygote_exec oneos_btaudio; do
+            [ -f "$STAGE/$exe" ] && chmod 755 "$STAGE/$exe" || true
+        done
+
+        # Replace managed runtime subdirectories cleanly, preserving user.env and direct-rw
+        for sub in session lib turnip vpu-ffmpeg libcamera groups mesa25 hybris; do
+            rm -rf "$LSTAGE/$sub"
+            if [ -d "$tmp/linux/$sub" ]; then
+                mv -f "$tmp/linux/$sub" "$LSTAGE/$sub"
+            fi
+        done
+        for f in "$tmp/linux"/*; do
+            [ -e "$f" ] || continue
+            bn=${f##*/}
+            case "$bn" in
+                user.env|direct-rw|session|lib|turnip|vpu-ffmpeg|libcamera|groups|mesa25|hybris) continue ;;
+            esac
+            cp -af "$f" "$LSTAGE/$bn"
+        done
+        for exe in session-inner.sh display.sh keys pend capture inputd wlhost x400vt x400-loopdio oneos-privd oneos-privc; do
+            [ -f "$LSTAGE/$exe" ] && chmod 755 "$LSTAGE/$exe" || true
+        done
+        chown -R 0:0 "$LSTAGE" 2>/dev/null || true
+        chown 0:0 "$STAGE" "$STAGE"/*.sh 2>/dev/null || true
+        chmod -R a+rX "$LSTAGE/session" "$LSTAGE/groups" 2>/dev/null || true
+        for optdir in turnip vpu-ffmpeg libcamera; do
+            [ -d "$LSTAGE/$optdir" ] && chmod -R a+rX "$LSTAGE/$optdir" 2>/dev/null || true
+        done
+
+        s_dev=$(sed -n 's/^DEVICE_ID=//p' "$LSTAGE/device.env" | tr -d '"' | head -n 1 || true)
+        s_rev=$(sed -n 's/^git_rev=//p' "$LSTAGE/BUILD.stamp" | head -n 1 || true)
+        rm -rf "$tmp"
+        trap - EXIT
+        echo "OK:${s_dev:-unknown}:${s_rev:-unknown}:$got_sha"
         ;;
 
     launch)

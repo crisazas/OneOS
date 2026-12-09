@@ -21,6 +21,7 @@ class MainPreferencesFragment : PreferenceFragmentCompat() {
         fun refreshStatus()
         fun currentStatusSnapshot(): StageStatus?
         fun onOptionsChanged(newOptions: LinuxOptions)
+        fun onRequestInstallStage()
         fun onRequestImportImage()
         fun onRequestDownloadImage()
         fun onRequestOpenLogs()
@@ -76,8 +77,16 @@ class MainPreferencesFragment : PreferenceFragmentCompat() {
             summary = "Consultando…"
             setOnPreferenceClickListener { host?.refreshStatus(); true }
         }
+        val prefInstallStage = Preference(ctx).apply {
+            key = "pref_install_stage"
+            isPersistent = false
+            title = getString(R.string.pref_install_stage_title)
+            summary = getString(R.string.pref_install_stage_summary)
+            setOnPreferenceClickListener { host?.onRequestInstallStage(); true }
+        }
         catStatus.addPreference(prefDevice)
         catStatus.addPreference(prefStage)
+        catStatus.addPreference(prefInstallStage)
 
         // 2. Linux image category
         val catImage = PreferenceCategory(ctx).apply {

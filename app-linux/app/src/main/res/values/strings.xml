@@ -12,12 +12,14 @@
     <string name="cat_tools">Diagnóstico y mantenimiento</string>
 
     <string name="pref_device_title">Dispositivo y perfil</string>
-    <string name="pref_stage_title">Estado de staging</string>
+    <string name="pref_stage_title">Estado del runtime (staging)</string>
+    <string name="pref_install_stage_title">Instalar / actualizar runtime sin PC</string>
+    <string name="pref_install_stage_summary">Descarga e instala scripts y binarios desde GitHub Releases (~20 MB)</string>
     <string name="pref_image_title">Imagen actual (system.raw)</string>
     <string name="pref_import_image_title">Importar imagen local (.ext4 / .erofs)</string>
     <string name="pref_import_image_summary">Selecciona una imagen Linux desde el almacenamiento del teléfono</string>
     <string name="pref_download_image_title">Descargar imagen desde Releases / URL</string>
-    <string name="pref_download_image_summary">Descarga desde GitHub Releases o una URL HTTPS directa (.ext4 / .erofs / .gz)</string>
+    <string name="pref_download_image_summary">Instalación completa sin PC: descarga runtime + imagen desde GitHub Releases</string>
 
     <string name="pref_share_title">Almacenamiento de One UI (/mnt/oneui)</string>
     <string name="pref_de_title">Entorno de escritorio</string>
