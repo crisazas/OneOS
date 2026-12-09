@@ -6,8 +6,9 @@
 #       - fast:   Pause display only (< 1s return to One UI)
 #       - freeze: (default) Trim background apps + SIGSTOP user apps, One UI Home & SystemUI
 #                 (~0% UI CPU, frees ~2-3 GB RAM, < 1s return; keeps AAudio, VPU, Wi-Fi/5G alive)
-#       - full:   Full OneOS mode: stop zygote/zygote64 too (frees ~4-5 GB RAM, 0% Android framework;
-#                 keeps AAudio, Qualcomm MediaCodec HAL & active Wi-Fi/5G alive; ~15-20s return)
+#       - full:   Full OneOS mode (One UI 7 watchdog-safe): kill user apps (u0_a*) + freeze
+#                 One UI Home & SystemUI + drop_caches/compact_memory (0% Android UI CPU, max RAM,
+#                 keeps zygote/system_server alive so Samsung watchdog never reboots; < 1s return)
 #  3. Wakes Samsung sec_tsp multitouch digitizer (2,1)
 #  4. Launches oneos-win-drm on /dev/dri/card0 (USB-C DP-1 DeX preferred, DSI-1 landscape fallback)
 #  5. On Vol+ + Vol- (1.5 s) or exit, drops DRM master and restores One UI cleanly.
@@ -30,7 +31,7 @@ Options:
   --mode fast|freeze|full   One UI background handling (default: freeze)
   --fast                    Alias for --mode fast (pause display only, <1s return)
   --freeze                  Alias for --mode freeze (kill bg apps + freeze One UI/apps, <1s return)
-  --full                    Alias for --mode full (stop zygote/framework, max RAM, ~15-20s return)
+  --full                    Alias for --mode full (kill user apps + freeze One UI + compact RAM, <1s return)
   --port PORT               RFB/VNC port on device (default: 5900=simplefb, 5901=gpu-0)
   --push                    Push out/windows/display/oneos-win-drm to S25 before switching
   -h, --help                Show this help
@@ -107,15 +108,25 @@ if [ "\${SWITCH_MODE}" = "freeze" ]; then
     fi
     echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
 elif [ "\${SWITCH_MODE}" = "full" ]; then
-    echo "==> [full] Stopping Android zygote/framework (keeping AAudio, Qualcomm MediaCodec HAL & active network alive)..."
-    for z in zygote zygote64 zygote_secondary zygote_next; do
-        if [ "\$(getprop init.svc.\$z 2>/dev/null)" = "running" ]; then
-            setprop ctl.stop "\$z" 2>/dev/null || true
-            STOPPED_ZYGOTES="\${STOPPED_ZYGOTES} \$z"
-        fi
-    done
-    sleep 1
+    echo "==> [full] Reclaiming max RAM (deep-killing user apps + freezing One UI/SystemUI; keeping zygote/AAudio/VPU/Wi-Fi alive)..."
+    am kill-all 2>/dev/null || true
+    KILL_PIDS="\$(ps -A -o PID,USER,NAME | awk '
+        NR==1 { next }
+        \$3 ~ /(crosvm|dnsmasq|adbd|oneos-win-drm|audioserver|mediaserver|mediacodec|surfaceflinger|system_server|zygote|ksud|magisk|kernelsu)/ { next }
+        \$2 ~ /^u0_a[0-9]+$/ { printf "%s ", \$1 }
+    ')"
+    if [ -n "\${KILL_PIDS}" ]; then
+        kill -9 \${KILL_PIDS} 2>/dev/null || true
+    fi
+    FROZEN_PIDS="\$(ps -A -o PID,USER,NAME | awk '
+        NR==1 { next }
+        \$3 == "com.sec.android.app.launcher" || \$3 == "com.android.systemui" { printf "%s ", \$1 }
+    ')"
+    if [ -n "\${FROZEN_PIDS}" ]; then
+        kill -STOP \${FROZEN_PIDS} 2>/dev/null || true
+    fi
     echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+    echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true
 fi
 
 echo "==> Pausing SurfaceFlinger + \${COMPOSER_SVC:-none} for direct DRM/KMS..."
