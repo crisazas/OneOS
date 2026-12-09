@@ -1067,7 +1067,10 @@ static void apply_screen_blank_state(void) {
         g_pending_lock_after_blank = false;
         if (do_lock && g_bus) {
             sd_bus_emit_signal(g_bus, "/org/freedesktop/login1/session/c1", "org.freedesktop.login1.Session", "Lock", "");
-            sd_bus_emit_signal(g_bus, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PrepareForSleep", "b", 1);
+            // Do NOT emit org.freedesktop.login1.Manager.PrepareForSleep(true) on smartphone screen-off:
+            // NetworkManager subscribes to PrepareForSleep and tears down wlan0 (nl80211 deinit + route
+            // flush in table 1044), racing with QCA WoWLAN no-deauth on quick screen-off/on and dropping
+            // internet while Wi-Fi still appears connected. Session.Lock already locks kscreenlocker cleanly.
             // Hold wakelock briefly (2s) so kscreenlocker finishes locking in the dark before kernel s2idle/mem sleep
             g_wakelock_until = time(NULL) + 2;
         } else {
@@ -1093,8 +1096,6 @@ static void apply_screen_blank_state(void) {
         bl_write_int(target);
         write_small_file("/run/x400-hw/screen_off", "0\n");
         g_ab_last_written = target;
-        if (g_bus)
-            sd_bus_emit_signal(g_bus, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PrepareForSleep", "b", 0);
         // If waking onto the lockscreen (e.g. checking clock/notifications), auto-blank again after 30s if not unlocked
         if (g_sess_locked && !g_dp_connected && !g_earpiece_active)
             g_lock_blank_at = time(NULL) + 30;
@@ -1571,7 +1572,7 @@ static int l1_mgr_prop(sd_bus *bus, const char *path, const char *iface, const c
     if (strcmp(prop, "LidClosed") == 0)            return sd_bus_message_append(reply, "b", 0);
     if (strcmp(prop, "OnExternalPower") == 0)      return sd_bus_message_append(reply, "b", 0);
     if (strcmp(prop, "PreparingForShutdown") == 0) return sd_bus_message_append(reply, "b", 0);
-    if (strcmp(prop, "PreparingForSleep") == 0)    return sd_bus_message_append(reply, "b", g_power_blanked ? 1 : 0);
+    if (strcmp(prop, "PreparingForSleep") == 0)    return sd_bus_message_append(reply, "b", 0);
     if (strcmp(prop, "IdleHint") == 0)             return sd_bus_message_append(reply, "b", 0);
     if (strcmp(prop, "NCurrentInhibitors") == 0)   return sd_bus_message_append(reply, "t", (uint64_t)0);
     return -ENOENT;
