@@ -89,6 +89,7 @@ elif [ "$(detect_img_fstype)" = "ext4" ] && { [ "${ONEOS_DIRECT_RW:-${X400_DIREC
         $BB losetup -d "$LOOP"
         exit 3
     }
+    chmod 755 "$ROOTFS" "$ROOTFS/usr" "$ROOTFS/usr/bin" "$ROOTFS/usr/lib" 2>/dev/null || true
     echo "Direct RW ext4 mounted on $ROOTFS ($LOOP, no overlayfs, $(df -h "$ROOTFS" | tail -n 1 | tr -s ' ' | cut -d' ' -f4) free)"
 else
     PERSIST_ON=1
@@ -152,6 +153,7 @@ else
         done
         attach_image "$ROOTFS"
     else
+        chmod 755 "$ROOTFS" "$ROOTFS/usr" "$ROOTFS/usr/bin" "$ROOTFS/usr/lib" 2>/dev/null || true
         echo "Persistent layer: $(du -sk "$PMNT/up" | cut -f1) KB written so far, $(df -k "$PMNT" | tail -n 1 | tr -s ' ' | cut -d' ' -f4) KB free in it"
     fi
 fi

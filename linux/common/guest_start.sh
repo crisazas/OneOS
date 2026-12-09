@@ -551,3 +551,10 @@ rm -f "$STAGE/data/oneos_rec_stop" 2>/dev/null
 while kill -0 $DESK 2>/dev/null; do sleep 5; done
 for f in kwin.log wlhost.log cosmic-session.log labwc.log oneos-dex-session.log oneos-privd.log; do [ -f "$R/tmp/$f" ] && cp "$R/tmp/$f" "$D/logs/$f" 2>/dev/null; done
 say "desktop session ended"
+if [ ! -e "$STAGE/data/oneos_rec_stop" ] && [ -x "$STAGE/return_to_oneui.sh" ]; then
+    say "desktop session exited unexpectedly — triggering automatic in-place return to One UI"
+    mkdir -p "$STAGE/logs" 2>/dev/null || true
+    "$BB" nsenter -t 1 -m -- "$BB" setsid /system/bin/sh -c \
+        "cd '$STAGE' && ONEOS_RETURN_MODE=inplace exec /system/bin/sh '$STAGE/return_to_oneui.sh' > '$STAGE/logs/auto_crash_return.log' 2>&1" \
+        </dev/null >/dev/null 2>&1 &
+fi
