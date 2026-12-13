@@ -7,7 +7,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 STAGE="/data/local/tmp/oneos-ios"
-MEM_MIB="${MEM_MIB:-0}"        # 0 = auto-fit inside gh_hugepage_reserve pool_avail
+MEM_MIB="${MEM_MIB:-0}"        # 0 = auto-fit inside gh_hugepage_reserve pool (dedicated + CMA)
+MAX_MEM_MIB="${MAX_MEM_MIB:-6144}" # Default auto-fit ceiling: 6 GiB for iOS 27 (override with --mem)
 VCPUS="${VCPUS:-4}"
 # 1:1 Snapdragon 8 Elite (SM8750) vCPU pinning: guest E-cluster (0,1) -> Oryon 3.53 GHz (cpu2,3),
 # guest P-cluster (2,3) -> Oryon Prime 4.47 GHz (cpu6,7); keeps cpu0,1,4,5 free for host v_gpu/blk/One UI.
@@ -20,20 +21,23 @@ STAGE_ONLY=0
 ATTACH_IMAGES=1
 ENABLE_GPU=1
 ENABLE_AUDIO=0
+SQUEEZE_ZRAM=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --mem) MEM_MIB="$2"; shift 2 ;;
+        --max-mem) MAX_MEM_MIB="$2"; shift 2 ;;
         --cpus) VCPUS="$2"; shift 2 ;;
         --cpu-affinity) CPU_AFFINITY="$2"; shift 2 ;;
         --no-pin) CPU_AFFINITY=""; shift ;;
+        --squeeze-zram) SQUEEZE_ZRAM=1; shift ;;
         --stage-only) STAGE_ONLY=1; shift ;;
         --with-images) ATTACH_IMAGES=1; shift ;;
         --no-images) ATTACH_IMAGES=0; shift ;;
         --gpu) ENABLE_GPU=1; shift ;;
         --no-gpu) ENABLE_GPU=0; shift ;;
         --audio) ENABLE_AUDIO=1; shift ;;
-        *) echo "Usage: $0 [--mem MiB] [--cpus 4] [--cpu-affinity MAP|--no-pin] [--stage-only] [--no-images] [--gpu|--no-gpu] [--audio]" >&2; exit 2 ;;
+        *) echo "Usage: $0 [--mem MiB] [--max-mem 6144] [--cpus 4] [--cpu-affinity MAP|--no-pin] [--squeeze-zram] [--stage-only] [--no-images] [--gpu|--no-gpu] [--audio]" >&2; exit 2 ;;
     esac
 done
 
@@ -93,17 +97,34 @@ fi
 lsmod | grep -q gunyah_host_share || insmod ${STAGE}/mods/gunyah-host-share-gki-6.6.ko
 lsmod | grep -q gh_unmovable      || insmod ${STAGE}/mods/gh-unmovable-gki-6.6.ko
 lsmod | grep -q udmabuf           || insmod ${STAGE}/mods/udmabuf-gki-6.6.ko
-cat /sys/module/gh_hugepage_reserve/parameters/pool_avail 2>/dev/null || echo 0
+if [ \"${SQUEEZE_ZRAM}\" = \"1\" ]; then
+    echo 180 > /proc/sys/vm/swappiness 2>/dev/null || true
+    am kill-all 2>/dev/null || true
+    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+    echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true
+    echo 1 > /sys/module/gh_hugepage_reserve/parameters/manual_refill 2>/dev/null || true
+    sleep 2
+fi
+# Prefer pool_avail_cma_able (dedicated + v10/v11 CMA reservoir) when present
+AVAIL=\$(cat /sys/module/gh_hugepage_reserve/parameters/pool_avail_cma_able 2>/dev/null || cat /sys/module/gh_hugepage_reserve/parameters/pool_avail 2>/dev/null || echo 0)
+echo \"\$AVAIL\"
 '" | tr -d '\r\n ')"
 
 POOL_MIB=$(( POOL_AVAIL * 2 ))
 if [ "${MEM_MIB}" = "0" ]; then
-    # Reserve 64 MiB headroom for pre-alloc drm-host-mb + alignment so MEM_ACCEPT stays 100% in 2 MiB hugepages
+    # Reserve 96 MiB headroom for pre-alloc drm-host-mb + alignment so MEM_ACCEPT stays 100% in 2 MiB hugepages
     MEM_MIB=$(( ((POOL_MIB - 96) / 64) * 64 ))
-    [ "${MEM_MIB}" -gt 3584 ] && MEM_MIB=3584
-    [ "${MEM_MIB}" -lt 2048 ] && MEM_MIB=2048
+    [ "${MEM_MIB}" -gt "${MAX_MEM_MIB}" ] && MEM_MIB="${MAX_MEM_MIB}"
+    if [ "${MEM_MIB}" -lt 2048 ]; then
+        if [ "${POOL_MIB}" -ge 1024 ]; then
+            echo "    WARNING: hugepage pool is low (${POOL_MIB} MiB); clamping to 1664 MiB to avoid Gunyah MEM_ACCEPT err=0x9 (reboot/Soft Restart refreshes full pool)." >&2
+            MEM_MIB=1664
+        else
+            MEM_MIB=2048
+        fi
+    fi
 fi
-echo "    pool_avail=${POOL_AVAIL} (${POOL_MIB} MiB) -> VM --mem ${MEM_MIB} MiB"
+echo "    pool_avail_cma_able=${POOL_AVAIL} (${POOL_MIB} MiB) -> VM --mem ${MEM_MIB} MiB"
 
 EXTRA_ARGS=""
 if [ "${ATTACH_IMAGES}" = "1" ]; then

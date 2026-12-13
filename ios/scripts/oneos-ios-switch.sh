@@ -22,6 +22,8 @@ STAGE="/data/local/tmp/oneos-ios"
 VNC_PORT="${ONEOS_IOS_VNC_PORT:-5900}"
 MODE="${ONEOS_IOS_SWITCH_MODE:-freeze}" # fast | freeze | full
 PUSH=0
+DETACH=0
+WAIT_DISPLAY=0
 
 usage() {
     cat <<'EOF'
@@ -31,8 +33,10 @@ Options:
   --mode fast|freeze|full   One UI background handling (default: freeze)
   --fast                    Alias for --mode fast (pause display only, <1s return)
   --freeze                  Alias for --mode freeze (kill bg apps + freeze One UI/apps, <1s return)
-  --full                    Alias for --mode full (kill user apps + freeze One UI + compact RAM, <1s return)
-  --port PORT               RFB/VNC port on device (default: 5900=simplefb, 5901=gpu-0)
+  --full                    Alias for --mode full (kill user apps + zram squeeze + freeze One UI, <1s return)
+  --wait-display            Wait for Gunyah MEM_ACCEPT & Adreno 830 frame before taking OLED (prevents black screen)
+  --detach                  Run detached on S25 (safe to unplug USB; Vol+ + Vol- 1.5s restores One UI)
+  --port PORT               RFB/VNC port on device (default: 5900)
   --push                    Push out/ios/display/oneos-ios-drm to S25 before switching
   -h, --help                Show this help
 EOF
@@ -40,13 +44,15 @@ EOF
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --push)   PUSH=1; shift ;;
-        --port)   VNC_PORT="${2:-5900}"; shift 2 ;;
-        --mode)   MODE="${2:-freeze}"; shift 2 ;;
-        --fast)   MODE="fast"; shift ;;
-        --freeze) MODE="freeze"; shift ;;
-        --full)   MODE="full"; shift ;;
-        -h|--help) usage; exit 0 ;;
+        --push)         PUSH=1; shift ;;
+        --detach)       DETACH=1; shift ;;
+        --wait-display) WAIT_DISPLAY=1; shift ;;
+        --port)         VNC_PORT="${2:-5900}"; shift 2 ;;
+        --mode)         MODE="${2:-freeze}"; shift 2 ;;
+        --fast)         MODE="fast"; shift ;;
+        --freeze)       MODE="freeze"; shift ;;
+        --full)         MODE="full"; shift ;;
+        -h|--help)      usage; exit 0 ;;
         *) echo "ERROR: unknown arg: $1" >&2; usage >&2; exit 2 ;;
     esac
 done
@@ -62,14 +68,39 @@ if [ "${PUSH}" = "1" ]; then
     adb push "${BIN}" "${STAGE}/oneos-ios-drm" >/dev/null
 fi
 
-echo "==> Switching S25 display to OneOS iOS (mode=${MODE}, port=${VNC_PORT}; hold Vol+ + Vol- 1.5s to return to One UI)..."
-adb shell su -c sh <<EOF
-set -e
-chmod +x "${STAGE}/oneos-ios-drm"
+if [ "${WAIT_DISPLAY}" = "1" ]; then
+    echo "==> Waiting for Gunyah MEM_ACCEPT & Adreno 830 frame before claiming OLED..."
+    adb shell "su -c '
+    for i in \$(seq 1 36); do
+        if grep -Eq \"SHIM DIED|refused MEM_ACCEPT|panic\(|Kernel data abort\" ${STAGE}/logs/crosvm.log ${STAGE}/logs/console.log ${STAGE}/logs/sbsa.log 2>/dev/null; then
+            echo \"ERROR: iOS VM failed to boot (check ${STAGE}/logs/crosvm.log and sbsa.log)\" >&2
+            grep -E \"SHIM DIED|refused MEM_ACCEPT|panic\(|Kernel data abort\" ${STAGE}/logs/crosvm.log ${STAGE}/logs/console.log ${STAGE}/logs/sbsa.log 2>/dev/null | tail -n 5 >&2
+            exit 10
+        fi
+        if grep -q \"oneios-display: frame 17 \" ${STAGE}/logs/sbsa.log 2>/dev/null; then
+            echo \"    Adreno 830 Lock Screen live at t+\$((i*5))s!\"
+            exit 0
+        fi
+        sleep 5
+    done
+    echo \"ERROR: Timed out waiting for Adreno 830 display frame\" >&2
+    exit 20
+    '"
+fi
 
+echo "==> Switching S25 display to OneOS iOS (mode=${MODE}, port=${VNC_PORT}, detach=${DETACH}; hold Vol+ + Vol- 1.5s to return to One UI)..."
+SWITCH_SCRIPT="$(mktemp)"
+trap 'rm -f "${SWITCH_SCRIPT}"' EXIT
+cat > "${SWITCH_SCRIPT}" <<EOF
+#!/system/bin/sh
+set -e
+STAGE="${STAGE}"
+VNC_PORT="${VNC_PORT}"
 SWITCH_MODE="${MODE}"
 FROZEN_PIDS=""
 STOPPED_ZYGOTES=""
+ORIG_SWAPPINESS="\$(cat /proc/sys/vm/swappiness 2>/dev/null || echo 100)"
+chmod +x "\${STAGE}/oneos-ios-drm"
 
 COMPOSER_SVC=""
 for c in vendor.qti.hardware.display.composer-service vendor.composer-hal-3-0 vendor.hwcomposer-3-0 vendor.hwcomposer-2-4; do
@@ -79,6 +110,7 @@ done
 
 restore_oneui() {
     echo "==> Restoring One UI (mode=\${SWITCH_MODE})..."
+    echo "\${ORIG_SWAPPINESS}" > /proc/sys/vm/swappiness 2>/dev/null || true
     if [ -n "\${FROZEN_PIDS}" ]; then
         kill -CONT \${FROZEN_PIDS} 2>/dev/null || true
     fi
@@ -97,7 +129,6 @@ trap restore_oneui EXIT INT TERM
 if [ "\${SWITCH_MODE}" = "freeze" ]; then
     echo "==> [freeze] Trimming background apps and freezing One UI user processes (keeping AAudio, VPU & Wi-Fi/5G alive)..."
     am kill-all 2>/dev/null || true
-    # Collect user app UIDs (u0_a*) plus One UI launcher/SystemUI, excluding critical audio/media/shell/root daemons
     FROZEN_PIDS="\$(ps -A -o PID,USER,NAME | awk '
         NR==1 { next }
         \$3 ~ /(crosvm|dnsmasq|adbd|oneos-ios-drm|audioserver|mediaserver|mediacodec|surfaceflinger|system_server)/ { next }
@@ -108,7 +139,8 @@ if [ "\${SWITCH_MODE}" = "freeze" ]; then
     fi
     echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
 elif [ "\${SWITCH_MODE}" = "full" ]; then
-    echo "==> [full] Reclaiming max RAM (deep-killing user apps + freezing One UI/SystemUI; keeping zygote/AAudio/VPU/Wi-Fi alive)..."
+    echo "==> [full] Reclaiming max RAM (zram swappiness=180 + deep-killing user apps + freezing One UI/SystemUI; keeping zygote/AAudio/VPU/Wi-Fi alive)..."
+    echo 180 > /proc/sys/vm/swappiness 2>/dev/null || true
     am kill-all 2>/dev/null || true
     KILL_PIDS="\$(ps -A -o PID,USER,NAME | awk '
         NR==1 { next }
@@ -147,5 +179,12 @@ fi
 # Wake Samsung sec_tsp multitouch digitizer when HWC stops
 [ -w /sys/class/sec/tsp/enabled ] && echo 2,1 > /sys/class/sec/tsp/enabled 2>/dev/null || true
 
-"${STAGE}/oneos-ios-drm" --host 127.0.0.1 --port "${VNC_PORT}" --drm /dev/dri/card0
+"\${STAGE}/oneos-ios-drm" --host 127.0.0.1 --port "\${VNC_PORT}" --drm /dev/dri/card0
 EOF
+
+adb push "${SWITCH_SCRIPT}" "${STAGE}/run-switch.sh" >/dev/null
+if [ "${DETACH}" = "1" ]; then
+    adb shell "su -c 'chmod 755 ${STAGE}/run-switch.sh && nohup setsid sh ${STAGE}/run-switch.sh >${STAGE}/logs/switch.log 2>&1 </dev/null & sleep 3 && cat ${STAGE}/logs/switch.log'"
+else
+    adb shell "su -c 'chmod 755 ${STAGE}/run-switch.sh && sh ${STAGE}/run-switch.sh'"
+fi

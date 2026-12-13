@@ -18,6 +18,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -288,6 +289,7 @@ typedef struct {
     int fd;
     uint16_t w, h;
     uint32_t *fb; /* host-endian XRGB8888, w*h */
+    pthread_mutex_t tx_lock;
 } rfb_ctx_t;
 
 static int recv_exact(int fd, void *buf, size_t n) {
@@ -320,46 +322,46 @@ static int send_all(int fd, const void *buf, size_t n) {
 }
 
 static int rfb_connect(rfb_ctx_t *r, const char *host, int port) {
-    memset(r, 0, sizeof(*r));
-    r->fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (r->fd < 0) return -1;
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
     int one = 1;
-    setsockopt(r->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    int rcvbuf = 16 * 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
     inet_pton(AF_INET, host, &addr.sin_addr);
-    if (connect(r->fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        close(r->fd);
-        r->fd = -1;
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
         return -1;
     }
 
     char ver[12];
-    if (recv_exact(r->fd, ver, 12) < 0) goto fail;
-    if (send_all(r->fd, "RFB 003.008\n", 12) < 0) goto fail;
+    if (recv_exact(fd, ver, 12) < 0) goto fail;
+    if (send_all(fd, "RFB 003.008\n", 12) < 0) goto fail;
 
     uint8_t ntypes = 0;
-    if (recv_exact(r->fd, &ntypes, 1) < 0 || ntypes == 0) goto fail;
+    if (recv_exact(fd, &ntypes, 1) < 0 || ntypes == 0) goto fail;
     uint8_t types[256];
-    if (recv_exact(r->fd, types, ntypes) < 0) goto fail;
+    if (recv_exact(fd, types, ntypes) < 0) goto fail;
     uint8_t sec = 1; /* SecurityType None */
-    if (send_all(r->fd, &sec, 1) < 0) goto fail;
+    if (send_all(fd, &sec, 1) < 0) goto fail;
     uint32_t sres = 1;
-    if (recv_exact(r->fd, &sres, 4) < 0 || ntohl(sres) != 0) goto fail;
+    if (recv_exact(fd, &sres, 4) < 0 || ntohl(sres) != 0) goto fail;
 
     uint8_t shared = 1;
-    if (send_all(r->fd, &shared, 1) < 0) goto fail;
+    if (send_all(fd, &shared, 1) < 0) goto fail;
     uint8_t init[24];
-    if (recv_exact(r->fd, init, 24) < 0) goto fail;
-    r->w = (uint16_t)((init[0] << 8) | init[1]);
-    r->h = (uint16_t)((init[2] << 8) | init[3]);
+    if (recv_exact(fd, init, 24) < 0) goto fail;
+    uint16_t w = (uint16_t)((init[0] << 8) | init[1]);
+    uint16_t h = (uint16_t)((init[2] << 8) | init[3]);
     uint32_t nlen = ((uint32_t)init[20] << 24) | ((uint32_t)init[21] << 16) |
                     ((uint32_t)init[22] << 8) | (uint32_t)init[23];
     if (nlen > 0) {
         char *name = malloc(nlen + 1);
-        if (!name || recv_exact(r->fd, name, nlen) < 0) { free(name); goto fail; }
+        if (!name || recv_exact(fd, name, nlen) < 0) { free(name); goto fail; }
         free(name);
     }
 
@@ -371,38 +373,54 @@ static int rfb_connect(rfb_ctx_t *r, const char *host, int port) {
         16, 8, 0,
         0, 0, 0
     };
-    if (send_all(r->fd, spf, sizeof(spf)) < 0) goto fail;
+    if (send_all(fd, spf, sizeof(spf)) < 0) goto fail;
 
     /* SetEncodings: Raw (0), CopyRect (1), DesktopSize (-223) */
     uint8_t enc[16] = {2, 0, 0, 3,
                        0, 0, 0, 0,
                        0, 0, 0, 1,
                        0xff, 0xff, 0xff, 0x21};
-    if (send_all(r->fd, enc, sizeof(enc)) < 0) goto fail;
+    if (send_all(fd, enc, sizeof(enc)) < 0) goto fail;
 
-    r->fb = calloc((size_t)r->w * (size_t)r->h, sizeof(uint32_t));
-    if (!r->fb) goto fail;
-    fprintf(stderr, "[oneos-ios-drm] Connected RFB %s:%d (%ux%u)\n", host, port, r->w, r->h);
+    uint32_t *fb = calloc((size_t)w * (size_t)h, sizeof(uint32_t));
+    if (!fb) goto fail;
+    pthread_mutex_lock(&r->tx_lock);
+    r->fd = fd;
+    r->w = w;
+    r->h = h;
+    r->fb = fb;
+    pthread_mutex_unlock(&r->tx_lock);
+    fprintf(stderr, "[oneos-ios-drm] Connected RFB %s:%d (%ux%u)\n", host, port, w, h);
     return 0;
 
 fail:
-    close(r->fd);
-    r->fd = -1;
+    close(fd);
     return -1;
 }
 
 static int rfb_request_update(rfb_ctx_t *r, bool incremental) {
+    pthread_mutex_lock(&r->tx_lock);
+    if (r->fd < 0) {
+        pthread_mutex_unlock(&r->tx_lock);
+        return -1;
+    }
     uint8_t req[10] = {
         3, incremental ? 1 : 0,
         0, 0, 0, 0,
         (uint8_t)(r->w >> 8), (uint8_t)(r->w & 0xff),
         (uint8_t)(r->h >> 8), (uint8_t)(r->h & 0xff)
     };
-    return send_all(r->fd, req, sizeof(req));
+    int rc = send_all(r->fd, req, sizeof(req));
+    pthread_mutex_unlock(&r->tx_lock);
+    return rc;
 }
 
 static void rfb_send_pointer(rfb_ctx_t *r, uint8_t mask, int x, int y) {
-    if (r->fd < 0) return;
+    pthread_mutex_lock(&r->tx_lock);
+    if (r->fd < 0) {
+        pthread_mutex_unlock(&r->tx_lock);
+        return;
+    }
     if (x < 0) x = 0;
     if (y < 0) y = 0;
     if (x >= r->w) x = r->w - 1;
@@ -413,16 +431,23 @@ static void rfb_send_pointer(rfb_ctx_t *r, uint8_t mask, int x, int y) {
         (uint8_t)((y >> 8) & 0xff), (uint8_t)(y & 0xff)
     };
     send_all(r->fd, msg, sizeof(msg));
+    pthread_mutex_unlock(&r->tx_lock);
 }
 
 static void rfb_send_key(rfb_ctx_t *r, bool down, uint32_t sym) {
-    if (r->fd < 0 || sym == 0) return;
+    if (sym == 0) return;
+    pthread_mutex_lock(&r->tx_lock);
+    if (r->fd < 0) {
+        pthread_mutex_unlock(&r->tx_lock);
+        return;
+    }
     uint8_t msg[8] = {
         4, down ? 1 : 0, 0, 0,
         (uint8_t)((sym >> 24) & 0xff), (uint8_t)((sym >> 16) & 0xff),
         (uint8_t)((sym >> 8) & 0xff),  (uint8_t)(sym & 0xff)
     };
     send_all(r->fd, msg, sizeof(msg));
+    pthread_mutex_unlock(&r->tx_lock);
 }
 
 /* Returns 1 if framebuffer updated, 0 if non-fb message, -1 on error */
@@ -683,83 +708,34 @@ static int open_evdevs(ev_dev_t *devs, int max_n) {
     return count;
 }
 
-int main(int argc, char **argv) {
-    const char *host = "127.0.0.1";
-    int port = 5900;
-    const char *drm_dev = "/dev/dri/card0";
-    int force_rotate = -1; /* -1=auto, 0=none, 1=cw90 */
+typedef struct {
+    ev_dev_t *evdevs;
+    int nev;
+    rfb_ctx_t *rfb;
+    bool rotate_cw90;
+} input_thread_arg_t;
 
-    for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
-        else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--drm") && i + 1 < argc) drm_dev = argv[++i];
-        else if (!strcmp(argv[i], "--rotate") && i + 1 < argc) force_rotate = atoi(argv[++i]);
-    }
-
-    signal(SIGINT, on_sig);
-    signal(SIGTERM, on_sig);
-
-    kms_ctx_t drm;
-    if (drm_init(&drm, drm_dev, force_rotate) < 0) return 1;
-
-    ev_dev_t evdevs[MAX_EVDEVS];
-    int nev = open_evdevs(evdevs, MAX_EVDEVS);
-
-    rfb_ctx_t rfb = {.fd = -1};
+static void *input_thread_fn(void *arg) {
+    input_thread_arg_t *in = (input_thread_arg_t *)arg;
     bool vol_up = false, vol_down = false;
     uint64_t chord_start = 0;
     bool shift_down = false;
-    int cur_x = 640, cur_y = 360;
+    int cur_x = 540, cur_y = 1170;
     uint8_t btn_mask = 0;
-    bool req_inflight = false;
 
     while (!g_stop) {
-        if (rfb.fd < 0) {
-            if (rfb_connect(&rfb, host, port) == 0) {
-                cur_x = rfb.w / 2;
-                cur_y = rfb.h / 2;
-                req_inflight = (rfb_request_update(&rfb, false) == 0);
-            }
+        struct pollfd pfds[MAX_EVDEVS];
+        for (int i = 0; i < in->nev; i++) {
+            pfds[i].fd = in->evdevs[i].fd;
+            pfds[i].events = POLLIN;
+            pfds[i].revents = 0;
         }
-
-        struct pollfd pfds[MAX_EVDEVS + 1];
-        int np = 0;
-        int rfb_idx = -1;
-        if (rfb.fd >= 0) {
-            rfb_idx = np;
-            pfds[np].fd = rfb.fd;
-            pfds[np].events = POLLIN;
-            np++;
-        }
-        int ev_base = np;
-        for (int i = 0; i < nev; i++) {
-            pfds[np].fd = evdevs[i].fd;
-            pfds[np].events = POLLIN;
-            np++;
-        }
-
-        int rc = poll(pfds, (nfds_t)np, rfb.fd < 0 ? 200 : 16);
+        int rc = poll(pfds, (nfds_t)in->nev, 20);
         if (rc < 0 && errno != EINTR) break;
 
-        if (rfb_idx >= 0 && (pfds[rfb_idx].revents & (POLLIN | POLLERR | POLLHUP))) {
-            int mr = rfb_read_msg(&rfb);
-            if (mr < 0) {
-                close(rfb.fd);
-                rfb.fd = -1;
-                free(rfb.fb);
-                rfb.fb = NULL;
-                req_inflight = false;
-            } else if (mr == 1) {
-                blit_to_drm(&drm, &rfb);
-                req_inflight = (rfb_request_update(&rfb, true) == 0);
-            }
-        } else if (rfb.fd >= 0 && !req_inflight) {
-            req_inflight = (rfb_request_update(&rfb, true) == 0);
-        }
-
-        for (int i = 0; i < nev; i++) {
-            if (!(pfds[ev_base + i].revents & POLLIN)) continue;
-            ev_dev_t *e = &evdevs[i];
+        for (int i = 0; i < in->nev; i++) {
+            if (!(pfds[i].revents & POLLIN)) continue;
+            ev_dev_t *e = &in->evdevs[i];
             struct input_event ev;
             while (read(e->fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
                 if (ev.type == EV_KEY && ev.code == KEY_VOLUMEUP) {
@@ -770,7 +746,8 @@ int main(int argc, char **argv) {
                     chord_start = (vol_up && vol_down) ? now_ms() : 0;
                 }
 
-                if (rfb.fd < 0) continue;
+                uint16_t rw = in->rfb->w, rh = in->rfb->h;
+                if (in->rfb->fd < 0 || rw == 0 || rh == 0) continue;
 
                 if (e->kind == EV_TOUCH) {
                     if (ev.type == EV_ABS) {
@@ -793,17 +770,17 @@ int main(int argc, char **argv) {
                         if (active > 0 && first >= 0) {
                             double nx = (double)(e->slot_x[first] - e->min_x) / (double)(e->max_x - e->min_x);
                             double ny = (double)(e->slot_y[first] - e->min_y) / (double)(e->max_y - e->min_y);
-                            if (drm.rotate_cw90) {
-                                cur_x = (int)(ny * rfb.w);
-                                cur_y = (int)((1.0 - nx) * rfb.h);
+                            if (in->rotate_cw90) {
+                                cur_x = (int)(ny * rw);
+                                cur_y = (int)((1.0 - nx) * rh);
                             } else {
-                                cur_x = (int)(nx * rfb.w);
-                                cur_y = (int)(ny * rfb.h);
+                                cur_x = (int)(nx * rw);
+                                cur_y = (int)(ny * rh);
                             }
                             uint8_t m = (active >= 2) ? 4 : 1; /* 2 fingers = right click */
-                            rfb_send_pointer(&rfb, m, cur_x, cur_y);
+                            rfb_send_pointer(in->rfb, m, cur_x, cur_y);
                         } else {
-                            rfb_send_pointer(&rfb, 0, cur_x, cur_y);
+                            rfb_send_pointer(in->rfb, 0, cur_x, cur_y);
                         }
                     }
                 } else if (e->kind == EV_MOUSE) {
@@ -812,24 +789,24 @@ int main(int argc, char **argv) {
                         else if (ev.code == REL_Y) cur_y += ev.value;
                         else if (ev.code == REL_WHEEL && ev.value != 0) {
                             uint8_t wb = (ev.value > 0) ? 8 : 16;
-                            rfb_send_pointer(&rfb, btn_mask | wb, cur_x, cur_y);
-                            rfb_send_pointer(&rfb, btn_mask, cur_x, cur_y);
+                            rfb_send_pointer(in->rfb, btn_mask | wb, cur_x, cur_y);
+                            rfb_send_pointer(in->rfb, btn_mask, cur_x, cur_y);
                         }
                     } else if (ev.type == EV_KEY) {
                         if (ev.code == BTN_LEFT)        btn_mask = ev.value ? (btn_mask | 1) : (btn_mask & ~1);
                         else if (ev.code == BTN_MIDDLE) btn_mask = ev.value ? (btn_mask | 2) : (btn_mask & ~2);
                         else if (ev.code == BTN_RIGHT)  btn_mask = ev.value ? (btn_mask | 4) : (btn_mask & ~4);
                     } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
-                        if (cur_x < 0) cur_x = 0; if (cur_x >= rfb.w) cur_x = rfb.w - 1;
-                        if (cur_y < 0) cur_y = 0; if (cur_y >= rfb.h) cur_y = rfb.h - 1;
-                        rfb_send_pointer(&rfb, btn_mask, cur_x, cur_y);
+                        if (cur_x < 0) cur_x = 0; if (cur_x >= rw) cur_x = rw - 1;
+                        if (cur_y < 0) cur_y = 0; if (cur_y >= rh) cur_y = rh - 1;
+                        rfb_send_pointer(in->rfb, btn_mask, cur_x, cur_y);
                     }
                 } else if (e->kind == EV_KBD && ev.type == EV_KEY) {
                     if (ev.code == KEY_LEFTSHIFT || ev.code == KEY_RIGHTSHIFT)
                         shift_down = (ev.value != 0);
                     if (ev.value == 0 || ev.value == 1 || ev.value == 2) {
                         uint32_t sym = linux_key_to_x11(ev.code, shift_down);
-                        rfb_send_key(&rfb, ev.value != 0, sym);
+                        rfb_send_key(in->rfb, ev.value != 0, sym);
                     }
                 }
             }
@@ -837,12 +814,90 @@ int main(int argc, char **argv) {
 
         if (vol_up && vol_down && chord_start > 0 && (now_ms() - chord_start) >= 1500) {
             fprintf(stderr, "[oneos-ios-drm] Vol+ + Vol- chord detected -> returning to One UI!\n");
+            g_stop = 1;
             break;
         }
     }
+    return NULL;
+}
 
+int main(int argc, char **argv) {
+    const char *host = "127.0.0.1";
+    int port = 5900;
+    const char *drm_dev = "/dev/dri/card0";
+    int force_rotate = -1; /* -1=auto, 0=none, 1=cw90 */
+
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
+        else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--drm") && i + 1 < argc) drm_dev = argv[++i];
+        else if (!strcmp(argv[i], "--rotate") && i + 1 < argc) force_rotate = atoi(argv[++i]);
+    }
+
+    signal(SIGINT, on_sig);
+    signal(SIGTERM, on_sig);
+
+    kms_ctx_t drm;
+    if (drm_init(&drm, drm_dev, force_rotate) < 0) return 1;
+
+    ev_dev_t evdevs[MAX_EVDEVS];
+    int nev = open_evdevs(evdevs, MAX_EVDEVS);
+
+    rfb_ctx_t rfb = {.fd = -1, .w = 0, .h = 0, .fb = NULL};
+    pthread_mutex_init(&rfb.tx_lock, NULL);
+
+    input_thread_arg_t in_arg = {
+        .evdevs = evdevs,
+        .nev = nev,
+        .rfb = &rfb,
+        .rotate_cw90 = drm.rotate_cw90,
+    };
+    pthread_t in_tid;
+    bool has_in_thread = (pthread_create(&in_tid, NULL, input_thread_fn, &in_arg) == 0);
+    bool req_inflight = false;
+
+    while (!g_stop) {
+        if (rfb.fd < 0) {
+            if (rfb_connect(&rfb, host, port) == 0) {
+                req_inflight = (rfb_request_update(&rfb, false) == 0);
+            } else {
+                usleep(200000);
+                continue;
+            }
+        }
+
+        struct pollfd pfd = {.fd = rfb.fd, .events = POLLIN, .revents = 0};
+        int rc = poll(&pfd, 1, 50);
+        if (rc < 0 && errno != EINTR) break;
+
+        if (pfd.revents & (POLLIN | POLLERR | POLLHUP)) {
+            int mr = rfb_read_msg(&rfb);
+            if (mr < 0) {
+                pthread_mutex_lock(&rfb.tx_lock);
+                close(rfb.fd);
+                rfb.fd = -1;
+                free(rfb.fb);
+                rfb.fb = NULL;
+                pthread_mutex_unlock(&rfb.tx_lock);
+                req_inflight = false;
+            } else if (mr == 1) {
+                blit_to_drm(&drm, &rfb);
+                req_inflight = (rfb_request_update(&rfb, true) == 0);
+            }
+        } else if (!req_inflight) {
+            req_inflight = (rfb_request_update(&rfb, true) == 0);
+        }
+    }
+
+    g_stop = 1;
+    if (has_in_thread) pthread_join(in_tid, NULL);
+    pthread_mutex_lock(&rfb.tx_lock);
     if (rfb.fd >= 0) close(rfb.fd);
+    rfb.fd = -1;
     free(rfb.fb);
+    rfb.fb = NULL;
+    pthread_mutex_unlock(&rfb.tx_lock);
+    pthread_mutex_destroy(&rfb.tx_lock);
     for (int i = 0; i < nev; i++) close(evdevs[i].fd);
     drm_close(&drm);
     return 0;
