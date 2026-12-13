@@ -567,7 +567,7 @@ DRM2KGSL_PWR_CONSTRAINT_MIN_RATE="\${DRM2KGSL_PWR_MIN_RATE}" \
     --virtio-mmio-edge-irq \
     --simplefb width=1080,height=2340 \
     --virtio-mmio-gpu \
-    --gpu backend=virglrenderer,context-types=drm,udmabuf=true,displays=[[mode=windowed[1080,2340]]] \
+    --gpu backend=virglrenderer,context-types=drm,udmabuf=true,displays=[[mode=windowed[1080,2340],refresh-rate=120]] \
     --pre-alloc drm-host-mb=8 \
     --kms-display card=/dev/dri/card0,screen=gpu-0,takeover=external,planes="\${PLANES}" \
     --virtio-mmio-input \${EXTRA_INPUT} \
