@@ -50,12 +50,12 @@ RUN curl -fsSL https://dl.google.com/android/repository/android-ndk-r28c-linux.z
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libbsd-dev lsb-release wget gnupg software-properties-common \
     && curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm.gpg \
-    && echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
-        > /etc/apt/sources.list.d/llvm-22.list \
+    && echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+        > /etc/apt/sources.list.d/llvm-23.list \
     && apt-get update && apt-get install -y --no-install-recommends \
-        clang-22 lld-22 llvm-22 \
+        clang-23 lld-23 llvm-23 \
     && for tool in clang clang++ lld ld.lld dsymutil llvm-dsymutil llvm-ar llvm-nm llvm-ranlib llvm-strip llvm-objcopy llvm-lipo llvm-config; do \
-        if [ -x "/usr/bin/${tool}-22" ]; then ln -sf "/usr/bin/${tool}-22" "/usr/local/bin/${tool}"; fi; \
+        if [ -x "/usr/bin/${tool}-23" ]; then ln -sf "/usr/bin/${tool}-23" "/usr/local/bin/${tool}"; fi; \
     done \
     && rm -rf /var/lib/apt/lists/*
 
