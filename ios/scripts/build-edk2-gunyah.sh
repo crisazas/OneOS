@@ -30,6 +30,9 @@ fi
     export WORKSPACE="${SRC_DIR}/build"
     export GCC_AARCH64_PREFIX=aarch64-linux-gnu-
     bash scripts/patch.sh || true
+    for p in "${REPO_ROOT}/ios/patches/edk2/"*.patch; do
+        [ -f "$p" ] && patch -p1 -N --ignore-whitespace -d "${SRC_DIR}/edk2" < "$p" || true
+    done
     set +u
     set --
     source "${SRC_DIR}/edk2/edksetup.sh"

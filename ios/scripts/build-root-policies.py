@@ -25,8 +25,8 @@ def main():
     spec.loader.exec_module(manifest_tool)
 
     img_manifest = json.loads((IMG_DIR / 'manifest.json').read_text())
-    entries = {f['role']: f for f in img_manifest['files'] if f.get('role') in ('os', 'systemos')}
-    assert 'os' in entries and 'systemos' in entries, 'Missing os/systemos in manifest.json'
+    entries = {f['role']: f for f in img_manifest['files'] if f.get('role') in ('os', 'systemos', 'app')}
+    assert 'os' in entries and 'systemos' in entries and 'app' in entries, 'Missing os/systemos/app in manifest.json'
 
     KEYS.mkdir(parents=True, exist_ok=True)
     priv = KEYS / 'owner.pem'
@@ -47,7 +47,7 @@ def main():
     print(f'==> Owner anchor ready (395 bytes, sha256={hashlib.sha256(anchor).hexdigest()[:16]}...)')
 
     manifests = []
-    for role, name in (('os', 'OS'), ('systemos', 'SystemOS')):
+    for role, name in (('os', 'OS'), ('systemos', 'SystemOS'), ('app', 'App')):
         entry = entries[role]
         raw = IMG_DIR / entry['path']
         size = entry['size']

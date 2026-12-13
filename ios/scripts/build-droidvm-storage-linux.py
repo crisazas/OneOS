@@ -71,6 +71,29 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
         if r.returncode:
             raise SystemExit(f'{patch.name} failed:\n{r.stdout}')
 
+    gunyah_data = out / 'GunyahDataBlock.cpp'
+    shutil.copyfile(Path('/repo/ios/drivers/GunyahDataBlock.cpp'), gunyah_data)
+
+    source_storage = out / 'DroidVMSourceStorage.cpp'
+    ss_text = (package / 'DroidVMSourceStorage.cpp').read_text()
+    for old_text, new_text in (
+        ('extern "C" void source_storage_ram_init(void) __asm__("__GLOBAL__sub_I_NativeRamBlock.cpp");',
+         'extern "C" void source_storage_gunyah_data_init(void) __asm__("__GLOBAL__sub_I_GunyahDataBlock.cpp");'),
+        ('    "    \'IOClass\'         = NativeRamBlock;"\n'
+         '    "    \'IOMatchCategory\' = NativeRamBlock;"\n'
+         '    "    \'IOProviderClass\' = IOResources;"\n'
+         '    "    \'IOResourceMatch\' = IOBSD;"\n'
+         '    "    \'IOProbeScore\'    = 1000:32;"',
+         '    "    \'IOClass\'         = GunyahDataBlock;"\n'
+         '    "    \'IOProviderClass\' = IOPlatformDevice;"\n'
+         '    "    \'IOProbeScore\'    = 500:32;"'),
+        ('    source_storage_ram_init();',
+         '    source_storage_gunyah_data_init();'),
+    ):
+        assert ss_text.count(old_text) == 1, f'Unexpected DroidVMSourceStorage.cpp: {old_text!r}'
+        ss_text = ss_text.replace(old_text, new_text)
+    source_storage.write_text(ss_text)
+
     obj = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
     record = lambda p: json.loads((obj / p).read_text().strip().rstrip(','))
     cpp, c = record('iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'), record('osfmk/DEVELOPMENT/startup.o.json')
@@ -81,14 +104,13 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
         '-I', str(tree / '.cache/xnu-work/osfmk'),
     ]
     flags = ['-DNATIVE_VERIFIED_BLOCK=1', '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1']
-    late = {'IOBlockStorageDevice.cpp', 'NativeVirtioBlock.cpp', 'NativeRamBlock.cpp'}
+    late = {'IOBlockStorageDevice.cpp', 'NativeVirtioBlock.cpp', 'GunyahDataBlock.cpp'}
     sources = [
         base,
         virtio,
-        unixnu_repo / 'drivers/RamBlock/NativeRamBlock.cpp',
-        package / 'DroidVMSourceStorage.cpp',
+        gunyah_data,
+        source_storage,
         package / 'DroidVMSourceRootPolicies.cpp',
-        package / 'DroidVMDataStore.c',
         unixnu_repo / 'kits/VerifiedRoot/src/verified_root.c',
         unixnu_repo / 'kits/VerifiedRoot/adapters/xnu_crypto.c',
         anchor,
