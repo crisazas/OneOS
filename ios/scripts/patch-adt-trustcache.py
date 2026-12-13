@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Ensure /chosen/memory-map/GpuAddon exists in kernel.kc.adt and rebuild
+kernel.kc.trustcache with an owner v2 TrustCache module from CDHashes."""
+import argparse
+import hashlib
+import json
+import struct
+import sys
+from pathlib import Path
+
+
+def pad4(n: int) -> int:
+    return (n + 3) & ~3
+
+
+def parse_adt(data: bytes, off: int = 0):
+    nprops, nchildren = struct.unpack_from("<II", data, off)
+    off += 8
+    props = []
+    for _ in range(nprops):
+        raw_name = data[off : off + 32]
+        name = raw_name.split(b"\0", 1)[0].decode("ascii")
+        length = struct.unpack_from("<I", data, off + 32)[0]
+        off += 36
+        # High bit (0x80000000) is template flag in Apple DT; mask for byte length
+        real_len = length & 0x7FFFFFFF
+        val = data[off : off + real_len]
+        off += pad4(real_len)
+        props.append([name, length, val])
+    children = []
+    for _ in range(nchildren):
+        child, off = parse_adt(data, off)
+        children.append(child)
+    return {"props": props, "children": children}, off
+
+
+def encode_adt(node) -> bytes:
+    out = bytearray()
+    out += struct.pack("<II", len(node["props"]), len(node["children"]))
+    for name, length, val in node["props"]:
+        bname = name.encode("ascii")
+        if len(bname) > 32:
+            raise ValueError(f"ADT property name too long: {name}")
+        out += bname.ljust(32, b"\0")
+        out += struct.pack("<I", length)
+        out += val
+        pad = pad4(len(val)) - len(val)
+        if pad:
+            out += b"\0" * pad
+    for child in node["children"]:
+        out += encode_adt(child)
+    return bytes(out)
+
+
+def node_name(node) -> str:
+    for name, _, val in node["props"]:
+        if name == "name":
+            return val.split(b"\0", 1)[0].decode("ascii")
+    return ""
+
+
+def ensure_adt_gpuaddon(adt_path: Path) -> None:
+    raw = adt_path.read_bytes()
+    root, end = parse_adt(raw)
+    if end != len(raw):
+        raise ValueError(f"ADT trailing bytes: parsed {end} of {len(raw)}")
+    chosen = next((c for c in root["children"] if node_name(c) == "chosen"), None)
+    if chosen is None:
+        raise ValueError("ADT missing /chosen")
+    mmap = next((c for c in chosen["children"] if node_name(c) == "memory-map"), None)
+    if mmap is None:
+        raise ValueError("ADT missing /chosen/memory-map")
+    if any(p[0] == "GpuAddon" for p in mmap["props"]):
+        print(f"adt: {adt_path}: /chosen/memory-map/GpuAddon already present")
+        return
+    mmap["props"].append(["GpuAddon", 16, bytes(16)])
+    rebuilt = encode_adt(root)
+    adt_path.write_bytes(rebuilt)
+    print(f"adt: {adt_path}: added /chosen/memory-map/GpuAddon ({len(raw)} -> {len(rebuilt)} bytes)")
+
+
+def load_cdhashes(paths) -> list[bytes]:
+    hashes = set()
+    for p in paths:
+        path = Path(p)
+        text = path.read_text()
+        if path.suffix == ".json":
+            obj = json.loads(text)
+            for h in obj.get("cdhashes", []):
+                hashes.add(bytes.fromhex(h.strip()))
+        else:
+            for line in text.splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                tok = line.split()[0]
+                if len(tok) == 40:
+                    hashes.add(bytes.fromhex(tok))
+    for h in hashes:
+        if len(h) != 20:
+            raise ValueError(f"CDHash must be 20 bytes, got {len(h)}")
+    return sorted(hashes)
+
+
+def build_v2_trustcache(cdhashes: list[bytes]) -> bytes:
+    uuid = hashlib.sha256(b"oneos-ios-owner-tc:" + b"".join(cdhashes)).digest()[:16]
+    out = bytearray()
+    out += struct.pack("<I", 2)  # version 2
+    out += uuid
+    out += struct.pack("<I", len(cdhashes))
+    for h in cdhashes:
+        # 20-byte cdhash, hash_type=2 (SHA-256), flags=0, constraint_category=0, reserved=0
+        out += h + bytes([2, 0, 0, 0])
+    return bytes(out)
+
+
+def pack_multi_trustcache(modules: list[bytes]) -> bytes:
+    header_size = 4 + 4 * len(modules)
+    offsets = []
+    cur = header_size
+    for m in modules:
+        offsets.append(cur)
+        cur += len(m)
+    out = bytearray()
+    out += struct.pack("<I", len(modules))
+    for off in offsets:
+        out += struct.pack("<I", off)
+    for m in modules:
+        out += m
+    return bytes(out)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--adt", type=Path, help="ADT file to ensure /chosen/memory-map/GpuAddon")
+    ap.add_argument("--tc-out", type=Path, help="Output merged multi-trustcache file")
+    ap.add_argument("--base-tc", type=Path, nargs="*", default=[], help="Base raw v2 trustcache files")
+    ap.add_argument("--cdhashes", type=Path, nargs="*", default=[], help="Owner .cdhashes or .json files")
+    args = ap.parse_args()
+
+    if args.adt:
+        ensure_adt_gpuaddon(args.adt)
+
+    if args.tc_out:
+        modules = [p.read_bytes() for p in args.base_tc]
+        owner_hashes = load_cdhashes(args.cdhashes)
+        if owner_hashes:
+            owner_tc = build_v2_trustcache(owner_hashes)
+            modules.append(owner_tc)
+            print(f"trustcache: built owner v2 module with {len(owner_hashes)} CDHash(es):")
+            for h in owner_hashes:
+                print(f"  {h.hex()}")
+        merged = pack_multi_trustcache(modules)
+        args.tc_out.write_bytes(merged)
+        print(f"trustcache: wrote {args.tc_out} ({len(modules)} modules, {len(merged)} bytes)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

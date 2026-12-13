@@ -30,5 +30,9 @@ mcopy -i "${DISK}" "${KC}" ::/EFI/UniXNU/Payloads/kernel.kc
 mcopy -i "${DISK}" "${ADT}" ::/EFI/UniXNU/Payloads/kernel.kc.adt
 mcopy -i "${DISK}" "${TC}" ::/EFI/UniXNU/Payloads/kernel.kc.trustcache
 mcopy -i "${DISK}" "${VROOT}" ::/EFI/UniXNU/Payloads/kernel.kc.vroot
+GPUADDON="${EFI_DIR}/kernel.kc.gpuaddon"
+if [ -f "${GPUADDON}" ]; then
+    mcopy -i "${DISK}" "${GPUADDON}" ::/EFI/UniXNU/Payloads/kernel.kc.gpuaddon
+fi
 mdir -i "${DISK}" ::/EFI/UniXNU/Payloads
 ls -lh "${DISK}"

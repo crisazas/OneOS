@@ -11,7 +11,7 @@ MEM_MIB="${MEM_MIB:-0}"        # 0 = auto-fit inside gh_hugepage_reserve pool_av
 VCPUS="${VCPUS:-4}"
 STAGE_ONLY=0
 ATTACH_IMAGES=1
-ENABLE_GPU=0
+ENABLE_GPU=1
 ENABLE_AUDIO=0
 
 while [ $# -gt 0 ]; do
@@ -60,6 +60,19 @@ if [ "${STAGE_ONLY}" = "1" ]; then
     exit 0
 fi
 
+echo "==> Stopping any previous Gunyah VM cleanly..."
+adb shell "su -c '
+if [ -S ${STAGE}/crosvm.sock ]; then
+    ${STAGE}/crosvm stop ${STAGE}/crosvm.sock >/dev/null 2>&1 || true
+    sleep 2
+fi
+if [ -f ${STAGE}/crosvm.pid ]; then
+    OLD=\$(cat ${STAGE}/crosvm.pid 2>/dev/null || true)
+    [ -n \"\$OLD\" ] && kill -TERM \"\$OLD\" 2>/dev/null || true
+    sleep 1
+fi
+'"
+
 echo "==> Loading Gunyah GKI 6.6 host modules & hugepage pool safely..."
 POOL_AVAIL="$(adb shell "su -c '
 set -e
@@ -70,7 +83,7 @@ if [ ! -e /sys/module/gh_hugepage_reserve ]; then
 fi
 lsmod | grep -q gunyah_host_share || insmod ${STAGE}/mods/gunyah-host-share-gki-6.6.ko
 lsmod | grep -q gh_unmovable      || insmod ${STAGE}/mods/gh-unmovable-gki-6.6.ko
-[ -e /dev/udmabuf ] || lsmod | grep -q udmabuf || insmod ${STAGE}/mods/udmabuf-gki-6.6.ko
+lsmod | grep -q udmabuf           || insmod ${STAGE}/mods/udmabuf-gki-6.6.ko
 cat /sys/module/gh_hugepage_reserve/parameters/pool_avail 2>/dev/null || echo 0
 '" | tr -d '\r\n ')"
 
@@ -95,11 +108,12 @@ fi
 if [ "${ENABLE_GPU}" = "1" ]; then
     EXTRA_ARGS="${EXTRA_ARGS} \
         --virtio-mmio-edge-irq \
+        --simplefb width=1080,height=2340 \
         --virtio-mmio-gpu \
         --gpu backend=virglrenderer,context-types=drm,udmabuf=true,displays=[[mode=windowed[1080,2340]]] \
         --pre-alloc drm-host-mb=8 \
         --virtio-mmio-input \
-        --vnc-server port=5900"
+        --vnc-server port=5900,screen=gpu-0"
 else
     EXTRA_ARGS="${EXTRA_ARGS} \
         --virtio-mmio-edge-irq \

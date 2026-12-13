@@ -59,4 +59,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     done \
     && rm -rf /var/lib/apt/lists/*
 
+# Components for iOS userland Metal plugin (Turnip + metal2vulkan-rt + ld64-tapi)
+RUN apt-get update && apt-get install -y --no-install-recommends patchelf glslang-tools \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip3 install --no-cache-dir --break-system-packages 'meson>=1.5.0' \
+    && for tool in llvm-as llvm-dis opt llc; do \
+        if [ -x "/usr/bin/${tool}-23" ]; then ln -sf "/usr/bin/${tool}-23" "/usr/local/bin/${tool}"; fi; \
+    done \
+    && if [ -x /opt/android-ndk/shader-tools/linux-x86_64/glslc ]; then \
+        ln -sf /opt/android-ndk/shader-tools/linux-x86_64/glslc /usr/local/bin/glslc; \
+    fi \
+    && rustup toolchain install nightly-2026-11-03 --profile minimal -c rust-src \
+    && rustup component add rust-src
+
 WORKDIR /work
