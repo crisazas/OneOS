@@ -216,15 +216,17 @@ restore_oneui() {
     rm -f "\${READY_FILE}" "\${STAGE}/crosvm.pid" "\${STAGE}/kms-guard.pid"
     echo "crosvm_kms" > /sys/power/wake_unlock 2>/dev/null || true
     echo "\${ORIG_SWAPPINESS}" > /proc/sys/vm/swappiness 2>/dev/null || true
+    echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
     echo "\${ORIG_P0_MAX}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
     echo "\${ORIG_P6_MAX}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
 
-    # Return hugepages to Linux BEFORE reviving One UI so zygote/system_server have ample RAM
+    # Return hugepages to Linux BEFORE reviving One UI, keeping CMA reservoir armed for next iOS launch
     if [ "\${ZYGOTE_STOPPED}" = "1" ] && [ -d /sys/module/gh_hugepage_reserve/parameters ]; then
         echo 0 > /sys/module/gh_hugepage_reserve/parameters/acquire 2>/dev/null || true
         echo 1024 > /sys/module/gh_hugepage_reserve/parameters/pool_want 2>/dev/null || true
+        echo 4588 > /sys/module/gh_hugepage_reserve/parameters/pool_want_with_cma 2>/dev/null || true
         echo 1 > /sys/module/gh_hugepage_reserve/parameters/reconcile 2>/dev/null || true
-        echo "    Shrunk hugepage pool_want -> 1024 (2 GiB) before reviving One UI"
+        echo "    Shrunk hugepage pool_want -> 1024 (2 GiB) + kept CMA reservoir before reviving One UI"
     fi
 
     if [ -n "\${FROZEN_PIDS}" ]; then
@@ -390,7 +392,8 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
     done
     echo "    Stopped optional native services:\${STOPPED_SVCS:- none}"
 
-    # Apply CPU thermal ceiling BEFORE 8-core boot (since One UI's sdhms/SIOP is stopped)
+    # Release any stuck Samsung SSRM cpufreq_max_limit vote left by One UI before applying our ceiling
+    echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
     echo "\${CPU_CAP_P0}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
     echo "\${CPU_CAP_P6}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
     echo "    Thermal ceiling (\${THERMAL}): policy0=\$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null) policy6=\$(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null)"
