@@ -231,13 +231,26 @@ restore_oneui() {
     echo "\${ORIG_P0_MAX}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
     echo "\${ORIG_P6_MAX}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
 
-    # Return hugepages to Linux BEFORE reviving One UI, keeping CMA reservoir armed for next iOS launch
+    # Flip hugepages directly into the CMA reservoir BEFORE reviving One UI:
+    # 1) Keep pool_want_with_cma=pool_size_max + moveable_to_cma_gfp_cma_hook=1 armed FIRST
+    # 2) Then drop pool_want -> 512 (1 GiB) + reconcile=1 so all extra 2 MiB blocks become
+    #    MIGRATE_CMA (usable by One UI apps/cache, immune to UNMOVABLE slab fragmentation!)
     if [ "\${ZYGOTE_STOPPED}" = "1" ] && [ -d /sys/module/gh_hugepage_reserve/parameters ]; then
-        echo 0 > /sys/module/gh_hugepage_reserve/parameters/acquire 2>/dev/null || true
-        echo 1024 > /sys/module/gh_hugepage_reserve/parameters/pool_want 2>/dev/null || true
-        echo 4588 > /sys/module/gh_hugepage_reserve/parameters/pool_want_with_cma 2>/dev/null || true
-        echo 1 > /sys/module/gh_hugepage_reserve/parameters/reconcile 2>/dev/null || true
-        echo "    Shrunk hugepage pool_want -> 1024 (2 GiB) + kept CMA reservoir before reviving One UI"
+        HP_P=/sys/module/gh_hugepage_reserve/parameters
+        PMAX="\$(cat "\${HP_P}/pool_size_max" 2>/dev/null || echo 4588)"
+        echo 0 > "\${HP_P}/acquire" 2>/dev/null || true
+        # Wait briefly until crosvm's VM memory is fully returned to the pool (active_vms=0)
+        w=0
+        while [ "\$w" -lt 20 ]; do
+            case "\$(cat "\${HP_P}/refill_stat" 2>/dev/null || true)" in *active_vms=0*) break ;; esac
+            w=\$((w + 1)); sleep 0.25
+        done
+        echo 1 > "\${HP_P}/moveable_to_cma_gfp_cma_hook" 2>/dev/null || true
+        echo "\${PMAX}" > "\${HP_P}/pool_want_with_cma" 2>/dev/null || true
+        echo 512 > "\${HP_P}/pool_want" 2>/dev/null || true
+        echo 1 > "\${HP_P}/reconcile" 2>/dev/null || true
+        sleep 0.5
+        echo "    Preserved hugepages in CMA reservoir for One UI: avail=\$(cat "\${HP_P}/pool_avail" 2>/dev/null) pool_cma=\$(cat "\${HP_P}/pool_cma" 2>/dev/null) with_cma=\$(cat "\${HP_P}/pool_want_with_cma" 2>/dev/null)"
     fi
 
     if [ -n "\${FROZEN_PIDS}" ]; then
@@ -516,6 +529,8 @@ if [ -d "\${HP_PARAM}" ] && [ "\${SWITCH_MODE}" = "full" ]; then
     POOL_MAX="\$(cat "\${HP_PARAM}/pool_size_max" 2>/dev/null || echo 4588)"
     [ "\${TARGET_PAGES}" -gt "\${POOL_MAX}" ] 2>/dev/null && TARGET_PAGES="\${POOL_MAX}"
     echo "==> Harvesting maximum 2 MiB hugepages (pool_size_max=\${POOL_MAX}, target=\${TARGET_PAGES} pages = \$((TARGET_PAGES * 2)) MiB)..."
+    echo 1 > "\${HP_PARAM}/moveable_to_cma_gfp_cma_hook" 2>/dev/null || true
+    echo "\${POOL_MAX}" > "\${HP_PARAM}/pool_want_with_cma" 2>/dev/null || true
     echo "\${TARGET_PAGES}" > "\${HP_PARAM}/pool_want" 2>/dev/null || true
     echo 1 > "\${HP_PARAM}/reconcile" 2>/dev/null || true
     sleep 1
