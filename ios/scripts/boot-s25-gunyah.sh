@@ -9,6 +9,13 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 STAGE="/data/local/tmp/oneos-ios"
 MEM_MIB="${MEM_MIB:-0}"        # 0 = auto-fit inside gh_hugepage_reserve pool_avail
 VCPUS="${VCPUS:-4}"
+# 1:1 Snapdragon 8 Elite (SM8750) vCPU pinning: guest E-cluster (0,1) -> Oryon 3.53 GHz (cpu2,3),
+# guest P-cluster (2,3) -> Oryon Prime 4.47 GHz (cpu6,7); keeps cpu0,1,4,5 free for host v_gpu/blk/One UI.
+CPU_AFFINITY="${CPU_AFFINITY:-0=2:1=3:2=6:3=7}"
+# Balanced drm2kgsl GPU/CPU boost knobs (prevent uclamp.min=1024 + PWR_MAX thrashing on Lock Screen/idle)
+DRM2KGSL_VCPU_UCLAMP_MIN="${DRM2KGSL_VCPU_UCLAMP_MIN:-384}"
+DRM2KGSL_PWR_CONSTRAINT_MIN_RATE="${DRM2KGSL_PWR_CONSTRAINT_MIN_RATE:-80}"
+NCTX_PWR_CONSTRAINT="${NCTX_PWR_CONSTRAINT:-perc:60}"
 STAGE_ONLY=0
 ATTACH_IMAGES=1
 ENABLE_GPU=1
@@ -18,13 +25,15 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --mem) MEM_MIB="$2"; shift 2 ;;
         --cpus) VCPUS="$2"; shift 2 ;;
+        --cpu-affinity) CPU_AFFINITY="$2"; shift 2 ;;
+        --no-pin) CPU_AFFINITY=""; shift ;;
         --stage-only) STAGE_ONLY=1; shift ;;
         --with-images) ATTACH_IMAGES=1; shift ;;
         --no-images) ATTACH_IMAGES=0; shift ;;
         --gpu) ENABLE_GPU=1; shift ;;
         --no-gpu) ENABLE_GPU=0; shift ;;
         --audio) ENABLE_AUDIO=1; shift ;;
-        *) echo "Usage: $0 [--mem MiB] [--cpus 4] [--stage-only] [--no-images] [--gpu] [--audio]" >&2; exit 2 ;;
+        *) echo "Usage: $0 [--mem MiB] [--cpus 4] [--cpu-affinity MAP|--no-pin] [--stage-only] [--no-images] [--gpu|--no-gpu] [--audio]" >&2; exit 2 ;;
     esac
 done
 
@@ -124,21 +133,18 @@ fi
 if [ "${ENABLE_AUDIO}" = "1" ]; then
     EXTRA_ARGS="${EXTRA_ARGS} --virtio-mmio-snd --virtio-snd backend=aaudio"
 fi
+if [ -n "${CPU_AFFINITY}" ] && [ "${VCPUS}" = "4" ]; then
+    EXTRA_ARGS="${EXTRA_ARGS} --cpu-affinity ${CPU_AFFINITY}"
+fi
 
-echo "==> Launching Native-EL1 XNU on S25 Gunyah (mem=${MEM_MIB} MiB, cpus=${VCPUS} EEPP, gpu=${ENABLE_GPU})..."
+echo "==> Launching Native-EL1 XNU on S25 Gunyah (mem=${MEM_MIB} MiB, cpus=${VCPUS} EEPP, affinity=${CPU_AFFINITY:-auto}, gpu=${ENABLE_GPU})..."
 adb shell "su -c '
-if [ -S ${STAGE}/crosvm.sock ]; then
-    ${STAGE}/crosvm stop ${STAGE}/crosvm.sock >/dev/null 2>&1 || true
-    sleep 2
-fi
-if [ -f ${STAGE}/crosvm.pid ]; then
-    OLD=\$(cat ${STAGE}/crosvm.pid 2>/dev/null || true)
-    [ -n \"\$OLD\" ] && kill -TERM \"\$OLD\" 2>/dev/null || true
-    sleep 1
-fi
 [ -f ${STAGE}/data.img ] || truncate -s 16G ${STAGE}/data.img
 rm -f ${STAGE}/logs/console.log ${STAGE}/logs/sbsa.log ${STAGE}/logs/crosvm.log ${STAGE}/crosvm.sock
 echo ${MEM_MIB} > ${STAGE}/last_mem
+DRM2KGSL_VCPU_UCLAMP_MIN=${DRM2KGSL_VCPU_UCLAMP_MIN} \
+DRM2KGSL_PWR_CONSTRAINT_MIN_RATE=${DRM2KGSL_PWR_CONSTRAINT_MIN_RATE} \
+NCTX_PWR_CONSTRAINT=${NCTX_PWR_CONSTRAINT} \
 ${STAGE}/crosvm run \
     --hypervisor gunyah \
     --disable-sandbox \
