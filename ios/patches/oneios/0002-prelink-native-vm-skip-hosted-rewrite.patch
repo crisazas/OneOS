@@ -1,5 +1,5 @@
 diff --git a/kernel/prelink/build.sh b/kernel/prelink/build.sh
-index a2500d8..ccdd834 100755
+index a2500d8..a3599ea 100755
 --- a/kernel/prelink/build.sh
 +++ b/kernel/prelink/build.sh
 @@ -83,8 +83,13 @@ step merge-reviewed --reviewed "$OWN_REVIEWED" --native "$WORK/native.macho" --o
@@ -12,7 +12,7 @@ index a2500d8..ccdd834 100755
 +if [ "${NATIVE_VM:-0}" != 1 ]; then
 +  step hosted "$CACHE" "$WORK/kernelcache.hosted.macho" "$WORK/hosted.json" --closure "$WORK/select.json" ${X18:+--x18}
 +else
-+  printf '{"skipped":true,"reason":"NATIVE_VM=1 (real EL1)"}\n' > "$WORK/hosted.json"
++  printf '{"convention":"native EL1 (Gunyah/KVM: TPIDR_EL1 intact)","tpidr_el1_rewrites":0,"mpidr_el1_rewrites":0,"kernel_pointer_rewrites":0,"kext_code_bytes_scanned":0,"privileged_instructions_total":0,"privileged_instructions_by_kext":{},"x18_checked":false,"x18_instructions_by_kext":{}}\n' > "$WORK/hosted.json"
 +fi
  INPUT=$CACHE; [ -f "$WORK/kernelcache.hosted.macho" ] && INPUT=$WORK/kernelcache.hosted.macho
  # 4. The pairing of the original kernel with ours (reused while both inputs, the reference and XnuPrelink's matcher are
