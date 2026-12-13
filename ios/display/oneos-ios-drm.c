@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -821,21 +822,147 @@ static void *input_thread_fn(void *arg) {
     return NULL;
 }
 
+static int run_kms_sentinel(const char *drm_dev, const char *lock_path, const char *ready_path,
+                            const char *pid_path, const char *stop_cmd) {
+    int lfd = open(lock_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (lfd < 0) {
+        perror("open kms lock");
+        return 1;
+    }
+    if (flock(lfd, LOCK_EX | LOCK_NB) < 0) {
+        perror("flock kms lock");
+        close(lfd);
+        return 1;
+    }
+
+    /* Samsung HWC tears down DSI-1 CRTC (CRTC_ID -> 0) when stopped. Light up CRTC via SETCRTC
+     * and drop DRM master (keeping fd/FB alive) so crosvm DisplayKms inherits an active 120Hz CRTC. */
+    kms_ctx_t hold_drm = {.fd = -1};
+    if (drm_init(&hold_drm, drm_dev, 0) == 0) {
+        if (xioctl(hold_drm.fd, DRM_IOCTL_DROP_MASTER, NULL) < 0) {
+            perror("DRM_IOCTL_DROP_MASTER (sentinel)");
+        } else {
+            fprintf(stderr, "[oneos-ios-sentinel] CRTC %u lit on conn %u (%ux%u@%uHz) and DRM master released for crosvm\n",
+                    hold_drm.crtc_id, hold_drm.conn_id, hold_drm.w, hold_drm.h, hold_drm.mode.vrefresh);
+        }
+    } else {
+        fprintf(stderr, "[oneos-ios-sentinel] Warning: could not pre-light CRTC on %s\n", drm_dev);
+    }
+
+    if (ready_path && ready_path[0]) {
+        int rfd = open(ready_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (rfd >= 0) close(rfd);
+    }
+
+    ev_dev_t all[MAX_EVDEVS];
+    int nall = open_evdevs(all, MAX_EVDEVS);
+    ev_dev_t keys[MAX_EVDEVS];
+    int nkeys = 0;
+    for (int i = 0; i < nall; i++) {
+        if (all[i].kind == EV_KEYS) {
+            keys[nkeys++] = all[i];
+        } else {
+            close(all[i].fd);
+        }
+    }
+    fprintf(stderr, "[oneos-ios-sentinel] Lock held on %s (%d key devices); hold Vol+ + Vol- 1.5s to return to One UI\n",
+            lock_path, nkeys);
+
+    bool vol_up = false, vol_down = false;
+    uint64_t chord_start = 0;
+    uint64_t last_pid_check = 0;
+    pid_t watched_pid = 0;
+
+    while (!g_stop) {
+        struct pollfd pfds[MAX_EVDEVS];
+        for (int i = 0; i < nkeys; i++) {
+            pfds[i].fd = keys[i].fd;
+            pfds[i].events = POLLIN;
+            pfds[i].revents = 0;
+        }
+        int rc = poll(pfds, (nfds_t)nkeys, 100);
+        if (rc < 0 && errno != EINTR) break;
+
+        for (int i = 0; i < nkeys; i++) {
+            if (!(pfds[i].revents & POLLIN)) continue;
+            struct input_event ev;
+            while (read(keys[i].fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+                if (ev.type == EV_KEY && ev.code == KEY_VOLUMEUP) {
+                    vol_up = (ev.value != 0);
+                    chord_start = (vol_up && vol_down) ? now_ms() : 0;
+                } else if (ev.type == EV_KEY && ev.code == KEY_VOLUMEDOWN) {
+                    vol_down = (ev.value != 0);
+                    chord_start = (vol_up && vol_down) ? now_ms() : 0;
+                }
+            }
+        }
+
+        uint64_t now = now_ms();
+        if (vol_up && vol_down && chord_start > 0 && (now - chord_start) >= 1500) {
+            fprintf(stderr, "[oneos-ios-sentinel] Vol+ + Vol- chord detected -> stopping VM and restoring One UI!\n");
+            if (stop_cmd && stop_cmd[0]) {
+                int s = system(stop_cmd);
+                (void)s;
+            }
+            for (int w = 0; w < 40 && watched_pid > 0; w++) {
+                if (kill(watched_pid, 0) != 0 && errno == ESRCH) break;
+                usleep(100000);
+            }
+            break;
+        }
+
+        if (pid_path && pid_path[0] && (now - last_pid_check) >= 500) {
+            last_pid_check = now;
+            if (watched_pid <= 0) {
+                FILE *pf = fopen(pid_path, "r");
+                if (pf) {
+                    int p = 0;
+                    if (fscanf(pf, "%d", &p) == 1 && p > 1) watched_pid = (pid_t)p;
+                    fclose(pf);
+                }
+            } else if (kill(watched_pid, 0) != 0 && errno == ESRCH) {
+                fprintf(stderr, "[oneos-ios-sentinel] Watched VM pid %d exited -> restoring One UI!\n", (int)watched_pid);
+                break;
+            }
+        }
+    }
+
+    for (int i = 0; i < nkeys; i++) close(keys[i].fd);
+    drm_close(&hold_drm);
+    flock(lfd, LOCK_UN);
+    close(lfd);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *host = "127.0.0.1";
     int port = 5900;
     const char *drm_dev = "/dev/dri/card0";
     int force_rotate = -1; /* -1=auto, 0=none, 1=cw90 */
+    bool kms_sentinel = false;
+    const char *lock_path = "/data/local/tmp/crosvm-kms.lock";
+    const char *ready_path = NULL;
+    const char *pid_path = NULL;
+    const char *stop_cmd = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--drm") && i + 1 < argc) drm_dev = argv[++i];
         else if (!strcmp(argv[i], "--rotate") && i + 1 < argc) force_rotate = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--kms-sentinel")) kms_sentinel = true;
+        else if (!strcmp(argv[i], "--lock") && i + 1 < argc) lock_path = argv[++i];
+        else if (!strcmp(argv[i], "--ready-file") && i + 1 < argc) ready_path = argv[++i];
+        else if (!strcmp(argv[i], "--pid-file") && i + 1 < argc) pid_path = argv[++i];
+        else if (!strcmp(argv[i], "--stop-cmd") && i + 1 < argc) stop_cmd = argv[++i];
     }
 
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
+
+    if (kms_sentinel) {
+        return run_kms_sentinel(drm_dev, lock_path, ready_path, pid_path, stop_cmd);
+    }
 
     kms_ctx_t drm;
     if (drm_init(&drm, drm_dev, force_rotate) < 0) return 1;

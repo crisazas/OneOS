@@ -16,7 +16,11 @@ mkdir -p "$(dirname "${SRC_DIR}")" "${OUT_DIR}"
 if [ ! -d "${SRC_DIR}/.git" ]; then
     git clone "${GUNYAH_HOST_MOD_URL}" "${SRC_DIR}"
 fi
-git -C "${SRC_DIR}" checkout -q "${GUNYAH_HOST_MOD_COMMIT}"
+git -C "${SRC_DIR}" checkout -f -q "${GUNYAH_HOST_MOD_COMMIT}"
+for p in "${REPO_ROOT}"/ios/patches/host-mods/*.patch; do
+    [ -f "$p" ] || continue
+    git -C "${SRC_DIR}" apply "$p"
+done
 
 build_mod() {
     local srcdir="$1" srcfile="$2" mod="$3"

@@ -10,7 +10,7 @@ source "${REPO_ROOT}/ios/VERSIONS.env"
 
 USE_DOCKER=0
 CLEAN=0
-FEATURES="${CROSVM_FEATURES:-gunyah,gpu,virgl_renderer,vnc,media,qcow,net,audio,audio_aaudio,balloon,config-file,usb,android-sparse,default-no-sandbox}"
+FEATURES="${CROSVM_FEATURES:-gunyah,gpu,virgl_renderer,vnc,kms_display,media,qcow,net,audio,audio_aaudio,balloon,config-file,usb,android-sparse,default-no-sandbox}"
 
 usage() {
     cat <<'EOF'
