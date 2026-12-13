@@ -4,6 +4,12 @@ Hardware-virtualized **native-EL1/EL0 XNU (iOS 27.0.1, `24A446`, `iPhone18,2`, `
 
 Unlike userspace `xnuhost`, XNU executes directly in **hardware EL1** and iOS apps execute in **hardware EL0**, eliminating seccomp syscall relays and userfaultfd page faults, paired with **zero-copy 120 Hz Qualcomm SDE KMS** and **Adreno 830 3D Metal**.
 
+<p align="center">
+  <img src="assets/lockscreen-s25-gunyah.jpg" alt="iOS 27 Lock Screen running in native EL1 on Galaxy S25 with Adreno 830 Metal 3D" width="270" />
+  &nbsp;&nbsp;
+  <img src="assets/homescreen-s25-gunyah.jpg" alt="iOS 27 Home Screen running in native EL1 on Galaxy S25 with Adreno 830 Metal 3D" width="270" />
+</p>
+
 ---
 
 ## Live Measured Results on Galaxy S25 (`SM-S931B`)
