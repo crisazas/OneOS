@@ -69,10 +69,10 @@ case "${THERMAL}" in
         NCTX_PWR_ENTER=350
         NCTX_PWR_HOLD_MS=150
         DRM2KGSL_PWR_MIN_RATE=300
-        DRM2KGSL_UCLAMP_MIN=128
-        CPU_CAP_P0=2400000
-        CPU_CAP_P6=2841600
-        BATT_THROTTLE_MC=43000
+        DRM2KGSL_UCLAMP_MIN=64
+        CPU_CAP_P0=2227200
+        CPU_CAP_P6=2649600
+        BATT_THROTTLE_MC=41000
         ;;
     balanced)
         NCTX_PWR_ENTER=200
@@ -410,8 +410,8 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
             if [ \$((n % 10)) -eq 0 ] && [ -n "\${BATT_ZONE}" ]; then
                 bt="\$(cat "\${BATT_ZONE}" 2>/dev/null || echo 0)"
                 if [ "\$bt" -ge "\${BATT_THROTTLE_MC}" ] 2>/dev/null && [ "\$throttled" = "0" ]; then
-                    echo 1996800 > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
-                    echo 2438400 > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+                    echo 1785600 > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+                    echo 2246400 > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
                     throttled=1
                 elif [ "\$bt" -le \$((BATT_THROTTLE_MC - 3000)) ] 2>/dev/null && [ "\$throttled" = "1" ]; then
                     echo "\${CPU_CAP_P0}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true

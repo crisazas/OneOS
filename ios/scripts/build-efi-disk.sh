@@ -12,7 +12,8 @@ UNIXNU_EFI="${EFI_DIR}/build/Build/Out/AARCH64-RELEASE/UniXNU.efi"
 DARWIN_EFI="${EFI_DIR}/build/Build/Out/AARCH64-RELEASE/DarwinBoot.efi"
 ADT="${EFI_DIR}/kernel.kc.adt"
 TC="${EFI_DIR}/kernel.kc.trustcache"
-TOML="${EFI_DIR}/unixnu.toml"
+TOML="${REPO_ROOT}/ios/efi/unixnu.toml"
+[ -f "${TOML}" ] || TOML="${EFI_DIR}/unixnu.toml"
 DISK="${EFI_DIR}/droidvm-disk.img"
 
 for f in "${KC}" "${VROOT}" "${UNIXNU_EFI}" "${DARWIN_EFI}" "${ADT}" "${TC}" "${TOML}"; do
