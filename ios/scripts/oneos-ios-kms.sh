@@ -17,9 +17,10 @@ STAGE="/data/local/tmp/oneos-ios"
 
 MODE="${ONEOS_IOS_SWITCH_MODE:-full}"   # fast | freeze | full
 MEM_MIB="${MEM_MIB:-0}"                 # 0 = auto-fit up to MAX_MEM_MIB
-MAX_MEM_MIB="${MAX_MEM_MIB:-6144}"
-VCPUS="${VCPUS:-4}"
-CPU_AFFINITY="${CPU_AFFINITY:-0=2:1=3:2=6:3=7}"
+MAX_MEM_MIB="${MAX_MEM_MIB:-8192}"
+VCPUS="${VCPUS:-8}"                     # 8 (6E+2P full SM8750) | 6 (4E+2P) | 4 (2E+2P)
+CPU_AFFINITY="${CPU_AFFINITY:-auto}"
+THERMAL="${THERMAL:-cool}"              # cool | balanced | max
 PLANES="${KMS_PLANES:-single}"          # single (1080x2340) | split (QHD+)
 ENABLE_AUDIO=0
 PUSH=1
@@ -30,10 +31,12 @@ usage() {
 Usage: ios/scripts/oneos-ios-kms.sh [options]
 
 Options:
-  --mode fast|freeze|full   One UI background handling (default: full)
+  --mode fast|freeze|full   One UI handling (default: full = stops zygote/system_server + softdog)
   --fast | --freeze | --full
-  --mem MiB                 Explicit guest RAM in MiB (default: auto up to 6144 MiB)
-  --max-mem MiB             Auto-fit RAM ceiling (default: 6144 MiB)
+  --mem MiB                 Explicit guest RAM in MiB (default: auto up to MAX_MEM_MIB)
+  --max-mem MiB             Auto-fit RAM ceiling in MiB (default: 8192)
+  --cpus 4|6|8              vCPU count (default: 8 = 6x Oryon Perf + 2x Oryon Prime)
+  --thermal cool|balanced|max  GPU/vCPU boost profile (default: cool)
   --planes single|split     SDE KMS plane mode (default: single for 1080x2340)
   --audio                   Enable virtio-mmio-snd (AAudio)
   --no-push                 Skip pushing crosvm/udmabuf/sentinel/boot disk
@@ -50,6 +53,8 @@ while [ $# -gt 0 ]; do
         --full)       MODE="full"; shift ;;
         --mem)        MEM_MIB="$2"; shift 2 ;;
         --max-mem)    MAX_MEM_MIB="$2"; shift 2 ;;
+        --cpus)       VCPUS="$2"; shift 2 ;;
+        --thermal)    THERMAL="$2"; shift 2 ;;
         --planes)     PLANES="$2"; shift 2 ;;
         --audio)      ENABLE_AUDIO=1; shift ;;
         --no-push)    PUSH=0; shift ;;
@@ -58,6 +63,56 @@ while [ $# -gt 0 ]; do
         *) echo "ERROR: unknown arg: $1" >&2; usage >&2; exit 2 ;;
     esac
 done
+
+case "${THERMAL}" in
+    cool)
+        NCTX_PWR_ENTER=350
+        NCTX_PWR_HOLD_MS=150
+        DRM2KGSL_PWR_MIN_RATE=300
+        DRM2KGSL_UCLAMP_MIN=128
+        CPU_CAP_P0=2400000
+        CPU_CAP_P6=2841600
+        BATT_THROTTLE_MC=43000
+        ;;
+    balanced)
+        NCTX_PWR_ENTER=200
+        NCTX_PWR_HOLD_MS=250
+        DRM2KGSL_PWR_MIN_RATE=180
+        DRM2KGSL_UCLAMP_MIN=256
+        CPU_CAP_P0=2918400
+        CPU_CAP_P6=3513600
+        BATT_THROTTLE_MC=44000
+        ;;
+    max)
+        NCTX_PWR_ENTER=130
+        NCTX_PWR_HOLD_MS=400
+        DRM2KGSL_PWR_MIN_RATE=80
+        DRM2KGSL_UCLAMP_MIN=384
+        CPU_CAP_P0=3532800
+        CPU_CAP_P6=4473600
+        BATT_THROTTLE_MC=46000
+        ;;
+    *) echo "ERROR: invalid --thermal '${THERMAL}' (expected cool|balanced|max)" >&2; exit 2 ;;
+esac
+
+case "${VCPUS}" in
+    8)
+        CPU_CAP="0=512,1=512,2=512,3=512,4=512,5=512,6=1024,7=1024"
+        CPU_CLUSTERS="--cpu-cluster 0,1,2,3,4,5 --cpu-cluster 6,7"
+        [ "${CPU_AFFINITY}" = "auto" ] && CPU_AFFINITY="0=0:1=1:2=2:3=3:4=4:5=5:6=6:7=7"
+        ;;
+    6)
+        CPU_CAP="0=512,1=512,2=512,3=512,4=1024,5=1024"
+        CPU_CLUSTERS="--cpu-cluster 0,1,2,3 --cpu-cluster 4,5"
+        [ "${CPU_AFFINITY}" = "auto" ] && CPU_AFFINITY="0=2:1=3:2=4:3=5:4=6:5=7"
+        ;;
+    4)
+        CPU_CAP="0=512,1=512,2=1024,3=1024"
+        CPU_CLUSTERS="--cpu-cluster 0,1 --cpu-cluster 2,3"
+        [ "${CPU_AFFINITY}" = "auto" ] && CPU_AFFINITY="0=2:1=3:2=6:3=7"
+        ;;
+    *) echo "ERROR: --cpus must be 4, 6, or 8 (got '${VCPUS}')" >&2; exit 2 ;;
+esac
 
 CROSVM="${REPO_ROOT}/out/ios/crosvm/crosvm-android-arm64"
 EDK2="${REPO_ROOT}/out/ios/edk2/edk2-gunyah-release-ecam.fd"
@@ -92,14 +147,35 @@ SWITCH_MODE="${MODE}"
 MEM_MIB="${MEM_MIB}"
 MAX_MEM_MIB="${MAX_MEM_MIB}"
 VCPUS="${VCPUS}"
+CPU_CAP="${CPU_CAP}"
+CPU_CLUSTERS="${CPU_CLUSTERS}"
 CPU_AFFINITY="${CPU_AFFINITY}"
+THERMAL="${THERMAL}"
+NCTX_PWR_ENTER="${NCTX_PWR_ENTER}"
+NCTX_PWR_HOLD_MS="${NCTX_PWR_HOLD_MS}"
+DRM2KGSL_PWR_MIN_RATE="${DRM2KGSL_PWR_MIN_RATE}"
+DRM2KGSL_UCLAMP_MIN="${DRM2KGSL_UCLAMP_MIN}"
+CPU_CAP_P0="${CPU_CAP_P0}"
+CPU_CAP_P6="${CPU_CAP_P6}"
+BATT_THROTTLE_MC="${BATT_THROTTLE_MC}"
+ORIG_P0_MAX="\$(cat /sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq 2>/dev/null || echo 3532800)"
+ORIG_P6_MAX="\$(cat /sys/devices/system/cpu/cpufreq/policy6/cpuinfo_max_freq 2>/dev/null || echo 4473600)"
 PLANES="${PLANES}"
 ENABLE_AUDIO="${ENABLE_AUDIO}"
 LOCK_FILE="/data/local/tmp/crosvm-kms.lock"
 READY_FILE="\${STAGE}/kms-lock.ready"
 FROZEN_PIDS=""
 SENTINEL_PID=""
+GUARD_PID=""
+CROSVM_PID=""
+STOPPED_SVCS=""
+ZYGOTE_STOPPED=0
+RESTORED=0
 ORIG_SWAPPINESS="\$(cat /proc/sys/vm/swappiness 2>/dev/null || echo 100)"
+ORIG_RESCUE="\$(getprop persist.sys.disable_rescue 2>/dev/null || true)"
+ORIG_SOFTDOG="\$(getprop persist.vendor.softdog 2>/dev/null || true)"
+ORIG_ZYGOTE_SEC="\$(getprop init.svc.zygote_secondary 2>/dev/null || true)"
+ORIG_ZYGOTE_NEXT="\$(getprop init.svc.zygote_next 2>/dev/null || true)"
 
 COMPOSER_SVC=""
 for c in vendor.qti.hardware.display.composer vendor.qti.hardware.display.composer-service vendor.composer-hal-3-0 vendor.hwcomposer-3-0; do
@@ -108,23 +184,82 @@ done
 [ -n "\${COMPOSER_SVC}" ] || COMPOSER_SVC="\$(getprop | sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[running\]\$/\1/p' | grep -m1 -E 'hwcomposer|display\.composer|graphics\.composer' || true)"
 
 restore_oneui() {
+    [ "\${RESTORED}" = "1" ] && return 0
+    RESTORED=1
+    set +e
     echo "==> Restoring One UI (KMS mode=\${SWITCH_MODE})..."
     if [ -S "\${STAGE}/crosvm.sock" ]; then
         "\${STAGE}/crosvm" stop "\${STAGE}/crosvm.sock" >/dev/null 2>&1 || true
-        sleep 2
+    fi
+    if [ -n "\${CROSVM_PID}" ]; then
+        n=0
+        while [ "\$n" -lt 40 ] && kill -0 "\${CROSVM_PID}" 2>/dev/null; do
+            n=\$((n + 1)); sleep 0.25
+        done
     fi
     if [ -n "\${SENTINEL_PID}" ]; then
         kill -TERM "\${SENTINEL_PID}" 2>/dev/null || true
     fi
-    rm -f "\${READY_FILE}"
+    if [ -n "\${GUARD_PID}" ]; then
+        kill -TERM "\${GUARD_PID}" 2>/dev/null || true
+        sleep 0.2
+        kill -9 "\${GUARD_PID}" 2>/dev/null || true
+    fi
+    rm -f "\${READY_FILE}" "\${STAGE}/crosvm.pid" "\${STAGE}/kms-guard.pid"
     echo "crosvm_kms" > /sys/power/wake_unlock 2>/dev/null || true
     echo "\${ORIG_SWAPPINESS}" > /proc/sys/vm/swappiness 2>/dev/null || true
+    echo "\${ORIG_P0_MAX}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+    echo "\${ORIG_P6_MAX}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+
+    # Return hugepages to Linux BEFORE reviving One UI so zygote/system_server have ample RAM
+    if [ "\${ZYGOTE_STOPPED}" = "1" ] && [ -d /sys/module/gh_hugepage_reserve/parameters ]; then
+        echo 0 > /sys/module/gh_hugepage_reserve/parameters/acquire 2>/dev/null || true
+        echo 1024 > /sys/module/gh_hugepage_reserve/parameters/pool_want 2>/dev/null || true
+        echo 1 > /sys/module/gh_hugepage_reserve/parameters/reconcile 2>/dev/null || true
+        echo "    Shrunk hugepage pool_want -> 1024 (2 GiB) before reviving One UI"
+    fi
+
     if [ -n "\${FROZEN_PIDS}" ]; then
         kill -CONT \${FROZEN_PIDS} 2>/dev/null || true
     fi
+
     [ -n "\${COMPOSER_SVC}" ] && setprop ctl.start "\${COMPOSER_SVC}" 2>/dev/null || true
     sleep 0.3
     setprop ctl.start surfaceflinger 2>/dev/null || true
+
+    if [ "\${ZYGOTE_STOPPED}" = "1" ]; then
+        for s in \${STOPPED_SVCS}; do
+            setprop ctl.start "\$s" 2>/dev/null || true
+        done
+        if [ -n "\${ORIG_SOFTDOG}" ]; then
+            setprop persist.vendor.softdog "\${ORIG_SOFTDOG}" 2>/dev/null || true
+        else
+            setprop persist.vendor.softdog "" 2>/dev/null || true
+        fi
+        timeout 10 vdc volume abort_fuse >/dev/null 2>&1 || true
+        [ "\${ORIG_ZYGOTE_NEXT}" = "running" ] && setprop ctl.restart zygote_next 2>/dev/null || true
+        setprop ctl.restart netd 2>/dev/null || true
+        n=0
+        while [ "\$n" -lt 20 ] && [ "\$(getprop init.svc.zygote)" != "running" ]; do
+            sleep 0.5; n=\$((n + 1))
+        done
+        [ "\$(getprop init.svc.zygote)" = "running" ] || setprop ctl.start zygote 2>/dev/null || true
+        [ "\${ORIG_ZYGOTE_SEC}" = "running" ] && setprop ctl.start zygote_secondary 2>/dev/null || true
+        # Wait for system_server before re-enabling RescueParty
+        t=0
+        while [ "\$t" -lt 45 ]; do
+            ss="\$(pidof system_server 2>/dev/null || true)"
+            [ -n "\$ss" ] && break
+            sleep 1; t=\$((t + 1))
+        done
+        echo "    One UI system_server back (pid=\${ss:-pending}, waited \${t}s)"
+        sleep 5
+        if [ -n "\${ORIG_RESCUE}" ]; then
+            setprop persist.sys.disable_rescue "\${ORIG_RESCUE}" 2>/dev/null || true
+        else
+            setprop persist.sys.disable_rescue false 2>/dev/null || true
+        fi
+    fi
     echo "==> Returned to One UI cleanly."
 }
 trap restore_oneui EXIT INT TERM
@@ -139,13 +274,12 @@ if [ -f "\${STAGE}/crosvm.pid" ]; then
     [ -n "\${OLD}" ] && kill -TERM "\${OLD}" 2>/dev/null || true
     sleep 1
 fi
-
-echo "==> Loading Gunyah GKI 6.6 host modules (with kCFI-safe udmabuf msm_prime)..."
-if [ ! -e /sys/module/gh_hugepage_reserve ]; then
-    rm -f /data/adb/modules/gh-hugepage-reserve/disable /data/adb/modules/gh-hugepage-reserve/crash /data/adb/modules/gh-hugepage-reserve/stamp
-    sh /data/adb/modules/gh-hugepage-reserve/post-fs-data.sh >/dev/null 2>&1 || true
-    rm -f /data/adb/modules/gh-hugepage-reserve/stamp
+if [ -f "\${STAGE}/kms-guard.pid" ]; then
+    OLDG="\$(cat "\${STAGE}/kms-guard.pid" 2>/dev/null || true)"
+    [ -n "\${OLDG}" ] && kill -9 "\${OLDG}" 2>/dev/null || true
 fi
+
+echo "==> Loading Gunyah GKI 6.6 host modules (share, unmovable, kCFI-safe udmabuf msm_prime)..."
 lsmod | grep -q gunyah_host_share || insmod "\${STAGE}/mods/gunyah-host-share-gki-6.6.ko"
 lsmod | grep -q gh_unmovable      || insmod "\${STAGE}/mods/gh-unmovable-gki-6.6.ko"
 if lsmod | grep -q udmabuf; then
@@ -158,58 +292,14 @@ else
     insmod "\${STAGE}/mods/udmabuf-gki-6.6.ko"
 fi
 
-echo "==> Waking S25 display & acquiring wake_lock BEFORE freezing SystemUI..."
+echo "==> Waking S25 display & acquiring wake_lock BEFORE stopping One UI..."
 echo "crosvm_kms" > /sys/power/wake_lock 2>/dev/null || true
 input keyevent KEYCODE_WAKEUP 2>/dev/null || true
 sleep 1
 BR="\$(cat /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || cat /sys/class/backlight/panel/brightness 2>/dev/null || echo 0)"
 echo "    panel brightness=\${BR}"
 
-if [ "\${SWITCH_MODE}" = "full" ]; then
-    echo "==> [full] Squeezing Android to zram (swappiness=180) + killing user apps + freezing One UI/SystemUI..."
-    echo 180 > /proc/sys/vm/swappiness 2>/dev/null || true
-    am kill-all 2>/dev/null || true
-    KILL_PIDS="\$(ps -A -o PID,USER,NAME | awk '
-        NR==1 { next }
-        \$3 ~ /(crosvm|dnsmasq|adbd|oneos-ios-drm|audioserver|mediaserver|mediacodec|surfaceflinger|system_server|zygote|ksud|magisk|kernelsu)/ { next }
-        \$2 ~ /^u0_a[0-9]+$/ { printf "%s ", \$1 }
-    ')"
-    [ -n "\${KILL_PIDS}" ] && kill -9 \${KILL_PIDS} 2>/dev/null || true
-    FROZEN_PIDS="\$(ps -A -o PID,USER,NAME | awk '
-        NR==1 { next }
-        \$3 == "com.sec.android.app.launcher" || \$3 == "com.android.systemui" { printf "%s ", \$1 }
-    ')"
-    [ -n "\${FROZEN_PIDS}" ] && kill -STOP \${FROZEN_PIDS} 2>/dev/null || true
-    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
-    echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true
-    echo 1 > /sys/module/gh_hugepage_reserve/parameters/manual_refill 2>/dev/null || true
-    sleep 2
-elif [ "\${SWITCH_MODE}" = "freeze" ]; then
-    am kill-all 2>/dev/null || true
-    FROZEN_PIDS="\$(ps -A -o PID,USER,NAME | awk '
-        NR==1 { next }
-        \$3 ~ /(crosvm|dnsmasq|adbd|oneos-ios-drm|audioserver|mediaserver|mediacodec|surfaceflinger|system_server)/ { next }
-        \$2 ~ /^u0_a[0-9]+$/ || \$3 == "com.sec.android.app.launcher" || \$3 == "com.android.systemui" { printf "%s ", \$1 }
-    ')"
-    [ -n "\${FROZEN_PIDS}" ] && kill -STOP \${FROZEN_PIDS} 2>/dev/null || true
-    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
-fi
-
-A1="\$(cat /sys/module/gh_hugepage_reserve/parameters/pool_avail 2>/dev/null || echo 0)"
-A2="\$(cat /sys/module/gh_hugepage_reserve/parameters/pool_avail_cma_able 2>/dev/null || echo 0)"
-AVAIL="\$A1"
-[ "\$A2" -gt "\$A1" ] 2>/dev/null && AVAIL="\$A2"
-POOL_MIB=\$(( AVAIL * 2 ))
-if [ "\${MEM_MIB}" = "0" ]; then
-    MEM_MIB=\$(( ((POOL_MIB - 96) / 64) * 64 ))
-    [ "\${MEM_MIB}" -gt "\${MAX_MEM_MIB}" ] && MEM_MIB="\${MAX_MEM_MIB}"
-    if [ "\${MEM_MIB}" -lt 2048 ]; then
-        [ "\${POOL_MIB}" -ge 1024 ] && MEM_MIB=1664 || MEM_MIB=2048
-    fi
-fi
-echo "==> Hugepages: avail=\${AVAIL} (\${POOL_MIB} MiB) -> VM --mem \${MEM_MIB} MiB"
-
-# Detect Samsung sec_touchscreen evdev node dynamically
+# Detect Samsung sec_touchscreen evdev node dynamically before stopping anything
 TOUCH_DEV=""
 for d in /sys/class/input/event*; do
     name="\$(cat "\$d/device/name" 2>/dev/null || true)"
@@ -234,7 +324,180 @@ if [ -n "\${COMPOSER_SVC}" ]; then
         n=\$((n + 1)); sleep 0.1
     done
 fi
+
+if [ "\${SWITCH_MODE}" = "full" ]; then
+    echo "==> [full] Shutting down One UI framework completely (zygote + system_server + apps + optional services)..."
+    echo "    MemAvailable BEFORE One UI stop: \$(grep '^MemAvailable:' /proc/meminfo | tr -s ' ')"
+    setprop persist.sys.disable_rescue true 2>/dev/null || true
+    setprop sys.rescue_boot_count 0 2>/dev/null || true
+    setprop crashrecovery.rescue_boot_count 0 2>/dev/null || true
+
+    # Record any watchdog nodes held by system_server before stopping it
+    HOST_SOFTDOG_NODES=""
+    for p in \$(pidof system_server 2>/dev/null || true); do
+        for fd in /proc/\$p/fd/*; do
+            t="\$(readlink "\$fd" 2>/dev/null || true)"
+            case "\$t" in /dev/watchdog*|/dev/softdog*) HOST_SOFTDOG_NODES="\${HOST_SOFTDOG_NODES} \$t" ;; esac
+        done
+    done
+
+    ZYGOTE_STOPPED=1
+    setprop ctl.stop zygote 2>/dev/null || true
+    [ -n "\${ORIG_ZYGOTE_SEC}" ] && setprop ctl.stop zygote_secondary 2>/dev/null || true
+    sleep 0.5
+    for proc in bootanimation app_process64 zygote64 zygote_secondary webview_zygote system_server; do
+        kill -9 \$(pidof "\$proc" 2>/dev/null || true) 2>/dev/null || true
+    done
+    # Kill any remaining Android app UIDs (u0_a*, u10_a*, u10_*, etc.)
+    KILL_PIDS="\$(ps -A -o PID,USER,NAME | awk '
+        NR==1 { next }
+        \$3 ~ /(crosvm|dnsmasq|adbd|oneos-ios-drm|ksud|magisk|kernelsu)/ { next }
+        \$2 ~ /^u[0-9]+_/ { printf "%s ", \$1 }
+    ')"
+    [ -n "\${KILL_PIDS}" ] && kill -9 \${KILL_PIDS} 2>/dev/null || true
+
+    # Disarm Samsung software watchdog immediately (same mechanism as OneOS switcher)
+    SOFTDOG_V=0
+    if printf V > /dev/watchdog 2>/dev/null; then
+        echo "    Softdog: /dev/watchdog closed with V"
+        SOFTDOG_V=1
+    fi
+    for wd in \${HOST_SOFTDOG_NODES} /dev/softdog; do
+        [ "\$wd" = "/dev/watchdog" ] && continue
+        [ -c "\$wd" ] && printf V > "\$wd" 2>/dev/null && echo "    Softdog: \$wd closed with V" || true
+    done
+    if grep -q '^on property:persist\.vendor\.softdog=off' /system/etc/init/init.sysfw.rc 2>/dev/null; then
+        setprop persist.vendor.softdog off 2>/dev/null || true
+        echo "    Softdog: persist.vendor.softdog=off set for session"
+    fi
+
+    # Stop optional native Android services not needed by iOS KMS (restarted cleanly on return)
+    OPT_SVCS="cameraserver media mediaextractor mediametrics media.swcodec update_engine statsd traced perfmond"
+    [ "\${ENABLE_AUDIO}" = "0" ] && OPT_SVCS="\$OPT_SVCS audioserver"
+    for s in \$OPT_SVCS; do
+        if [ "\$(getprop init.svc.\$s 2>/dev/null)" = "running" ]; then
+            setprop ctl.stop "\$s" 2>/dev/null || true
+            STOPPED_SVCS="\${STOPPED_SVCS} \$s"
+        fi
+    done
+    echo "    Stopped optional native services:\${STOPPED_SVCS:- none}"
+
+    # Apply CPU thermal ceiling BEFORE 8-core boot (since One UI's sdhms/SIOP is stopped)
+    echo "\${CPU_CAP_P0}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+    echo "\${CPU_CAP_P6}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+    echo "    Thermal ceiling (\${THERMAL}): policy0=\$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null) policy6=\$(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null)"
+
+    # Lightweight anti-resurrection + softdog feeder + battery thermal guard (runs every 0.5s; ~0.1% CPU)
+    (
+        n=0
+        throttled=0
+        BATT_ZONE=""
+        for z in /sys/class/thermal/thermal_zone*; do
+            [ "\$(cat "\$z/type" 2>/dev/null)" = "battery" ] && { BATT_ZONE="\$z/temp"; break; }
+        done
+        while true; do
+            [ "\$(getprop init.svc.zygote)" = "running" ] && setprop ctl.stop zygote 2>/dev/null
+            [ -n "\${ORIG_ZYGOTE_SEC}" ] && [ "\$(getprop init.svc.zygote_secondary)" = "running" ] && setprop ctl.stop zygote_secondary 2>/dev/null
+            [ "\$(getprop init.svc.surfaceflinger)" = "running" ] && setprop ctl.stop surfaceflinger 2>/dev/null
+            n=\$((n + 1))
+            if [ \$((n % 4)) -eq 0 ]; then
+                printf V > /dev/watchdog 2>/dev/null || true
+                [ -c /dev/softdog ] && printf V > /dev/softdog 2>/dev/null || true
+                for s in bootanim dumpstate dumpstatez bugreport bugreportd; do
+                    [ "\$(getprop init.svc.\$s)" = "running" ] && setprop ctl.stop "\$s" 2>/dev/null
+                done
+            fi
+            if [ \$((n % 10)) -eq 0 ] && [ -n "\${BATT_ZONE}" ]; then
+                bt="\$(cat "\${BATT_ZONE}" 2>/dev/null || echo 0)"
+                if [ "\$bt" -ge "\${BATT_THROTTLE_MC}" ] 2>/dev/null && [ "\$throttled" = "0" ]; then
+                    echo 1996800 > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+                    echo 2438400 > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+                    throttled=1
+                elif [ "\$bt" -le \$((BATT_THROTTLE_MC - 3000)) ] 2>/dev/null && [ "\$throttled" = "1" ]; then
+                    echo "\${CPU_CAP_P0}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+                    echo "\${CPU_CAP_P6}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+                    throttled=0
+                fi
+            fi
+            sleep 0.5
+        done
+    ) </dev/null >/dev/null 2>&1 &
+    GUARD_PID=\$!
+    echo "\${GUARD_PID}" > "\${STAGE}/kms-guard.pid"
+
+    # Flush page caches & compact RAM physically now that Android is completely gone
+    sync
+    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+    echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true
+    sleep 1
+    echo "    MemAvailable AFTER One UI stop:  \$(grep '^MemAvailable:' /proc/meminfo | tr -s ' ') (\$(grep '^AnonPages:' /proc/meminfo | tr -s ' '))"
+elif [ "\${SWITCH_MODE}" = "freeze" ]; then
+    am kill-all 2>/dev/null || true
+    FROZEN_PIDS="\$(ps -A -o PID,USER,NAME | awk '
+        NR==1 { next }
+        \$3 ~ /(crosvm|dnsmasq|adbd|oneos-ios-drm|audioserver|mediaserver|mediacodec|surfaceflinger|system_server)/ { next }
+        \$2 ~ /^u[0-9]+_a[0-9]+$/ || \$3 == "com.sec.android.app.launcher" || \$3 == "com.android.systemui" { printf "%s ", \$1 }
+    ')"
+    [ -n "\${FROZEN_PIDS}" ] && kill -STOP \${FROZEN_PIDS} 2>/dev/null || true
+    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+fi
+
+# Load or harvest gh_hugepage_reserve AFTER One UI is down (maximum unfragmented physical RAM!)
+HP_DIR=/data/adb/modules/gh-hugepage-reserve
+HP_PARAM=/sys/module/gh_hugepage_reserve/parameters
+TARGET_PAGES=\$(( (MAX_MEM_MIB + 128) / 2 ))
+if [ ! -d "\${HP_PARAM}" ]; then
+    echo "==> Loading gh_hugepage_reserve with One UI stopped (target=\${TARGET_PAGES} x 2 MiB)..."
+    rm -f "\${HP_DIR}/disable" "\${HP_DIR}/crash" "\${HP_DIR}/stamp"
+    GH_BOOT=0 sh "\${HP_DIR}/load.sh" || true
+fi
+if [ -d "\${HP_PARAM}" ] && [ "\${SWITCH_MODE}" = "full" ]; then
+    # Wait/cancel any background boot_acquire first so pool_want update always takes effect
+    echo 0 > "\${HP_PARAM}/acquire" 2>/dev/null || true
+    w=0
+    while [ "\$w" -lt 10 ]; do
+        case "\$(cat "\${HP_PARAM}/refill_stat" 2>/dev/null || true)" in *acquire_active=0*) break ;; esac
+        w=\$((w + 1)); sleep 0.5
+    done
+    POOL_MAX="\$(cat "\${HP_PARAM}/pool_size_max" 2>/dev/null || echo 4588)"
+    [ "\${TARGET_PAGES}" -gt "\${POOL_MAX}" ] 2>/dev/null && TARGET_PAGES="\${POOL_MAX}"
+    echo "==> Harvesting maximum 2 MiB hugepages (pool_size_max=\${POOL_MAX}, target=\${TARGET_PAGES} pages = \$((TARGET_PAGES * 2)) MiB)..."
+    echo "\${TARGET_PAGES}" > "\${HP_PARAM}/pool_want" 2>/dev/null || true
+    echo 1 > "\${HP_PARAM}/reconcile" 2>/dev/null || true
+    sleep 1
+    for pass in 1 2; do
+        A1="\$(cat "\${HP_PARAM}/pool_avail" 2>/dev/null || echo 0)"
+        A2="\$(cat "\${HP_PARAM}/pool_avail_cma_able" 2>/dev/null || echo 0)"
+        CUR="\$A1"; [ "\$A2" -gt "\$A1" ] 2>/dev/null && CUR="\$A2"
+        [ "\$CUR" -ge "\$TARGET_PAGES" ] 2>/dev/null && break
+        echo "    acquire=3 pass \${pass}/2 (pool_want=\$(cat "\${HP_PARAM}/pool_want"), avail=\${A1}, cma_able=\${A2}, pool_cma=\$(cat "\${HP_PARAM}/pool_cma"))..."
+        echo 3 > "\${HP_PARAM}/acquire" 2>/dev/null || echo 2 > "\${HP_PARAM}/acquire" 2>/dev/null || true
+        w=0
+        while [ "\$w" -lt 25 ]; do
+            ST="\$(cat "\${HP_PARAM}/refill_stat" 2>/dev/null || true)"
+            case "\$ST" in *acquire_active=0*) break ;; esac
+            w=\$((w + 1)); sleep 1
+        done
+    done
+    echo "    refill_stat: \$(cat "\${HP_PARAM}/refill_stat" 2>/dev/null | tr '\n' ' ')"
+fi
+
+A1="\$(cat "\${HP_PARAM}/pool_avail" 2>/dev/null || echo 0)"
+A2="\$(cat "\${HP_PARAM}/pool_avail_cma_able" 2>/dev/null || echo 0)"
+AVAIL="\$A1"
+[ "\$A2" -gt "\$A1" ] 2>/dev/null && AVAIL="\$A2"
+POOL_MIB=\$(( AVAIL * 2 ))
+if [ "\${MEM_MIB}" = "0" ]; then
+    MEM_MIB=\$(( ((POOL_MIB - 128) / 128) * 128 ))
+    [ "\${MEM_MIB}" -gt "\${MAX_MEM_MIB}" ] && MEM_MIB="\${MAX_MEM_MIB}"
+    if [ "\${MEM_MIB}" -lt 2048 ]; then
+        [ "\${POOL_MIB}" -ge 1024 ] && MEM_MIB=1664 || MEM_MIB=2048
+    fi
+fi
+echo "==> Hugepages: avail=\${A1}, cma_able=\${A2} (using \${AVAIL} = \${POOL_MIB} MiB) -> VM --mem \${MEM_MIB} MiB"
+
 [ -w /sys/class/sec/tsp/enabled ] && echo 2,1 > /sys/class/sec/tsp/enabled 2>/dev/null || true
+[ -w /sys/class/sec/tsp/input/enabled ] && echo 1 > /sys/class/sec/tsp/input/enabled 2>/dev/null || true
 
 rm -f "\${READY_FILE}" "\${STAGE}/crosvm.pid" "\${STAGE}/crosvm.sock" \
       "\${STAGE}/logs/console.log" "\${STAGE}/logs/sbsa.log" "\${STAGE}/logs/crosvm.log"
@@ -257,15 +520,17 @@ EXTRA_INPUT=""
 EXTRA_AUDIO=""
 [ "\${ENABLE_AUDIO}" = "1" ] && EXTRA_AUDIO="--virtio-mmio-snd --virtio-snd backend=aaudio"
 EXTRA_AFF=""
-[ -n "\${CPU_AFFINITY}" ] && [ "\${VCPUS}" = "4" ] && EXTRA_AFF="--cpu-affinity \${CPU_AFFINITY}"
+[ -n "\${CPU_AFFINITY}" ] && [ "\${CPU_AFFINITY}" != "none" ] && EXTRA_AFF="--cpu-affinity \${CPU_AFFINITY}"
 
 [ -f "\${STAGE}/data.img" ] || truncate -s 16G "\${STAGE}/data.img"
 echo "\${MEM_MIB}" > "\${STAGE}/last_mem"
 
-echo "==> Launching zero-copy KMS crosvm (mem=\${MEM_MIB} MiB, planes=\${PLANES}, touch=\${TOUCH_DEV:-none})..."
+echo "==> Launching zero-copy KMS crosvm (mem=\${MEM_MIB} MiB, cpus=\${VCPUS}, thermal=\${THERMAL}, planes=\${PLANES}, touch=\${TOUCH_DEV:-none})..."
 DROIDVM_SHIM_PARCEL_MB=1024 \
-DRM2KGSL_VCPU_UCLAMP_MIN=384 \
-DRM2KGSL_PWR_CONSTRAINT_MIN_RATE=80 \
+NCTX_PWR_ENTER="\${NCTX_PWR_ENTER}" \
+NCTX_PWR_HOLD_MS="\${NCTX_PWR_HOLD_MS}" \
+DRM2KGSL_VCPU_UCLAMP_MIN="\${DRM2KGSL_UCLAMP_MIN}" \
+DRM2KGSL_PWR_CONSTRAINT_MIN_RATE="\${DRM2KGSL_PWR_MIN_RATE}" \
 "\${STAGE}/crosvm" run \
     --hypervisor gunyah \
     --disable-sandbox \
@@ -273,9 +538,8 @@ DRM2KGSL_PWR_CONSTRAINT_MIN_RATE=80 \
     --prepare-lend-mthp-mode chunked \
     --mem "\${MEM_MIB}" \
     --cpus "\${VCPUS}" \
-    --cpu-capacity 0=512,1=512,2=1024,3=1024 \
-    --cpu-cluster 0,1 \
-    --cpu-cluster 2,3 \
+    --cpu-capacity "\${CPU_CAP}" \
+    \${CPU_CLUSTERS} \
     \${EXTRA_AFF} \
     --bios "\${STAGE}/edk2-gunyah.fd" \
     --block path="\${STAGE}/droidvm-disk.img",ro=true \
@@ -306,8 +570,14 @@ EOF
 
 adb push "${SESSION_SCRIPT}" "${STAGE}/run-kms.sh" >/dev/null
 if [ "${DETACH}" = "1" ]; then
-    adb shell "su -c 'chmod 755 ${STAGE}/run-kms.sh && setsid sh ${STAGE}/run-kms.sh >${STAGE}/logs/kms-session.log 2>&1 </dev/null &'" </dev/null >/dev/null 2>&1
-    sleep 4
+    adb shell "su -c 'chmod 755 ${STAGE}/run-kms.sh && nohup setsid sh ${STAGE}/run-kms.sh >${STAGE}/logs/kms-session.log 2>&1 </dev/null &' </dev/null >/dev/null 2>&1" </dev/null >/dev/null 2>&1
+    echo "==> Detached KMS session started on S25; waiting for RAM harvest & crosvm launch..."
+    for _ in $(seq 1 40); do
+        if adb shell "su -c 'grep -q \"Launching zero-copy KMS crosvm\" ${STAGE}/logs/kms-session.log 2>/dev/null'"; then
+            break
+        fi
+        sleep 2
+    done
     adb shell "su -c 'cat ${STAGE}/logs/kms-session.log'"
 else
     adb shell "su -c 'chmod 755 ${STAGE}/run-kms.sh && sh ${STAGE}/run-kms.sh'"
