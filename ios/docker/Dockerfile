@@ -47,4 +47,8 @@ RUN curl -fsSL https://dl.google.com/android/repository/android-ndk-r28c-linux.z
     && mv /opt/android-ndk-r28c /opt/android-ndk \
     && rm -f /tmp/ndk.zip
 
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libbsd-dev \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /work
