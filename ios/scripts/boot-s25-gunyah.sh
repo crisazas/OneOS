@@ -13,6 +13,9 @@ VCPUS="${VCPUS:-4}"
 # 1:1 Snapdragon 8 Elite (SM8750) vCPU pinning: guest E-cluster (0,1) -> Oryon 3.53 GHz (cpu2,3),
 # guest P-cluster (2,3) -> Oryon Prime 4.47 GHz (cpu6,7); keeps cpu0,1,4,5 free for host v_gpu/blk/One UI.
 CPU_AFFINITY="${CPU_AFFINITY:-0=2:1=3:2=6:3=7}"
+# Split Gunyah SHIM guest RAM into 1 GiB parcels (<= 512 SG entries/parcel) so MEM_ACCEPT
+# succeeds cleanly at 4-7.5 GiB without hitting Qualcomm RM's per-parcel SG-table limit (err 0x9).
+DROIDVM_SHIM_PARCEL_MB="${DROIDVM_SHIM_PARCEL_MB:-1024}"
 # Balanced drm2kgsl GPU/CPU boost knobs (prevent uclamp.min=1024 + PWR_MAX thrashing on Lock Screen/idle)
 DRM2KGSL_VCPU_UCLAMP_MIN="${DRM2KGSL_VCPU_UCLAMP_MIN:-384}"
 DRM2KGSL_PWR_CONSTRAINT_MIN_RATE="${DRM2KGSL_PWR_CONSTRAINT_MIN_RATE:-80}"
@@ -105,8 +108,11 @@ if [ \"${SQUEEZE_ZRAM}\" = \"1\" ]; then
     echo 1 > /sys/module/gh_hugepage_reserve/parameters/manual_refill 2>/dev/null || true
     sleep 2
 fi
-# Prefer pool_avail_cma_able (dedicated + v10/v11 CMA reservoir) when present
-AVAIL=\$(cat /sys/module/gh_hugepage_reserve/parameters/pool_avail_cma_able 2>/dev/null || cat /sys/module/gh_hugepage_reserve/parameters/pool_avail 2>/dev/null || echo 0)
+# Use max(pool_avail, pool_avail_cma_able) so dedicated pool is used even when CMA reservoir is inactive
+A1=\$(cat /sys/module/gh_hugepage_reserve/parameters/pool_avail 2>/dev/null || echo 0)
+A2=\$(cat /sys/module/gh_hugepage_reserve/parameters/pool_avail_cma_able 2>/dev/null || echo 0)
+AVAIL=\$A1
+[ \"\$A2\" -gt \"\$A1\" ] 2>/dev/null && AVAIL=\$A2
 echo \"\$AVAIL\"
 '" | tr -d '\r\n ')"
 
@@ -163,6 +169,7 @@ adb shell "su -c '
 [ -f ${STAGE}/data.img ] || truncate -s 16G ${STAGE}/data.img
 rm -f ${STAGE}/logs/console.log ${STAGE}/logs/sbsa.log ${STAGE}/logs/crosvm.log ${STAGE}/crosvm.sock
 echo ${MEM_MIB} > ${STAGE}/last_mem
+DROIDVM_SHIM_PARCEL_MB=${DROIDVM_SHIM_PARCEL_MB} \
 DRM2KGSL_VCPU_UCLAMP_MIN=${DRM2KGSL_VCPU_UCLAMP_MIN} \
 DRM2KGSL_PWR_CONSTRAINT_MIN_RATE=${DRM2KGSL_PWR_CONSTRAINT_MIN_RATE} \
 NCTX_PWR_CONSTRAINT=${NCTX_PWR_CONSTRAINT} \
