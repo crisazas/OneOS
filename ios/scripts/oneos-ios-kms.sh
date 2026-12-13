@@ -20,7 +20,7 @@ MEM_MIB="${MEM_MIB:-0}"                 # 0 = auto-fit up to MAX_MEM_MIB
 MAX_MEM_MIB="${MAX_MEM_MIB:-8192}"
 VCPUS="${VCPUS:-8}"                     # 8 (6E+2P full SM8750) | 6 (4E+2P) | 4 (2E+2P)
 CPU_AFFINITY="${CPU_AFFINITY:-auto}"
-THERMAL="${THERMAL:-balanced}"          # cool | balanced | max
+THERMAL="${THERMAL:-auto}"              # auto (100% + virt-cpufreq CLPC) | cool | max
 PLANES="${KMS_PLANES:-single}"          # single (1080x2340) | split (QHD+)
 ENABLE_AUDIO=0
 PUSH=1
@@ -36,7 +36,7 @@ Options:
   --mem MiB                 Explicit guest RAM in MiB (default: auto up to MAX_MEM_MIB)
   --max-mem MiB             Auto-fit RAM ceiling in MiB (default: 8192)
   --cpus 4|6|8              vCPU count (default: 8 = 6x Oryon Perf + 2x Oryon Prime)
-  --thermal cool|balanced|max  GPU/CPU thermal profile (default: balanced = 3.07/3.84 GHz)
+  --thermal auto|cool|max   CPU/GPU profile (default: auto = 100% clocks + XNU CLPC virt-cpufreq)
   --planes single|split     SDE KMS plane mode (default: single for 1080x2340)
   --audio                   Enable virtio-mmio-snd (AAudio)
   --no-push                 Skip pushing crosvm/udmabuf/sentinel/boot disk
@@ -65,40 +65,40 @@ while [ $# -gt 0 ]; do
 done
 
 case "${THERMAL}" in
+    auto)
+        NCTX_PWR_ENTER=130
+        NCTX_PWR_HOLD_MS=200
+        DRM2KGSL_PWR_MIN_RATE=150
+        DRM2KGSL_UCLAMP_MIN=0
+        CPU_CAP_P0=3532800
+        CPU_CAP_P6=4473600
+        CPU_STEP_P0=2918400
+        CPU_STEP_P6=3513600
+        BATT_THROTTLE_MC=46000
+        ;;
     cool)
-        NCTX_PWR_ENTER=350
+        NCTX_PWR_ENTER=300
         NCTX_PWR_HOLD_MS=150
-        DRM2KGSL_PWR_MIN_RATE=300
-        DRM2KGSL_UCLAMP_MIN=64
+        DRM2KGSL_PWR_MIN_RATE=250
+        DRM2KGSL_UCLAMP_MIN=0
         CPU_CAP_P0=2745600
         CPU_CAP_P6=3283200
         CPU_STEP_P0=2400000
         CPU_STEP_P6=2841600
-        BATT_THROTTLE_MC=43000
-        ;;
-    balanced)
-        NCTX_PWR_ENTER=300
-        NCTX_PWR_HOLD_MS=150
-        DRM2KGSL_PWR_MIN_RATE=250
-        DRM2KGSL_UCLAMP_MIN=128
-        CPU_CAP_P0=3072000
-        CPU_CAP_P6=3840000
-        CPU_STEP_P0=2745600
-        CPU_STEP_P6=3283200
         BATT_THROTTLE_MC=44000
         ;;
     max)
-        NCTX_PWR_ENTER=130
+        NCTX_PWR_ENTER=100
         NCTX_PWR_HOLD_MS=400
         DRM2KGSL_PWR_MIN_RATE=80
-        DRM2KGSL_UCLAMP_MIN=384
+        DRM2KGSL_UCLAMP_MIN=256
         CPU_CAP_P0=3532800
         CPU_CAP_P6=4473600
-        CPU_STEP_P0=3072000
-        CPU_STEP_P6=3840000
-        BATT_THROTTLE_MC=46000
+        CPU_STEP_P0=3321600
+        CPU_STEP_P6=4089600
+        BATT_THROTTLE_MC=48000
         ;;
-    *) echo "ERROR: invalid --thermal '${THERMAL}' (expected cool|balanced|max)" >&2; exit 2 ;;
+    *) echo "ERROR: invalid --thermal '${THERMAL}' (expected auto|cool|max)" >&2; exit 2 ;;
 esac
 
 case "${VCPUS}" in
@@ -217,6 +217,7 @@ restore_oneui() {
     echo "crosvm_kms" > /sys/power/wake_unlock 2>/dev/null || true
     echo "\${ORIG_SWAPPINESS}" > /proc/sys/vm/swappiness 2>/dev/null || true
     echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
+    echo 0 > /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null || true
     echo "\${ORIG_P0_MAX}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
     echo "\${ORIG_P6_MAX}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
 
@@ -392,11 +393,14 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
     done
     echo "    Stopped optional native services:\${STOPPED_SVCS:- none}"
 
-    # Release any stuck Samsung SSRM cpufreq_max_limit vote left by One UI before applying our ceiling
+    # Release ALL stuck Samsung SSRM/SIOP votes left by One UI (CPU cpufreq_max_limit + GPU thermal_pwrlevel/gpu_max_clock)
     echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
+    echo 0 > /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null || true
+    GPU_MAX_MHZ="\$(awk '{for(i=1;i<=NF;i++) if(\$i>m) m=\$i} END{print int(m/1000000)}' /sys/class/kgsl/kgsl-3d0/gpu_available_frequencies 2>/dev/null || echo 0)"
+    [ "\${GPU_MAX_MHZ}" -gt 0 ] 2>/dev/null && echo "\${GPU_MAX_MHZ}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
     echo "\${CPU_CAP_P0}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
     echo "\${CPU_CAP_P6}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
-    echo "    Thermal ceiling (\${THERMAL}): policy0=\$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null) policy6=\$(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null)"
+    echo "    Clocks (\${THERMAL}): policy0=\$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null) policy6=\$(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null) gpu_max=\$(cat /sys/class/kgsl/kgsl-3d0/max_gpuclk 2>/dev/null) thermal_pwrlevel=\$(cat /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null)"
 
     # Lightweight anti-resurrection + softdog feeder + battery thermal guard (runs every 2s; ~0.2% CPU)
     (
@@ -552,6 +556,7 @@ DRM2KGSL_PWR_CONSTRAINT_MIN_RATE="\${DRM2KGSL_PWR_MIN_RATE}" \
     --cpu-capacity "\${CPU_CAP}" \
     \${CPU_CLUSTERS} \
     \${EXTRA_AFF} \
+    --virt-cpufreq-upstream \
     --bios "\${STAGE}/edk2-gunyah.fd" \
     --block path="\${STAGE}/droidvm-disk.img",ro=true \
     --virtio-mmio-block "\${STAGE}/os.img",ro=true \
