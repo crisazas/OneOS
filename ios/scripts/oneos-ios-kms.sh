@@ -66,37 +66,37 @@ done
 
 case "${THERMAL}" in
     auto)
-        NCTX_PWR_ENTER=130
-        NCTX_PWR_HOLD_MS=200
-        DRM2KGSL_PWR_MIN_RATE=150
+        NCTX_PWR_CONSTRAINT=0
+        NCTX_PWR_ENTER=350
+        NCTX_PWR_HOLD_MS=150
+        DRM2KGSL_PWR_MIN_RATE=100
         DRM2KGSL_UCLAMP_MIN=0
-        CPU_CAP_P0=3532800
-        CPU_CAP_P6=4473600
-        CPU_STEP_P0=2918400
-        CPU_STEP_P6=3513600
-        BATT_THROTTLE_MC=46000
+        CPU_L0_P0=3532800; CPU_L0_P6=4473600; GPU_L0_MHZ=1200
+        CPU_L1_P0=2918400; CPU_L1_P6=3513600; GPU_L1_MHZ=832
+        CPU_L2_P0=2400000; CPU_L2_P6=2841600; GPU_L2_MHZ=607
+        BATT_L1_MC=43000; BATT_L2_MC=46000; BATT_SHUTDOWN_MC=50000
         ;;
     cool)
-        NCTX_PWR_ENTER=300
+        NCTX_PWR_CONSTRAINT=0
+        NCTX_PWR_ENTER=350
         NCTX_PWR_HOLD_MS=150
-        DRM2KGSL_PWR_MIN_RATE=250
+        DRM2KGSL_PWR_MIN_RATE=150
         DRM2KGSL_UCLAMP_MIN=0
-        CPU_CAP_P0=2745600
-        CPU_CAP_P6=3283200
-        CPU_STEP_P0=2400000
-        CPU_STEP_P6=2841600
-        BATT_THROTTLE_MC=44000
+        CPU_L0_P0=2745600; CPU_L0_P6=3283200; GPU_L0_MHZ=832
+        CPU_L1_P0=2400000; CPU_L1_P6=2841600; GPU_L1_MHZ=607
+        CPU_L2_P0=1996800; CPU_L2_P6=2438400; GPU_L2_MHZ=443
+        BATT_L1_MC=41000; BATT_L2_MC=44000; BATT_SHUTDOWN_MC=48000
         ;;
     max)
-        NCTX_PWR_ENTER=100
-        NCTX_PWR_HOLD_MS=400
+        NCTX_PWR_CONSTRAINT=max
+        NCTX_PWR_ENTER=130
+        NCTX_PWR_HOLD_MS=250
         DRM2KGSL_PWR_MIN_RATE=80
-        DRM2KGSL_UCLAMP_MIN=256
-        CPU_CAP_P0=3532800
-        CPU_CAP_P6=4473600
-        CPU_STEP_P0=3321600
-        CPU_STEP_P6=4089600
-        BATT_THROTTLE_MC=48000
+        DRM2KGSL_UCLAMP_MIN=128
+        CPU_L0_P0=3532800; CPU_L0_P6=4473600; GPU_L0_MHZ=1200
+        CPU_L1_P0=3321600; CPU_L1_P6=4089600; GPU_L1_MHZ=1050
+        CPU_L2_P0=2918400; CPU_L2_P6=3513600; GPU_L2_MHZ=832
+        BATT_L1_MC=46000; BATT_L2_MC=48000; BATT_SHUTDOWN_MC=51000
         ;;
     *) echo "ERROR: invalid --thermal '${THERMAL}' (expected auto|cool|max)" >&2; exit 2 ;;
 esac
@@ -157,17 +157,26 @@ CPU_CAP="${CPU_CAP}"
 CPU_CLUSTERS="${CPU_CLUSTERS}"
 CPU_AFFINITY="${CPU_AFFINITY}"
 THERMAL="${THERMAL}"
+NCTX_PWR_CONSTRAINT="${NCTX_PWR_CONSTRAINT}"
 NCTX_PWR_ENTER="${NCTX_PWR_ENTER}"
 NCTX_PWR_HOLD_MS="${NCTX_PWR_HOLD_MS}"
 DRM2KGSL_PWR_MIN_RATE="${DRM2KGSL_PWR_MIN_RATE}"
 DRM2KGSL_UCLAMP_MIN="${DRM2KGSL_UCLAMP_MIN}"
-CPU_CAP_P0="${CPU_CAP_P0}"
-CPU_CAP_P6="${CPU_CAP_P6}"
-CPU_STEP_P0="${CPU_STEP_P0}"
-CPU_STEP_P6="${CPU_STEP_P6}"
-BATT_THROTTLE_MC="${BATT_THROTTLE_MC}"
+CPU_L0_P0="${CPU_L0_P0}"
+CPU_L0_P6="${CPU_L0_P6}"
+GPU_L0_MHZ="${GPU_L0_MHZ}"
+CPU_L1_P0="${CPU_L1_P0}"
+CPU_L1_P6="${CPU_L1_P6}"
+GPU_L1_MHZ="${GPU_L1_MHZ}"
+CPU_L2_P0="${CPU_L2_P0}"
+CPU_L2_P6="${CPU_L2_P6}"
+GPU_L2_MHZ="${GPU_L2_MHZ}"
+BATT_L1_MC="${BATT_L1_MC}"
+BATT_L2_MC="${BATT_L2_MC}"
+BATT_SHUTDOWN_MC="${BATT_SHUTDOWN_MC}"
 ORIG_P0_MAX="\$(cat /sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq 2>/dev/null || echo 3532800)"
 ORIG_P6_MAX="\$(cat /sys/devices/system/cpu/cpufreq/policy6/cpuinfo_max_freq 2>/dev/null || echo 4473600)"
+GPU_HW_MAX_MHZ="\$(awk '{for(i=1;i<=NF;i++) if(\$i>m) m=\$i} END{print int(m/1000000)}' /sys/class/kgsl/kgsl-3d0/gpu_available_frequencies 2>/dev/null || echo 1200)"
 PLANES="${PLANES}"
 ENABLE_AUDIO="${ENABLE_AUDIO}"
 LOCK_FILE="/data/local/tmp/crosvm-kms.lock"
@@ -218,6 +227,7 @@ restore_oneui() {
     echo "\${ORIG_SWAPPINESS}" > /proc/sys/vm/swappiness 2>/dev/null || true
     echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
     echo 0 > /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null || true
+    [ "\${GPU_HW_MAX_MHZ}" -gt 0 ] 2>/dev/null && echo "\${GPU_HW_MAX_MHZ}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
     echo "\${ORIG_P0_MAX}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
     echo "\${ORIG_P6_MAX}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
 
@@ -396,20 +406,45 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
     # Release ALL stuck Samsung SSRM/SIOP votes left by One UI (CPU cpufreq_max_limit + GPU thermal_pwrlevel/gpu_max_clock)
     echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
     echo 0 > /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null || true
-    GPU_MAX_MHZ="\$(awk '{for(i=1;i<=NF;i++) if(\$i>m) m=\$i} END{print int(m/1000000)}' /sys/class/kgsl/kgsl-3d0/gpu_available_frequencies 2>/dev/null || echo 0)"
-    [ "\${GPU_MAX_MHZ}" -gt 0 ] 2>/dev/null && echo "\${GPU_MAX_MHZ}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
-    echo "\${CPU_CAP_P0}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
-    echo "\${CPU_CAP_P6}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+    echo "\${GPU_L0_MHZ}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
+    echo "\${CPU_L0_P0}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+    echo "\${CPU_L0_P6}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
     echo "    Clocks (\${THERMAL}): policy0=\$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null) policy6=\$(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null) gpu_max=\$(cat /sys/class/kgsl/kgsl-3d0/max_gpuclk 2>/dev/null) thermal_pwrlevel=\$(cat /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null)"
 
-    # Lightweight anti-resurrection + softdog feeder + battery thermal guard (runs every 2s; ~0.2% CPU)
+    # Lightweight anti-resurrection + softdog feeder + reversible 3-level SIOP thermal guard (every 2s; ~0.2% CPU)
+    # Level 0 (<43C): 100% CPU (3.53/4.47 GHz) + 100% GPU (1.20 GHz)
+    # Level 1 (43-45.9C): 2.92/3.51 GHz + 832 MHz GPU (still smooth 120 Hz; returns to L0 at <=41C)
+    # Level 2 (46-49.9C): 2.40/2.84 GHz + 607 MHz GPU (returns to L1 at <=44C)
+    # Level 3 (>=50C): clean emergency VM stop + return to One UI to protect battery
     (
         n=0
-        throttled=0
+        tlevel=0
         BATT_ZONE=""
         for z in /sys/class/thermal/thermal_zone*; do
             [ "\$(cat "\$z/type" 2>/dev/null)" = "battery" ] && { BATT_ZONE="\$z/temp"; break; }
         done
+        apply_tlevel() {
+            echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
+            echo 0 > /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null || true
+            case "\$1" in
+                0)
+                    echo "\${CPU_L0_P0}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+                    echo "\${CPU_L0_P6}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+                    echo "\${GPU_L0_MHZ}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
+                    ;;
+                1)
+                    echo "\${CPU_L1_P0}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+                    echo "\${CPU_L1_P6}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+                    echo "\${GPU_L1_MHZ}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
+                    ;;
+                2)
+                    echo "\${CPU_L2_P0}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+                    echo "\${CPU_L2_P6}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+                    echo "\${GPU_L2_MHZ}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
+                    ;;
+            esac
+            tlevel="\$1"
+        }
         while true; do
             [ "\$(getprop init.svc.zygote)" = "running" ] && setprop ctl.stop zygote 2>/dev/null
             [ -n "\${ORIG_ZYGOTE_SEC}" ] && [ "\$(getprop init.svc.zygote_secondary)" = "running" ] && setprop ctl.stop zygote_secondary 2>/dev/null
@@ -424,14 +459,18 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
             fi
             if [ \$((n % 3)) -eq 0 ] && [ -n "\${BATT_ZONE}" ]; then
                 bt="\$(cat "\${BATT_ZONE}" 2>/dev/null || echo 0)"
-                if [ "\$bt" -ge "\${BATT_THROTTLE_MC}" ] 2>/dev/null && [ "\$throttled" = "0" ]; then
-                    echo "\${CPU_STEP_P0}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
-                    echo "\${CPU_STEP_P6}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
-                    throttled=1
-                elif [ "\$bt" -le \$((BATT_THROTTLE_MC - 3000)) ] 2>/dev/null && [ "\$throttled" = "1" ]; then
-                    echo "\${CPU_CAP_P0}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
-                    echo "\${CPU_CAP_P6}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
-                    throttled=0
+                if [ "\$bt" -ge "\${BATT_SHUTDOWN_MC}" ] 2>/dev/null; then
+                    echo "    [THERMAL EMERGENCY] battery=\${bt} mC >= \${BATT_SHUTDOWN_MC} mC -> stopping VM cleanly" >> "\${STAGE}/logs/kms-session.log"
+                    "\${STAGE}/crosvm" stop "\${STAGE}/crosvm.sock" >/dev/null 2>&1 || true
+                    break
+                elif [ "\$bt" -ge "\${BATT_L2_MC}" ] 2>/dev/null; then
+                    [ "\$tlevel" -ne 2 ] && apply_tlevel 2
+                elif [ "\$bt" -ge "\${BATT_L1_MC}" ] 2>/dev/null; then
+                    if [ "\$tlevel" -eq 0 ] || { [ "\$tlevel" -eq 2 ] && [ "\$bt" -le \$((BATT_L2_MC - 2000)) ]; }; then
+                        apply_tlevel 1
+                    fi
+                elif [ "\$bt" -le \$((BATT_L1_MC - 2000)) ] 2>/dev/null; then
+                    [ "\$tlevel" -ne 0 ] && apply_tlevel 0
                 fi
             fi
             sleep 2
@@ -542,6 +581,7 @@ echo "\${MEM_MIB}" > "\${STAGE}/last_mem"
 
 echo "==> Launching zero-copy KMS crosvm (mem=\${MEM_MIB} MiB, cpus=\${VCPUS}, thermal=\${THERMAL}, planes=\${PLANES}, touch=\${TOUCH_DEV:-none})..."
 DROIDVM_SHIM_PARCEL_MB=1024 \
+NCTX_PWR_CONSTRAINT="\${NCTX_PWR_CONSTRAINT}" \
 NCTX_PWR_ENTER="\${NCTX_PWR_ENTER}" \
 NCTX_PWR_HOLD_MS="\${NCTX_PWR_HOLD_MS}" \
 DRM2KGSL_VCPU_UCLAMP_MIN="\${DRM2KGSL_UCLAMP_MIN}" \
