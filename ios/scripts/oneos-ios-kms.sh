@@ -20,7 +20,7 @@ MEM_MIB="${MEM_MIB:-0}"                 # 0 = auto-fit up to MAX_MEM_MIB
 MAX_MEM_MIB="${MAX_MEM_MIB:-8192}"
 VCPUS="${VCPUS:-8}"                     # 8 (6E+2P full SM8750) | 6 (4E+2P) | 4 (2E+2P)
 CPU_AFFINITY="${CPU_AFFINITY:-auto}"
-THERMAL="${THERMAL:-cool}"              # cool | balanced | max
+THERMAL="${THERMAL:-balanced}"          # cool | balanced | max
 PLANES="${KMS_PLANES:-single}"          # single (1080x2340) | split (QHD+)
 ENABLE_AUDIO=0
 PUSH=1
@@ -36,7 +36,7 @@ Options:
   --mem MiB                 Explicit guest RAM in MiB (default: auto up to MAX_MEM_MIB)
   --max-mem MiB             Auto-fit RAM ceiling in MiB (default: 8192)
   --cpus 4|6|8              vCPU count (default: 8 = 6x Oryon Perf + 2x Oryon Prime)
-  --thermal cool|balanced|max  GPU/vCPU boost profile (default: cool)
+  --thermal cool|balanced|max  GPU/CPU thermal profile (default: balanced = 3.07/3.84 GHz)
   --planes single|split     SDE KMS plane mode (default: single for 1080x2340)
   --audio                   Enable virtio-mmio-snd (AAudio)
   --no-push                 Skip pushing crosvm/udmabuf/sentinel/boot disk
@@ -70,17 +70,21 @@ case "${THERMAL}" in
         NCTX_PWR_HOLD_MS=150
         DRM2KGSL_PWR_MIN_RATE=300
         DRM2KGSL_UCLAMP_MIN=64
-        CPU_CAP_P0=2227200
-        CPU_CAP_P6=2649600
-        BATT_THROTTLE_MC=41000
+        CPU_CAP_P0=2745600
+        CPU_CAP_P6=3283200
+        CPU_STEP_P0=2400000
+        CPU_STEP_P6=2841600
+        BATT_THROTTLE_MC=43000
         ;;
     balanced)
-        NCTX_PWR_ENTER=200
-        NCTX_PWR_HOLD_MS=250
-        DRM2KGSL_PWR_MIN_RATE=180
-        DRM2KGSL_UCLAMP_MIN=256
-        CPU_CAP_P0=2918400
-        CPU_CAP_P6=3513600
+        NCTX_PWR_ENTER=300
+        NCTX_PWR_HOLD_MS=150
+        DRM2KGSL_PWR_MIN_RATE=250
+        DRM2KGSL_UCLAMP_MIN=128
+        CPU_CAP_P0=3072000
+        CPU_CAP_P6=3840000
+        CPU_STEP_P0=2745600
+        CPU_STEP_P6=3283200
         BATT_THROTTLE_MC=44000
         ;;
     max)
@@ -90,6 +94,8 @@ case "${THERMAL}" in
         DRM2KGSL_UCLAMP_MIN=384
         CPU_CAP_P0=3532800
         CPU_CAP_P6=4473600
+        CPU_STEP_P0=3072000
+        CPU_STEP_P6=3840000
         BATT_THROTTLE_MC=46000
         ;;
     *) echo "ERROR: invalid --thermal '${THERMAL}' (expected cool|balanced|max)" >&2; exit 2 ;;
@@ -157,6 +163,8 @@ DRM2KGSL_PWR_MIN_RATE="${DRM2KGSL_PWR_MIN_RATE}"
 DRM2KGSL_UCLAMP_MIN="${DRM2KGSL_UCLAMP_MIN}"
 CPU_CAP_P0="${CPU_CAP_P0}"
 CPU_CAP_P6="${CPU_CAP_P6}"
+CPU_STEP_P0="${CPU_STEP_P0}"
+CPU_STEP_P6="${CPU_STEP_P6}"
 BATT_THROTTLE_MC="${BATT_THROTTLE_MC}"
 ORIG_P0_MAX="\$(cat /sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq 2>/dev/null || echo 3532800)"
 ORIG_P6_MAX="\$(cat /sys/devices/system/cpu/cpufreq/policy6/cpuinfo_max_freq 2>/dev/null || echo 4473600)"
@@ -387,7 +395,7 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
     echo "\${CPU_CAP_P6}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
     echo "    Thermal ceiling (\${THERMAL}): policy0=\$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null) policy6=\$(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null)"
 
-    # Lightweight anti-resurrection + softdog feeder + battery thermal guard (runs every 0.5s; ~0.1% CPU)
+    # Lightweight anti-resurrection + softdog feeder + battery thermal guard (runs every 2s; ~0.2% CPU)
     (
         n=0
         throttled=0
@@ -399,19 +407,19 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
             [ "\$(getprop init.svc.zygote)" = "running" ] && setprop ctl.stop zygote 2>/dev/null
             [ -n "\${ORIG_ZYGOTE_SEC}" ] && [ "\$(getprop init.svc.zygote_secondary)" = "running" ] && setprop ctl.stop zygote_secondary 2>/dev/null
             [ "\$(getprop init.svc.surfaceflinger)" = "running" ] && setprop ctl.stop surfaceflinger 2>/dev/null
+            printf V > /dev/watchdog 2>/dev/null || true
+            [ -c /dev/softdog ] && printf V > /dev/softdog 2>/dev/null || true
             n=\$((n + 1))
-            if [ \$((n % 4)) -eq 0 ]; then
-                printf V > /dev/watchdog 2>/dev/null || true
-                [ -c /dev/softdog ] && printf V > /dev/softdog 2>/dev/null || true
+            if [ \$((n % 2)) -eq 0 ]; then
                 for s in bootanim dumpstate dumpstatez bugreport bugreportd; do
                     [ "\$(getprop init.svc.\$s)" = "running" ] && setprop ctl.stop "\$s" 2>/dev/null
                 done
             fi
-            if [ \$((n % 10)) -eq 0 ] && [ -n "\${BATT_ZONE}" ]; then
+            if [ \$((n % 3)) -eq 0 ] && [ -n "\${BATT_ZONE}" ]; then
                 bt="\$(cat "\${BATT_ZONE}" 2>/dev/null || echo 0)"
                 if [ "\$bt" -ge "\${BATT_THROTTLE_MC}" ] 2>/dev/null && [ "\$throttled" = "0" ]; then
-                    echo 1785600 > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
-                    echo 2246400 > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+                    echo "\${CPU_STEP_P0}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+                    echo "\${CPU_STEP_P6}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
                     throttled=1
                 elif [ "\$bt" -le \$((BATT_THROTTLE_MC - 3000)) ] 2>/dev/null && [ "\$throttled" = "1" ]; then
                     echo "\${CPU_CAP_P0}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
@@ -419,7 +427,7 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
                     throttled=0
                 fi
             fi
-            sleep 0.5
+            sleep 2
         done
     ) </dev/null >/dev/null 2>&1 &
     GUARD_PID=\$!
