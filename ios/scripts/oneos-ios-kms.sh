@@ -362,12 +362,19 @@ restore_oneui() {
         else
             setprop persist.vendor.softdog "" 2>/dev/null || true
         fi
-        # Restart health HAL (vendor.health-samsung) before zygote so BatteryService/HealthServiceWrapperAidl
-        # never hits a 110s BinderProxy.getExtension() Platform Watchdog deadlock on One UI return!
+        # Restart health HAL (vendor.health-samsung) and WAIT until IHealth/default is registered
+        # before starting zygote, preventing the 110s BatteryService/HealthServiceWrapperAidl deadlock!
         for hs in \$(getprop | sed -n 's/^\[init\.svc\.\([^]]*health[^]]*\)\]: \[.*\]\$/\1/p' || true); do
             setprop ctl.restart "\$hs" 2>/dev/null || true
         done
-        sleep 0.3
+        hw=0
+        while [ "\$hw" -lt 20 ]; do
+            case "\$(service check android.hardware.health.IHealth/default 2>/dev/null || true)" in
+                *": found"*) break ;;
+            esac
+            hw=\$((hw + 1)); sleep 0.25
+        done
+        sleep 1
         timeout 10 vdc volume abort_fuse >/dev/null 2>&1 || true
         [ "\${ORIG_ZYGOTE_NEXT}" = "running" ] && setprop ctl.restart zygote_next 2>/dev/null || true
         setprop ctl.restart netd 2>/dev/null || true
@@ -628,7 +635,7 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
         CUR_ZRAM_SIZE="\$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)"
         if [ ! -f "\${STAGE}/zram.state" ] && [ "\${CUR_ZRAM_SIZE}" != "\${TEMP_ZRAM_BYTES}" ]; then
             ORIG_ZRAM_ACTIVE=0
-            grep -q "^/dev/block/zram0[[:space:]]" /proc/swaps 2>/dev/null && ORIG_ZRAM_ACTIVE=1
+            grep -q "^/dev/block/zram0" /proc/swaps 2>/dev/null && ORIG_ZRAM_ACTIVE=1
             ORIG_ZRAM_SIZE="\${CUR_ZRAM_SIZE}"
             ORIG_ZRAM_BACKING="\$(cat /sys/block/zram0/backing_dev 2>/dev/null || echo none)"
             ORIG_ZRAM_ALGO="\$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' /sys/block/zram0/comp_algorithm 2>/dev/null || true)"
