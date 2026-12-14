@@ -317,7 +317,7 @@ restore_oneui() {
         if [ -b "\${ZRAM_DEV}" ]; then
             swapoff "\${ZRAM_DEV}" 2>/dev/null || true
             echo 1 > /sys/block/zram0/reset 2>/dev/null || true
-            if [ "\${ORIG_ZRAM_ACTIVE:-0}" = "1" ] && [ "\${ORIG_ZRAM_SIZE:-0}" -gt 0 ] 2>/dev/null; then
+            if [ "\${ORIG_ZRAM_ACTIVE:-0}" = "1" ] && [ -n "\${ORIG_ZRAM_SIZE:-}" ] && [ "\${ORIG_ZRAM_SIZE}" != "0" ]; then
                 [ -n "\${ORIG_ZRAM_ALGO:-}" ] && echo "\${ORIG_ZRAM_ALGO}" > /sys/block/zram0/comp_algorithm 2>/dev/null || true
                 if [ -n "\${ORIG_ZRAM_BACKING:-}" ] && [ "\${ORIG_ZRAM_BACKING}" != "none" ] && [ -b "\${ORIG_ZRAM_BACKING}" ]; then
                     echo "\${ORIG_ZRAM_BACKING}" > /sys/block/zram0/backing_dev 2>/dev/null || true
