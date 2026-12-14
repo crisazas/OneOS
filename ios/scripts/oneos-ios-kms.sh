@@ -17,12 +17,15 @@ STAGE="/data/local/tmp/oneos-ios"
 
 MODE="${ONEOS_IOS_SWITCH_MODE:-full}"   # fast | freeze | full
 MEM_MIB="${MEM_MIB:-0}"                 # 0 = auto-fit up to MAX_MEM_MIB
-MAX_MEM_MIB="${MAX_MEM_MIB:-8192}"
+MAX_MEM_MIB="${MAX_MEM_MIB:-8704}"      # up to 8.5 GiB ceiling
+PARCEL_MB="${PARCEL_MB:-512}"           # 512 MiB Gunyah SHIM parcels (2x SG-entry budget vs 1024)
 VCPUS="${VCPUS:-8}"                     # 8 (6E+2P full SM8750) | 6 (4E+2P) | 4 (2E+2P)
 CPU_AFFINITY="${CPU_AFFINITY:-auto}"
 THERMAL="${THERMAL:-auto}"              # auto (100% + virt-cpufreq CLPC) | cool | max
 PLANES="${KMS_PLANES:-single}"          # single (1080x2340) | split (QHD+)
 ENABLE_AUDIO=0
+ENABLE_CAMERA=0
+DISABLE_ZRAM=1                          # swapoff zram0 while One UI is stopped (removes UNMOVABLE zsmalloc fragmentation)
 PUSH=1
 DETACH=1
 
@@ -34,11 +37,14 @@ Options:
   --mode fast|freeze|full   One UI handling (default: full = stops zygote/system_server + softdog)
   --fast | --freeze | --full
   --mem MiB                 Explicit guest RAM in MiB (default: auto up to MAX_MEM_MIB)
-  --max-mem MiB             Auto-fit RAM ceiling in MiB (default: 8192)
+  --max-mem MiB             Auto-fit RAM ceiling in MiB (default: 8704 = 8.5 GiB)
+  --parcel-mb MiB           Gunyah SHIM parcel size in MiB (default: 512)
   --cpus 4|6|8              vCPU count (default: 8 = 6x Oryon Perf + 2x Oryon Prime)
   --thermal auto|cool|max   CPU/GPU profile (default: auto = 100% clocks + XNU CLPC virt-cpufreq)
   --planes single|split     SDE KMS plane mode (default: single for 1080x2340)
-  --audio                   Enable virtio-mmio-snd (AAudio)
+  --audio                   Enable virtio-mmio-snd (AAudio) and keep audio HAL running
+  --camera                  Keep vendor camera HAL running (default: stopped while iOS runs)
+  --keep-zram               Do not swapoff zram0 during full-mode RAM harvest
   --no-push                 Skip pushing crosvm/udmabuf/sentinel/boot disk
   --foreground              Keep attached to adb instead of detaching on-device
   -h, --help                Show this help
@@ -53,10 +59,13 @@ while [ $# -gt 0 ]; do
         --full)       MODE="full"; shift ;;
         --mem)        MEM_MIB="$2"; shift 2 ;;
         --max-mem)    MAX_MEM_MIB="$2"; shift 2 ;;
+        --parcel-mb)  PARCEL_MB="$2"; shift 2 ;;
         --cpus)       VCPUS="$2"; shift 2 ;;
         --thermal)    THERMAL="$2"; shift 2 ;;
         --planes)     PLANES="$2"; shift 2 ;;
         --audio)      ENABLE_AUDIO=1; shift ;;
+        --camera)     ENABLE_CAMERA=1; shift ;;
+        --keep-zram)  DISABLE_ZRAM=0; shift ;;
         --no-push)    PUSH=0; shift ;;
         --foreground) DETACH=0; shift ;;
         -h|--help)    usage; exit 0 ;;
@@ -152,6 +161,7 @@ STAGE="${STAGE}"
 SWITCH_MODE="${MODE}"
 MEM_MIB="${MEM_MIB}"
 MAX_MEM_MIB="${MAX_MEM_MIB}"
+PARCEL_MB="${PARCEL_MB}"
 VCPUS="${VCPUS}"
 CPU_CAP="${CPU_CAP}"
 CPU_CLUSTERS="${CPU_CLUSTERS}"
@@ -179,13 +189,20 @@ ORIG_P6_MAX="\$(cat /sys/devices/system/cpu/cpufreq/policy6/cpuinfo_max_freq 2>/
 GPU_HW_MAX_MHZ="\$(awk '{for(i=1;i<=NF;i++) if(\$i>m) m=\$i} END{print int(m/1000000)}' /sys/class/kgsl/kgsl-3d0/gpu_available_frequencies 2>/dev/null || echo 1200)"
 PLANES="${PLANES}"
 ENABLE_AUDIO="${ENABLE_AUDIO}"
+ENABLE_CAMERA="${ENABLE_CAMERA}"
+DISABLE_ZRAM="${DISABLE_ZRAM}"
 LOCK_FILE="/data/local/tmp/crosvm-kms.lock"
 READY_FILE="\${STAGE}/kms-lock.ready"
 FROZEN_PIDS=""
 SENTINEL_PID=""
 GUARD_PID=""
 CROSVM_PID=""
+STOPPED_HAL_SVCS=""
 STOPPED_SVCS=""
+ZRAM_DEV=""
+ZRAM_STOPPED=0
+ORIG_ACQ_FLOOR=""
+ORIG_CMA_FLOOR=""
 ZYGOTE_STOPPED=0
 RESTORED=0
 ORIG_SWAPPINESS="\$(cat /proc/sys/vm/swappiness 2>/dev/null || echo 100)"
@@ -246,11 +263,17 @@ restore_oneui() {
             w=\$((w + 1)); sleep 0.25
         done
         echo 1 > "\${HP_P}/moveable_to_cma_gfp_cma_hook" 2>/dev/null || true
+        [ -n "\${ORIG_ACQ_FLOOR}" ] && echo "\${ORIG_ACQ_FLOOR}" > "\${HP_P}/acquire_mem_floor_mb" 2>/dev/null || true
+        [ -n "\${ORIG_CMA_FLOOR}" ] && echo "\${ORIG_CMA_FLOOR}" > "\${HP_P}/cma_reservoir_floor_mb" 2>/dev/null || true
         echo "\${PMAX}" > "\${HP_P}/pool_want_with_cma" 2>/dev/null || true
         echo 512 > "\${HP_P}/pool_want" 2>/dev/null || true
         echo 1 > "\${HP_P}/reconcile" 2>/dev/null || true
         sleep 0.5
         echo "    Preserved hugepages in CMA reservoir for One UI: avail=\$(cat "\${HP_P}/pool_avail" 2>/dev/null) pool_cma=\$(cat "\${HP_P}/pool_cma" 2>/dev/null) with_cma=\$(cat "\${HP_P}/pool_want_with_cma" 2>/dev/null)"
+    fi
+
+    if [ "\${ZRAM_STOPPED}" = "1" ] && [ -n "\${ZRAM_DEV}" ]; then
+        swapon "\${ZRAM_DEV}" 2>/dev/null && echo "    Re-enabled swap on \${ZRAM_DEV}" || true
     fi
 
     if [ -n "\${FROZEN_PIDS}" ]; then
@@ -262,6 +285,11 @@ restore_oneui() {
     setprop ctl.start surfaceflinger 2>/dev/null || true
 
     if [ "\${ZYGOTE_STOPPED}" = "1" ]; then
+        # Restart vendor HALs first (camera/audio/media/biometrics) before framework daemons
+        for s in \${STOPPED_HAL_SVCS}; do
+            setprop ctl.start "\$s" 2>/dev/null || true
+        done
+        [ -n "\${STOPPED_HAL_SVCS}" ] && sleep 0.4
         for s in \${STOPPED_SVCS}; do
             setprop ctl.start "\$s" 2>/dev/null || true
         done
@@ -405,16 +433,27 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
         echo "    Softdog: persist.vendor.softdog=off set for session"
     fi
 
-    # Stop optional native Android services not needed by iOS KMS (restarted cleanly on return)
-    OPT_SVCS="cameraserver media mediaextractor mediametrics media.swcodec update_engine statsd traced perfmond"
-    [ "\${ENABLE_AUDIO}" = "0" ] && OPT_SVCS="\$OPT_SVCS audioserver"
+    # Stop optional framework daemons not needed by iOS KMS (restarted cleanly on return)
+    OPT_SVCS="media mediaextractor mediametrics media.swcodec update_engine statsd traced perfmond"
+    [ "\${ENABLE_CAMERA}" = "0" ] && OPT_SVCS="cameraserver \$OPT_SVCS"
+    [ "\${ENABLE_AUDIO}" = "0" ] && OPT_SVCS="audioserver \$OPT_SVCS"
     for s in \$OPT_SVCS; do
         if [ "\$(getprop init.svc.\$s 2>/dev/null)" = "running" ]; then
             setprop ctl.stop "\$s" 2>/dev/null || true
             STOPPED_SVCS="\${STOPPED_SVCS} \$s"
         fi
     done
-    echo "    Stopped optional native services:\${STOPPED_SVCS:- none}"
+
+    # Modular vendor HAL stop (only unused HALs; never touches vold/servicemanager/adbd/lmkd/keystore2/netd/thermal)
+    HAL_PAT='media\.c2|media\.codec|biometrics\.face|biometrics\.fingerprint'
+    [ "\${ENABLE_CAMERA}" = "0" ] && HAL_PAT="\${HAL_PAT}|camera[.-]provider"
+    [ "\${ENABLE_AUDIO}" = "0" ] && HAL_PAT="\${HAL_PAT}|audio-hal|audiohalservice"
+    for s in \$(getprop | sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[running\]\$/\1/p' | grep -E "\${HAL_PAT}" || true); do
+        setprop ctl.stop "\$s" 2>/dev/null || true
+        STOPPED_HAL_SVCS="\${STOPPED_HAL_SVCS} \$s"
+    done
+    echo "    Stopped optional framework services:\${STOPPED_SVCS:- none}"
+    echo "    Stopped unused vendor HALs:\${STOPPED_HAL_SVCS:- none}"
 
     # Release ALL stuck Samsung SSRM/SIOP votes left by One UI (CPU cpufreq_max_limit + GPU thermal_pwrlevel/gpu_max_clock)
     echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
@@ -492,7 +531,18 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
     GUARD_PID=\$!
     echo "\${GUARD_PID}" > "\${STAGE}/kms-guard.pid"
 
-    # Flush page caches & compact RAM physically now that Android is completely gone
+    # Temporarily swapoff zram0 after One UI is dead to remove UNMOVABLE zsmalloc slabs fragmenting 2 MiB blocks
+    if [ "\${DISABLE_ZRAM}" = "1" ]; then
+        ZRAM_DEV="\$(awk '\$1 ~ /zram/ {print \$1; exit}' /proc/swaps 2>/dev/null || true)"
+        if [ -n "\${ZRAM_DEV}" ]; then
+            if swapoff "\${ZRAM_DEV}" 2>/dev/null; then
+                ZRAM_STOPPED=1
+                echo "    Disabled \${ZRAM_DEV} temporarily (freed UNMOVABLE zsmalloc slabs before hugepage harvest)"
+            fi
+        fi
+    fi
+
+    # Flush page caches & compact RAM physically now that Android and zram slabs are gone
     sync
     echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
     echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true
@@ -514,7 +564,21 @@ HP_DIR=/data/adb/modules/gh-hugepage-reserve
 HP_PARAM=/sys/module/gh_hugepage_reserve/parameters
 TARGET_PAGES=\$(( (MAX_MEM_MIB + 128) / 2 ))
 if [ ! -d "\${HP_PARAM}" ]; then
-    echo "==> Loading gh_hugepage_reserve with One UI stopped (target=\${TARGET_PAGES} x 2 MiB)..."
+    echo "==> Configuring & loading gh_hugepage_reserve with One UI stopped (system_reserve_mb=1024, CMA ceiling=4608)..."
+    if [ -d "\${HP_DIR}" ]; then
+        [ -f "\${HP_DIR}/settings.prop.bak" ] || cp "\${HP_DIR}/settings.prop" "\${HP_DIR}/settings.prop.bak" 2>/dev/null || true
+        cat > "\${HP_DIR}/settings.prop" <<'HPROP'
+pool_want=512
+pool_want_with_cma=4608
+cma_reservoir_floor_mb=128
+cma_movable_lever=hook
+system_reserve_mb=1024
+boot_acquire=3
+boot_acquire_runs=2
+boot_acquire_wait=20
+HPROP
+        chmod 644 "\${HP_DIR}/settings.prop" 2>/dev/null || true
+    fi
     rm -f "\${HP_DIR}/disable" "\${HP_DIR}/crash" "\${HP_DIR}/stamp"
     GH_BOOT=0 sh "\${HP_DIR}/load.sh" || true
 fi
@@ -526,20 +590,30 @@ if [ -d "\${HP_PARAM}" ] && [ "\${SWITCH_MODE}" = "full" ]; then
         case "\$(cat "\${HP_PARAM}/refill_stat" 2>/dev/null || true)" in *acquire_active=0*) break ;; esac
         w=\$((w + 1)); sleep 0.5
     done
+    ORIG_ACQ_FLOOR="\$(cat "\${HP_PARAM}/acquire_mem_floor_mb" 2>/dev/null || true)"
+    ORIG_CMA_FLOOR="\$(cat "\${HP_PARAM}/cma_reservoir_floor_mb" 2>/dev/null || true)"
+    echo 192 > "\${HP_PARAM}/acquire_mem_floor_mb" 2>/dev/null || true
+    echo 128 > "\${HP_PARAM}/cma_reservoir_floor_mb" 2>/dev/null || true
+    echo 1 > "\${HP_PARAM}/acquire_drop_slab" 2>/dev/null || true
     POOL_MAX="\$(cat "\${HP_PARAM}/pool_size_max" 2>/dev/null || echo 4588)"
     [ "\${TARGET_PAGES}" -gt "\${POOL_MAX}" ] 2>/dev/null && TARGET_PAGES="\${POOL_MAX}"
-    echo "==> Harvesting maximum 2 MiB hugepages (pool_size_max=\${POOL_MAX}, target=\${TARGET_PAGES} pages = \$((TARGET_PAGES * 2)) MiB)..."
+    echo "==> Harvesting maximum 2 MiB hugepages (pool_size_max=\${POOL_MAX}, target=\${TARGET_PAGES} pages = \$((TARGET_PAGES * 2)) MiB, floors=192/128 MiB)..."
     echo 1 > "\${HP_PARAM}/moveable_to_cma_gfp_cma_hook" 2>/dev/null || true
     echo "\${POOL_MAX}" > "\${HP_PARAM}/pool_want_with_cma" 2>/dev/null || true
     echo "\${TARGET_PAGES}" > "\${HP_PARAM}/pool_want" 2>/dev/null || true
     echo 1 > "\${HP_PARAM}/reconcile" 2>/dev/null || true
     sleep 1
-    for pass in 1 2; do
+    PREV_CUR=-1
+    for pass in 1 2 3; do
         A1="\$(cat "\${HP_PARAM}/pool_avail" 2>/dev/null || echo 0)"
         A2="\$(cat "\${HP_PARAM}/pool_avail_cma_able" 2>/dev/null || echo 0)"
         CUR="\$A1"; [ "\$A2" -gt "\$A1" ] 2>/dev/null && CUR="\$A2"
         [ "\$CUR" -ge "\$TARGET_PAGES" ] 2>/dev/null && break
-        echo "    acquire=3 pass \${pass}/2 (pool_want=\$(cat "\${HP_PARAM}/pool_want"), avail=\${A1}, cma_able=\${A2}, pool_cma=\$(cat "\${HP_PARAM}/pool_cma"))..."
+        [ "\$pass" -gt 1 ] && [ "\$CUR" -le "\$PREV_CUR" ] 2>/dev/null && break
+        PREV_CUR="\$CUR"
+        echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+        echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true
+        echo "    acquire=3 pass \${pass}/3 (pool_want=\$(cat "\${HP_PARAM}/pool_want"), avail=\${A1}, cma_able=\${A2}, pool_cma=\$(cat "\${HP_PARAM}/pool_cma"))..."
         echo 3 > "\${HP_PARAM}/acquire" 2>/dev/null || echo 2 > "\${HP_PARAM}/acquire" 2>/dev/null || true
         w=0
         while [ "\$w" -lt 25 ]; do
@@ -594,8 +668,8 @@ EXTRA_AFF=""
 [ -f "\${STAGE}/data.img" ] || truncate -s 16G "\${STAGE}/data.img"
 echo "\${MEM_MIB}" > "\${STAGE}/last_mem"
 
-echo "==> Launching zero-copy KMS crosvm (mem=\${MEM_MIB} MiB, cpus=\${VCPUS}, thermal=\${THERMAL}, planes=\${PLANES}, touch=\${TOUCH_DEV:-none})..."
-DROIDVM_SHIM_PARCEL_MB=1024 \
+echo "==> Launching zero-copy KMS crosvm (mem=\${MEM_MIB} MiB, parcel=\${PARCEL_MB} MiB, cpus=\${VCPUS}, thermal=\${THERMAL}, planes=\${PLANES}, touch=\${TOUCH_DEV:-none})..."
+DROIDVM_SHIM_PARCEL_MB="\${PARCEL_MB}" \
 NCTX_PWR_CONSTRAINT="\${NCTX_PWR_CONSTRAINT}" \
 NCTX_PWR_ENTER="\${NCTX_PWR_ENTER}" \
 NCTX_PWR_HOLD_MS="\${NCTX_PWR_HOLD_MS}" \
