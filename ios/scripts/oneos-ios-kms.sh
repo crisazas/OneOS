@@ -256,10 +256,12 @@ restore_oneui() {
         HP_P=/sys/module/gh_hugepage_reserve/parameters
         PMAX="\$(cat "\${HP_P}/pool_size_max" 2>/dev/null || echo 4588)"
         echo 0 > "\${HP_P}/acquire" 2>/dev/null || true
-        # Wait briefly until crosvm's VM memory is fully returned to the pool (active_vms=0)
+        # Wait until crosvm's VM memory is fully returned to the pool (active_vms=0 AND served=0)
         w=0
-        while [ "\$w" -lt 20 ]; do
-            case "\$(cat "\${HP_P}/refill_stat" 2>/dev/null || true)" in *active_vms=0*) break ;; esac
+        while [ "\$w" -lt 25 ]; do
+            if grep -q '^active_vms=0$' "\${HP_P}/refill_stat" 2>/dev/null && grep -q '^served=0$' "\${HP_P}/refill_stat" 2>/dev/null; then
+                break
+            fi
             w=\$((w + 1)); sleep 0.25
         done
         echo 1 > "\${HP_P}/moveable_to_cma_gfp_cma_hook" 2>/dev/null || true
@@ -269,7 +271,7 @@ restore_oneui() {
         echo 512 > "\${HP_P}/pool_want" 2>/dev/null || true
         echo 1 > "\${HP_P}/reconcile" 2>/dev/null || true
         sleep 0.5
-        echo "    Preserved hugepages in CMA reservoir for One UI: avail=\$(cat "\${HP_P}/pool_avail" 2>/dev/null) pool_cma=\$(cat "\${HP_P}/pool_cma" 2>/dev/null) with_cma=\$(cat "\${HP_P}/pool_want_with_cma" 2>/dev/null)"
+        echo "    Preserved hugepages in CMA reservoir for One UI: avail=\$(cat "\${HP_P}/pool_avail" 2>/dev/null) pool_cma=\$(cat "\${HP_P}/pool_cma" 2>/dev/null) with_cma=\$(cat "\${HP_P}/pool_want_with_cma" 2>/dev/null) want=\$(cat "\${HP_P}/pool_want" 2>/dev/null)"
     fi
 
     if [ "\${ZRAM_STOPPED}" = "1" ] && [ -n "\${ZRAM_DEV}" ]; then
@@ -286,6 +288,12 @@ restore_oneui() {
 
     if [ "\${ZYGOTE_STOPPED}" = "1" ]; then
         # Restart vendor HALs first (camera/audio/media/biometrics) before framework daemons
+        if [ -f "\${STAGE}/stopped_hals.state" ]; then
+            STOPPED_HAL_SVCS="\${STOPPED_HAL_SVCS} \$(cat "\${STAGE}/stopped_hals.state" 2>/dev/null || true)"
+        fi
+        if [ -f "\${STAGE}/stopped_svcs.state" ]; then
+            STOPPED_SVCS="\${STOPPED_SVCS} \$(cat "\${STAGE}/stopped_svcs.state" 2>/dev/null || true)"
+        fi
         for s in \${STOPPED_HAL_SVCS}; do
             setprop ctl.start "\$s" 2>/dev/null || true
         done
@@ -293,6 +301,7 @@ restore_oneui() {
         for s in \${STOPPED_SVCS}; do
             setprop ctl.start "\$s" 2>/dev/null || true
         done
+        rm -f "\${STAGE}/stopped_hals.state" "\${STAGE}/stopped_svcs.state"
         if [ -n "\${ORIG_SOFTDOG}" ]; then
             setprop persist.vendor.softdog "\${ORIG_SOFTDOG}" 2>/dev/null || true
         else
@@ -403,6 +412,18 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
         done
     done
 
+    # Snapshot all zygote/webview_zygote children BEFORE stopping zygote (captures persistent
+    # system/radio/bluetooth/nfc/vendor_*/oem_* ART processes that survive a plain u0_* filter)
+    ZYGOTE_PIDS="\$(pidof zygote64 zygote zygote_secondary webview_zygote 2>/dev/null || true)"
+    ZYGOTE_CHILD_PIDS=""
+    if [ -n "\${ZYGOTE_PIDS}" ]; then
+        ZYGOTE_CHILD_PIDS="\$(ps -A -o PID,PPID,NAME | awk -v zp=" \${ZYGOTE_PIDS} " '
+            NR==1 { next }
+            \$3 ~ /(crosvm|dnsmasq|adbd|oneos-ios-drm|ksud|magisk|kernelsu)/ { next }
+            index(zp, " " \$2 " ") > 0 { printf "%s ", \$1 }
+        ')"
+    fi
+
     ZYGOTE_STOPPED=1
     setprop ctl.stop zygote 2>/dev/null || true
     [ -n "\${ORIG_ZYGOTE_SEC}" ] && setprop ctl.stop zygote_secondary 2>/dev/null || true
@@ -410,6 +431,7 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
     for proc in bootanimation app_process64 zygote64 zygote_secondary webview_zygote system_server; do
         kill -9 \$(pidof "\$proc" 2>/dev/null || true) 2>/dev/null || true
     done
+    [ -n "\${ZYGOTE_CHILD_PIDS}" ] && kill -9 \${ZYGOTE_CHILD_PIDS} 2>/dev/null || true
     # Kill any remaining Android app UIDs (u0_a*, u10_a*, u10_*, etc.)
     KILL_PIDS="\$(ps -A -o PID,USER,NAME | awk '
         NR==1 { next }
@@ -445,15 +467,17 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
     done
 
     # Modular vendor HAL stop (only unused HALs; never touches vold/servicemanager/adbd/lmkd/keystore2/netd/thermal)
-    HAL_PAT='media\.c2|media\.codec|biometrics\.face|biometrics\.fingerprint'
+    HAL_PAT='media[.-]c2|media[.-]codec|biometrics[.-]face|biometrics[.-]fingerprint|fingerprint-default'
     [ "\${ENABLE_CAMERA}" = "0" ] && HAL_PAT="\${HAL_PAT}|camera[.-]provider"
-    [ "\${ENABLE_AUDIO}" = "0" ] && HAL_PAT="\${HAL_PAT}|audio-hal|audiohalservice"
+    [ "\${ENABLE_AUDIO}" = "0" ] && HAL_PAT="\${HAL_PAT}|audio-hal|audiohalservice|secaudiohal"
     for s in \$(getprop | sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[running\]\$/\1/p' | grep -E "\${HAL_PAT}" || true); do
         setprop ctl.stop "\$s" 2>/dev/null || true
         STOPPED_HAL_SVCS="\${STOPPED_HAL_SVCS} \$s"
     done
     echo "    Stopped optional framework services:\${STOPPED_SVCS:- none}"
     echo "    Stopped unused vendor HALs:\${STOPPED_HAL_SVCS:- none}"
+    [ -n "\${STOPPED_SVCS}" ] && printf '%s\n' "\${STOPPED_SVCS}" >> "\${STAGE}/stopped_svcs.state"
+    [ -n "\${STOPPED_HAL_SVCS}" ] && printf '%s\n' "\${STOPPED_HAL_SVCS}" >> "\${STAGE}/stopped_hals.state"
 
     # Release ALL stuck Samsung SSRM/SIOP votes left by One UI (CPU cpufreq_max_limit + GPU thermal_pwrlevel/gpu_max_clock)
     echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
@@ -622,7 +646,32 @@ if [ -d "\${HP_PARAM}" ] && [ "\${SWITCH_MODE}" = "full" ]; then
             w=\$((w + 1)); sleep 1
         done
     done
+    # Final acquire=2 sweep to harvest any remaining non-CMA order-9 blocks
+    A1="\$(cat "\${HP_PARAM}/pool_avail" 2>/dev/null || echo 0)"
+    if [ "\${A1}" -lt "\${TARGET_PAGES}" ] 2>/dev/null; then
+        echo 2 > "\${HP_PARAM}/acquire" 2>/dev/null || true
+        w=0
+        while [ "\$w" -lt 15 ]; do
+            ST="\$(cat "\${HP_PARAM}/refill_stat" 2>/dev/null || true)"
+            case "\$ST" in *acquire_active=0*) break ;; esac
+            w=\$((w + 1)); sleep 1
+        done
+    fi
     echo "    refill_stat: \$(cat "\${HP_PARAM}/refill_stat" 2>/dev/null | tr '\n' ' ')"
+fi
+
+# Re-enable fresh empty zram0 BEFORE launching crosvm!
+# Why: swapoff cleared Android's UNMOVABLE zsmalloc slabs before hugepage harvest, but crosvm's
+# Phase 2 populates guest memfd (all-zero 4 KiB shmem pages) BEFORE Phase 3 MADV_COLLAPSE pulls
+# 2 MiB hugepages from gh_hugepage_reserve. With empty zram0 active, Phase 2 zero-pages compress
+# ~1000:1 (~10 MiB) instead of triggering global OOM, and Phase 3 mlocks 100% physical RAM.
+if [ "\${ZRAM_STOPPED}" = "1" ] && [ -n "\${ZRAM_DEV}" ]; then
+    swapon "\${ZRAM_DEV}" 2>/dev/null && {
+        ZRAM_STOPPED=0
+        echo "    Re-enabled clean empty \${ZRAM_DEV} before crosvm Phase 2 populate"
+    } || true
+elif [ "\${DISABLE_ZRAM}" = "1" ] && ! grep -q zram /proc/swaps 2>/dev/null && [ -b /dev/block/zram0 ]; then
+    swapon /dev/block/zram0 2>/dev/null && echo "    Re-enabled clean empty /dev/block/zram0 before crosvm Phase 2 populate" || true
 fi
 
 A1="\$(cat "\${HP_PARAM}/pool_avail" 2>/dev/null || echo 0)"
@@ -630,14 +679,16 @@ A2="\$(cat "\${HP_PARAM}/pool_avail_cma_able" 2>/dev/null || echo 0)"
 AVAIL="\$A1"
 [ "\$A2" -gt "\$A1" ] 2>/dev/null && AVAIL="\$A2"
 POOL_MIB=\$(( AVAIL * 2 ))
+# Gunyah SM8750 Stage-2 requires 100% 2 MiB folios (4 KiB fallbacks fail MEM_ACCEPT with 0x9).
+# Reserve 64 MiB of 2 MiB folios for crosvm boot regions (6 MiB) + GH-FB (10 MiB) + Drm2KgslPool (8 MiB) + margin.
 if [ "\${MEM_MIB}" = "0" ]; then
-    MEM_MIB=\$(( ((POOL_MIB - 128) / 128) * 128 ))
+    MEM_MIB=\$(( ((POOL_MIB - 64) / 64) * 64 ))
     [ "\${MEM_MIB}" -gt "\${MAX_MEM_MIB}" ] && MEM_MIB="\${MAX_MEM_MIB}"
     if [ "\${MEM_MIB}" -lt 2048 ]; then
         [ "\${POOL_MIB}" -ge 1024 ] && MEM_MIB=1664 || MEM_MIB=2048
     fi
 fi
-echo "==> Hugepages: avail=\${A1}, cma_able=\${A2} (using \${AVAIL} = \${POOL_MIB} MiB) -> VM --mem \${MEM_MIB} MiB"
+echo "==> Hugepages: avail=\${A1}, cma_able=\${A2} (using \${AVAIL} = \${POOL_MIB} MiB, 100% 2 MiB folios) -> VM --mem \${MEM_MIB} MiB"
 
 [ -w /sys/class/sec/tsp/enabled ] && echo 2,1 > /sys/class/sec/tsp/enabled 2>/dev/null || true
 [ -w /sys/class/sec/tsp/input/enabled ] && echo 1 > /sys/class/sec/tsp/input/enabled 2>/dev/null || true
