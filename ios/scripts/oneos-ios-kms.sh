@@ -263,11 +263,19 @@ restore_oneui() {
     echo "\${ORIG_SWAPPINESS}" > /proc/sys/vm/swappiness 2>/dev/null || true
     echo "\${ORIG_VFS_PRESSURE}" > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true
     echo "\${ORIG_EXTFRAG}" > /proc/sys/vm/extfrag_threshold 2>/dev/null || true
+    # During full One UI framework restart, cap CPU/GPU gently for ~15s so the BOOT_COMPLETED burst
+    # does not spike battery temp to 50C; full 100% clocks are restored right after system_server is up.
     echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
     echo 0 > /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null || true
-    [ "\${GPU_HW_MAX_MHZ}" -gt 0 ] 2>/dev/null && echo "\${GPU_HW_MAX_MHZ}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
-    echo "\${ORIG_P0_MAX}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
-    echo "\${ORIG_P6_MAX}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+    if [ "\${ZYGOTE_STOPPED}" = "1" ]; then
+        echo 2400000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+        echo 2841600 > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+        echo 607 > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
+    else
+        [ "\${GPU_HW_MAX_MHZ}" -gt 0 ] 2>/dev/null && echo "\${GPU_HW_MAX_MHZ}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
+        echo "\${ORIG_P0_MAX}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+        echo "\${ORIG_P6_MAX}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+    fi
 
     # Flip hugepages directly into the CMA reservoir BEFORE reviving One UI:
     # 1) Keep pool_want_with_cma=pool_size_max + moveable_to_cma_gfp_cma_hook=1 armed FIRST
@@ -354,6 +362,12 @@ restore_oneui() {
         else
             setprop persist.vendor.softdog "" 2>/dev/null || true
         fi
+        # Restart health HAL (vendor.health-samsung) before zygote so BatteryService/HealthServiceWrapperAidl
+        # never hits a 110s BinderProxy.getExtension() Platform Watchdog deadlock on One UI return!
+        for hs in \$(getprop | sed -n 's/^\[init\.svc\.\([^]]*health[^]]*\)\]: \[.*\]\$/\1/p' || true); do
+            setprop ctl.restart "\$hs" 2>/dev/null || true
+        done
+        sleep 0.3
         timeout 10 vdc volume abort_fuse >/dev/null 2>&1 || true
         [ "\${ORIG_ZYGOTE_NEXT}" = "running" ] && setprop ctl.restart zygote_next 2>/dev/null || true
         setprop ctl.restart netd 2>/dev/null || true
@@ -371,7 +385,13 @@ restore_oneui() {
             sleep 1; t=\$((t + 1))
         done
         echo "    One UI system_server back (pid=\${ss:-pending}, waited \${t}s)"
-        sleep 5
+        # Wait 10s for BOOT_COMPLETED spike to settle under gentle clocks, then restore 100% CPU/GPU clocks
+        sleep 10
+        echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
+        echo 0 > /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null || true
+        [ "\${GPU_HW_MAX_MHZ}" -gt 0 ] 2>/dev/null && echo "\${GPU_HW_MAX_MHZ}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
+        echo "\${ORIG_P0_MAX}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+        echo "\${ORIG_P6_MAX}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
         if [ -n "\${ORIG_RESCUE}" ]; then
             setprop persist.sys.disable_rescue "\${ORIG_RESCUE}" 2>/dev/null || true
         else
@@ -605,10 +625,11 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
     # Snapshot original zram0 / RAM Plus state once, then swapoff + reset zram0 before hugepage harvest
     # (frees UNMOVABLE zsmalloc slabs AND detaches any UFS backing_dev; works with RAM Plus ON or OFF)
     if [ "\${DISABLE_ZRAM}" = "1" ] && [ -b "\${ZRAM_DEV}" ]; then
-        if [ ! -f "\${STAGE}/zram.state" ]; then
+        CUR_ZRAM_SIZE="\$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)"
+        if [ ! -f "\${STAGE}/zram.state" ] && [ "\${CUR_ZRAM_SIZE}" != "\${TEMP_ZRAM_BYTES}" ]; then
             ORIG_ZRAM_ACTIVE=0
             grep -q "^/dev/block/zram0[[:space:]]" /proc/swaps 2>/dev/null && ORIG_ZRAM_ACTIVE=1
-            ORIG_ZRAM_SIZE="\$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)"
+            ORIG_ZRAM_SIZE="\${CUR_ZRAM_SIZE}"
             ORIG_ZRAM_BACKING="\$(cat /sys/block/zram0/backing_dev 2>/dev/null || echo none)"
             ORIG_ZRAM_ALGO="\$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' /sys/block/zram0/comp_algorithm 2>/dev/null || true)"
             cat > "\${STAGE}/zram.state" <<ZSTATE
