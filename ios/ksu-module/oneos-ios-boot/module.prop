@@ -1,0 +1,6 @@
+id=oneos-ios-boot
+name=OneOS iOS 27 Gunyah KMS Boot
+version=v1.0
+versionCode=100
+author=crisazas (OneOS / Droid-VM / OneiOS)
+description=Autonomous zero-copy 120Hz iOS 27 Gunyah KMS launcher. Vol+ + Vol- (1.5s) returns to One UI; Vol- at boot cancels; Action button launches iOS now or toggles auto-boot. Works with RAM Plus ON or OFF.

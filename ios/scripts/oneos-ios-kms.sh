@@ -25,9 +25,11 @@ THERMAL="${THERMAL:-auto}"              # auto (100% + virt-cpufreq CLPC) | cool
 PLANES="${KMS_PLANES:-single}"          # single (1080x2340) | split (QHD+)
 ENABLE_AUDIO=0
 ENABLE_CAMERA=0
-DISABLE_ZRAM=1                          # swapoff zram0 while One UI is stopped (removes UNMOVABLE zsmalloc fragmentation)
+DISABLE_ZRAM=1                          # swapoff+reset zram0 during harvest, then 10 GiB RAM-only zram0 for crosvm Phase 2
+TEMP_ZRAM_BYTES="${TEMP_ZRAM_BYTES:-10737418240}" # 10 GiB RAM-only zram0 (works with RAM Plus ON or OFF)
 PUSH=1
 DETACH=1
+STAGE_ONLY=0
 
 usage() {
     cat <<'EOF'
@@ -44,8 +46,9 @@ Options:
   --planes single|split     SDE KMS plane mode (default: single for 1080x2340)
   --audio                   Enable virtio-mmio-snd (AAudio) and keep audio HAL running
   --camera                  Keep vendor camera HAL running (default: stopped while iOS runs)
-  --keep-zram               Do not swapoff zram0 during full-mode RAM harvest
+  --keep-zram               Do not touch zram0 during full-mode RAM harvest
   --no-push                 Skip pushing crosvm/udmabuf/sentinel/boot disk
+  --stage-only              Push/generate on-device run-kms.sh without launching
   --foreground              Keep attached to adb instead of detaching on-device
   -h, --help                Show this help
 EOF
@@ -67,6 +70,7 @@ while [ $# -gt 0 ]; do
         --camera)     ENABLE_CAMERA=1; shift ;;
         --keep-zram)  DISABLE_ZRAM=0; shift ;;
         --no-push)    PUSH=0; shift ;;
+        --stage-only) STAGE_ONLY=1; shift ;;
         --foreground) DETACH=0; shift ;;
         -h|--help)    usage; exit 0 ;;
         *) echo "ERROR: unknown arg: $1" >&2; usage >&2; exit 2 ;;
@@ -157,6 +161,7 @@ trap 'rm -f "${SESSION_SCRIPT}"' EXIT
 cat > "${SESSION_SCRIPT}" <<EOF
 #!/system/bin/sh
 set -e
+export PATH="/data/adb/ksu/bin:/system/bin:/vendor/bin:/sbin:\${PATH}"
 STAGE="${STAGE}"
 SWITCH_MODE="${MODE}"
 MEM_MIB="${MEM_MIB}"
@@ -191,6 +196,8 @@ PLANES="${PLANES}"
 ENABLE_AUDIO="${ENABLE_AUDIO}"
 ENABLE_CAMERA="${ENABLE_CAMERA}"
 DISABLE_ZRAM="${DISABLE_ZRAM}"
+TEMP_ZRAM_BYTES="${TEMP_ZRAM_BYTES}"
+KSU_BOOT_DIR="/data/adb/modules/oneos-ios-boot"
 LOCK_FILE="/data/local/tmp/crosvm-kms.lock"
 READY_FILE="\${STAGE}/kms-lock.ready"
 FROZEN_PIDS=""
@@ -199,8 +206,8 @@ GUARD_PID=""
 CROSVM_PID=""
 STOPPED_HAL_SVCS=""
 STOPPED_SVCS=""
-ZRAM_DEV=""
-ZRAM_STOPPED=0
+ZRAM_DEV="/dev/block/zram0"
+ZRAM_TEMP_ACTIVE=0
 ORIG_ACQ_FLOOR=""
 ORIG_CMA_FLOOR=""
 ZYGOTE_STOPPED=0
@@ -212,6 +219,11 @@ ORIG_RESCUE="\$(getprop persist.sys.disable_rescue 2>/dev/null || true)"
 ORIG_SOFTDOG="\$(getprop persist.vendor.softdog 2>/dev/null || true)"
 ORIG_ZYGOTE_SEC="\$(getprop init.svc.zygote_secondary 2>/dev/null || true)"
 ORIG_ZYGOTE_NEXT="\$(getprop init.svc.zygote_next 2>/dev/null || true)"
+
+# Optional override from KernelSU module settings.conf when invoked autonomously on-device
+if [ "\${ONEOS_LOAD_KSU_CONF:-0}" = "1" ] && [ -f "\${KSU_BOOT_DIR}/settings.conf" ]; then
+    . "\${KSU_BOOT_DIR}/settings.conf"
+fi
 
 COMPOSER_SVC=""
 for c in vendor.qti.hardware.display.composer vendor.qti.hardware.display.composer-service vendor.composer-hal-3-0 vendor.hwcomposer-3-0; do
@@ -283,9 +295,27 @@ restore_oneui() {
         echo "    Preserved hugepages in CMA reservoir for One UI: avail=\$(cat "\${HP_P}/pool_avail" 2>/dev/null) pool_cma=\$(cat "\${HP_P}/pool_cma" 2>/dev/null) with_cma=\$(cat "\${HP_P}/pool_want_with_cma" 2>/dev/null) want=\$(cat "\${HP_P}/pool_want" 2>/dev/null)"
     fi
 
-    if [ "\${ZRAM_STOPPED}" = "1" ] && [ -n "\${ZRAM_DEV}" ]; then
-        swapon "\${ZRAM_DEV}" 2>/dev/null && echo "    Re-enabled swap on \${ZRAM_DEV}" || true
+    # Restore original zram0 / RAM Plus configuration cleanly (works whether RAM Plus is ON or OFF)
+    if [ -f "\${STAGE}/zram.state" ]; then
+        . "\${STAGE}/zram.state" 2>/dev/null || true
+        if [ -b "\${ZRAM_DEV}" ]; then
+            swapoff "\${ZRAM_DEV}" 2>/dev/null || true
+            echo 1 > /sys/block/zram0/reset 2>/dev/null || true
+            if [ "\${ORIG_ZRAM_ACTIVE:-0}" = "1" ] && [ "\${ORIG_ZRAM_SIZE:-0}" -gt 0 ] 2>/dev/null; then
+                [ -n "\${ORIG_ZRAM_ALGO:-}" ] && echo "\${ORIG_ZRAM_ALGO}" > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+                if [ -n "\${ORIG_ZRAM_BACKING:-}" ] && [ "\${ORIG_ZRAM_BACKING}" != "none" ] && [ -b "\${ORIG_ZRAM_BACKING}" ]; then
+                    echo "\${ORIG_ZRAM_BACKING}" > /sys/block/zram0/backing_dev 2>/dev/null || true
+                fi
+                echo "\${ORIG_ZRAM_SIZE}" > /sys/block/zram0/disksize 2>/dev/null || true
+                mkswap "\${ZRAM_DEV}" >/dev/null 2>&1 || true
+                swapon "\${ZRAM_DEV}" 2>/dev/null && echo "    Restored original zram0 (size=\${ORIG_ZRAM_SIZE}, backing=\${ORIG_ZRAM_BACKING:-none})" || true
+            else
+                echo "    Left zram0 disabled (matching original RAM Plus OFF state)"
+            fi
+        fi
+        rm -f "\${STAGE}/zram.state"
     fi
+    rm -f "\${KSU_BOOT_DIR}/boot.stamp" 2>/dev/null || true
 
     if [ -n "\${FROZEN_PIDS}" ]; then
         kill -CONT \${FROZEN_PIDS} 2>/dev/null || true
@@ -564,15 +594,25 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
     GUARD_PID=\$!
     echo "\${GUARD_PID}" > "\${STAGE}/kms-guard.pid"
 
-    # Temporarily swapoff zram0 after One UI is dead to remove UNMOVABLE zsmalloc slabs fragmenting 2 MiB blocks
-    if [ "\${DISABLE_ZRAM}" = "1" ]; then
-        ZRAM_DEV="\$(awk '\$1 ~ /zram/ {print \$1; exit}' /proc/swaps 2>/dev/null || true)"
-        if [ -n "\${ZRAM_DEV}" ]; then
-            if swapoff "\${ZRAM_DEV}" 2>/dev/null; then
-                ZRAM_STOPPED=1
-                echo "    Disabled \${ZRAM_DEV} temporarily (freed UNMOVABLE zsmalloc slabs before hugepage harvest)"
-            fi
+    # Snapshot original zram0 / RAM Plus state once, then swapoff + reset zram0 before hugepage harvest
+    # (frees UNMOVABLE zsmalloc slabs AND detaches any UFS backing_dev; works with RAM Plus ON or OFF)
+    if [ "\${DISABLE_ZRAM}" = "1" ] && [ -b "\${ZRAM_DEV}" ]; then
+        if [ ! -f "\${STAGE}/zram.state" ]; then
+            ORIG_ZRAM_ACTIVE=0
+            grep -q "^/dev/block/zram0[[:space:]]" /proc/swaps 2>/dev/null && ORIG_ZRAM_ACTIVE=1
+            ORIG_ZRAM_SIZE="\$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)"
+            ORIG_ZRAM_BACKING="\$(cat /sys/block/zram0/backing_dev 2>/dev/null || echo none)"
+            ORIG_ZRAM_ALGO="\$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' /sys/block/zram0/comp_algorithm 2>/dev/null || true)"
+            cat > "\${STAGE}/zram.state" <<ZSTATE
+ORIG_ZRAM_ACTIVE=\${ORIG_ZRAM_ACTIVE}
+ORIG_ZRAM_SIZE=\${ORIG_ZRAM_SIZE}
+ORIG_ZRAM_BACKING=\${ORIG_ZRAM_BACKING}
+ORIG_ZRAM_ALGO=\${ORIG_ZRAM_ALGO}
+ZSTATE
         fi
+        swapoff "\${ZRAM_DEV}" 2>/dev/null || true
+        echo 1 > /sys/block/zram0/reset 2>/dev/null || true
+        echo "    Disabled & reset \${ZRAM_DEV} temporarily (freed UNMOVABLE zsmalloc slabs before hugepage harvest)"
     fi
 
     # Flush page/slab caches & compact RAM aggressively now that Android and zram slabs are gone
@@ -674,18 +714,20 @@ if [ -d "\${HP_PARAM}" ] && [ "\${SWITCH_MODE}" = "full" ]; then
     echo "    refill_stat: \$(cat "\${HP_PARAM}/refill_stat" 2>/dev/null | tr '\n' ' ')"
 fi
 
-# Re-enable fresh empty zram0 BEFORE launching crosvm!
-# Why: swapoff cleared Android's UNMOVABLE zsmalloc slabs before hugepage harvest, but crosvm's
-# Phase 2 populates guest memfd (all-zero 4 KiB shmem pages) BEFORE Phase 3 MADV_COLLAPSE pulls
-# 2 MiB hugepages from gh_hugepage_reserve. With empty zram0 active, Phase 2 zero-pages compress
-# ~1000:1 (~10 MiB) instead of triggering global OOM, and Phase 3 mlocks 100% physical RAM.
-if [ "\${ZRAM_STOPPED}" = "1" ] && [ -n "\${ZRAM_DEV}" ]; then
-    swapon "\${ZRAM_DEV}" 2>/dev/null && {
-        ZRAM_STOPPED=0
-        echo "    Re-enabled clean empty \${ZRAM_DEV} before crosvm Phase 2 populate"
-    } || true
-elif [ "\${DISABLE_ZRAM}" = "1" ] && ! grep -q zram /proc/swaps 2>/dev/null && [ -b /dev/block/zram0 ]; then
-    swapon /dev/block/zram0 2>/dev/null && echo "    Re-enabled clean empty /dev/block/zram0 before crosvm Phase 2 populate" || true
+# Provision a clean, RAM-only 10 GiB zram0 (no UFS backing_dev!) right BEFORE launching crosvm!
+# Works identically with RAM Plus ON (12 GiB + UFS) or OFF (0 / 3-4 GiB):
+# crosvm Phase 2 populates guest memfd (all-zero 4 KiB shmem pages) BEFORE Phase 3 MADV_COLLAPSE
+# pulls 2 MiB hugepages from gh_hugepage_reserve. Zero-pages compress ~1000:1 (~10 MiB RAM, 0 UFS I/O)
+# avoiding global OOM regardless of host RAM Plus settings, and Phase 3 mlocks 100% physical RAM.
+if [ "\${DISABLE_ZRAM}" = "1" ] && [ -b "\${ZRAM_DEV}" ]; then
+    swapoff "\${ZRAM_DEV}" 2>/dev/null || true
+    echo 1 > /sys/block/zram0/reset 2>/dev/null || true
+    echo lzo-rle > /sys/block/zram0/comp_algorithm 2>/dev/null || echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+    echo "\${TEMP_ZRAM_BYTES}" > /sys/block/zram0/disksize 2>/dev/null || true
+    if mkswap "\${ZRAM_DEV}" >/dev/null 2>&1 && swapon "\${ZRAM_DEV}" 2>/dev/null; then
+        ZRAM_TEMP_ACTIVE=1
+        echo "    Provisioned clean RAM-only temp zram0 (\$((TEMP_ZRAM_BYTES / 1073741824)) GiB, no UFS writeback) for crosvm Phase 2"
+    fi
 fi
 
 A1="\$(cat "\${HP_PARAM}/pool_avail" 2>/dev/null || echo 0)"
@@ -774,13 +816,32 @@ DRM2KGSL_PWR_CONSTRAINT_MIN_RATE="\${DRM2KGSL_PWR_MIN_RATE}" \
 CROSVM_PID=\$!
 echo "\${CROSVM_PID}" > "\${STAGE}/crosvm.pid"
 
+# Clear KernelSU crash-guard stamp once iOS reaches zero-copy GPU scanout
+if [ -f "\${KSU_BOOT_DIR}/boot.stamp" ]; then
+    (
+        _w=0
+        while [ "\$_w" -lt 60 ] && kill -0 "\${CROSVM_PID}" 2>/dev/null; do
+            if grep -q "kms: first direct dmabuf scanout" "\${STAGE}/logs/crosvm.log" 2>/dev/null; then
+                rm -f "\${KSU_BOOT_DIR}/boot.stamp" 2>/dev/null || true
+                break
+            fi
+            _w=\$((_w + 1)); sleep 2
+        done
+    ) </dev/null >/dev/null 2>&1 &
+fi
+
 # Wait until sentinel exits (Vol+ + Vol- chord OR crosvm exited) -> trap restores One UI cleanly
 wait "\${SENTINEL_PID}" || true
 EOF
 
 adb push "${SESSION_SCRIPT}" "${STAGE}/run-kms.sh" >/dev/null
+adb shell "su -c 'chmod 755 ${STAGE}/run-kms.sh'"
+if [ "${STAGE_ONLY}" = "1" ]; then
+    echo "==> Staged ${STAGE}/run-kms.sh (--stage-only; not launching)."
+    exit 0
+fi
 if [ "${DETACH}" = "1" ]; then
-    adb shell "su -c 'chmod 755 ${STAGE}/run-kms.sh && nohup setsid sh ${STAGE}/run-kms.sh >${STAGE}/logs/kms-session.log 2>&1 </dev/null &' </dev/null >/dev/null 2>&1" </dev/null >/dev/null 2>&1
+    adb shell "su -c 'nohup setsid sh ${STAGE}/run-kms.sh >${STAGE}/logs/kms-session.log 2>&1 </dev/null &' </dev/null >/dev/null 2>&1" </dev/null >/dev/null 2>&1
     echo "==> Detached KMS session started on S25; waiting for RAM harvest & crosvm launch..."
     for _ in $(seq 1 40); do
         if adb shell "su -c 'grep -q \"Launching zero-copy KMS crosvm\" ${STAGE}/logs/kms-session.log 2>/dev/null'"; then
