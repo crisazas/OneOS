@@ -19,7 +19,7 @@ MODE="${ONEOS_IOS_SWITCH_MODE:-full}"   # fast | freeze | full
 MEM_MIB="${MEM_MIB:-0}"                 # 0 = auto-fit up to MAX_MEM_MIB
 MAX_MEM_MIB="${MAX_MEM_MIB:-9216}"      # up to 9.0 GiB ceiling
 PARCEL_MB="${PARCEL_MB:-512}"           # 512 MiB Gunyah SHIM parcels (2x SG-entry budget vs 1024)
-COALESCE_MB="${COALESCE_MB:-0}"         # optional extra MiB above 2 MiB pool via 512 MiB coalesced parcels (0 = 100% 2 MiB)
+COALESCE_MB="${COALESCE_MB:-192}"       # extra MiB above 2 MiB pool via 512 MiB coalesced parcels (default: 192; 0 = 100% 2 MiB)
 VCPUS="${VCPUS:-8}"                     # 8 (6E+2P full SM8750) | 6 (4E+2P) | 4 (2E+2P)
 CPU_AFFINITY="${CPU_AFFINITY:-auto}"
 THERMAL="${THERMAL:-auto}"              # auto (100% + virt-cpufreq CLPC) | cool | max
@@ -362,10 +362,15 @@ restore_oneui() {
         else
             setprop persist.vendor.softdog "" 2>/dev/null || true
         fi
-        # Restart health HAL (vendor.health-samsung) and WAIT until IHealth/default is registered
-        # before starting zygote, preventing the 110s BatteryService/HealthServiceWrapperAidl deadlock!
-        for hs in \$(getprop | sed -n 's/^\[init\.svc\.\([^]]*health[^]]*\)\]: \[.*\]\$/\1/p' || true); do
-            setprop ctl.restart "\$hs" 2>/dev/null || true
+        # Stop then start health HAL (vendor.health-samsung) cleanly and WAIT until the NEW
+        # IHealth/default instance is registered before starting zygote (no race with old instance).
+        HEALTH_SVCS="\$(getprop | sed -n 's/^\[init\.svc\.\([^]]*health[^]]*\)\]: \[.*\]\$/\1/p' || true)"
+        for hs in \${HEALTH_SVCS}; do
+            setprop ctl.stop "\$hs" 2>/dev/null || true
+        done
+        sleep 0.6
+        for hs in \${HEALTH_SVCS}; do
+            setprop ctl.start "\$hs" 2>/dev/null || true
         done
         hw=0
         while [ "\$hw" -lt 20 ]; do
@@ -374,7 +379,7 @@ restore_oneui() {
             esac
             hw=\$((hw + 1)); sleep 0.25
         done
-        sleep 1
+        sleep 0.5
         timeout 10 vdc volume abort_fuse >/dev/null 2>&1 || true
         [ "\${ORIG_ZYGOTE_NEXT}" = "running" ] && setprop ctl.restart zygote_next 2>/dev/null || true
         setprop ctl.restart netd 2>/dev/null || true

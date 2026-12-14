@@ -40,7 +40,7 @@ echo "==> Checking ADB and root..."
 adb shell 'su -c id' | grep -q 'uid=0' || { echo "ERROR: root not active on S25." >&2; exit 1; }
 
 echo "==> Staging unified on-device KMS runner (${STAGE}/run-kms.sh)..."
-STAGE_ARGS=(--full --cpus 8 --thermal auto --max-mem 9216 --parcel-mb 512 --stage-only)
+STAGE_ARGS=(--full --cpus 8 --thermal auto --max-mem 9216 --parcel-mb 512 --coalesce-mb 192 --stage-only)
 [ "${PUSH_BINS}" = "0" ] && STAGE_ARGS=(--no-push "${STAGE_ARGS[@]}")
 "${SCRIPT_DIR}/oneos-ios-kms.sh" "${STAGE_ARGS[@]}"
 
