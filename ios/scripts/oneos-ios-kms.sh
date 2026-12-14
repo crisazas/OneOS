@@ -206,6 +206,8 @@ ORIG_CMA_FLOOR=""
 ZYGOTE_STOPPED=0
 RESTORED=0
 ORIG_SWAPPINESS="\$(cat /proc/sys/vm/swappiness 2>/dev/null || echo 100)"
+ORIG_VFS_PRESSURE="\$(cat /proc/sys/vm/vfs_cache_pressure 2>/dev/null || echo 100)"
+ORIG_EXTFRAG="\$(cat /proc/sys/vm/extfrag_threshold 2>/dev/null || echo 500)"
 ORIG_RESCUE="\$(getprop persist.sys.disable_rescue 2>/dev/null || true)"
 ORIG_SOFTDOG="\$(getprop persist.vendor.softdog 2>/dev/null || true)"
 ORIG_ZYGOTE_SEC="\$(getprop init.svc.zygote_secondary 2>/dev/null || true)"
@@ -242,6 +244,8 @@ restore_oneui() {
     rm -f "\${READY_FILE}" "\${STAGE}/crosvm.pid" "\${STAGE}/kms-guard.pid"
     echo "crosvm_kms" > /sys/power/wake_unlock 2>/dev/null || true
     echo "\${ORIG_SWAPPINESS}" > /proc/sys/vm/swappiness 2>/dev/null || true
+    echo "\${ORIG_VFS_PRESSURE}" > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true
+    echo "\${ORIG_EXTFRAG}" > /proc/sys/vm/extfrag_threshold 2>/dev/null || true
     echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
     echo 0 > /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null || true
     [ "\${GPU_HW_MAX_MHZ}" -gt 0 ] 2>/dev/null && echo "\${GPU_HW_MAX_MHZ}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
@@ -265,8 +269,13 @@ restore_oneui() {
             w=\$((w + 1)); sleep 0.25
         done
         echo 1 > "\${HP_P}/moveable_to_cma_gfp_cma_hook" 2>/dev/null || true
-        [ -n "\${ORIG_ACQ_FLOOR}" ] && echo "\${ORIG_ACQ_FLOOR}" > "\${HP_P}/acquire_mem_floor_mb" 2>/dev/null || true
-        [ -n "\${ORIG_CMA_FLOOR}" ] && echo "\${ORIG_CMA_FLOOR}" > "\${HP_P}/cma_reservoir_floor_mb" 2>/dev/null || true
+        # Always give One UI >=512 MiB non-CMA headroom so its BOOT_COMPLETED burst doesn't thrash kswapd/zram
+        RESTORE_ACQ="\${ORIG_ACQ_FLOOR:-512}"
+        [ "\${RESTORE_ACQ}" -lt 512 ] 2>/dev/null && RESTORE_ACQ=512
+        RESTORE_CMA="\${ORIG_CMA_FLOOR:-512}"
+        [ "\${RESTORE_CMA}" -lt 512 ] 2>/dev/null && RESTORE_CMA=512
+        echo "\${RESTORE_ACQ}" > "\${HP_P}/acquire_mem_floor_mb" 2>/dev/null || true
+        echo "\${RESTORE_CMA}" > "\${HP_P}/cma_reservoir_floor_mb" 2>/dev/null || true
         echo "\${PMAX}" > "\${HP_P}/pool_want_with_cma" 2>/dev/null || true
         echo 512 > "\${HP_P}/pool_want" 2>/dev/null || true
         echo 1 > "\${HP_P}/reconcile" 2>/dev/null || true
@@ -566,11 +575,16 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
         fi
     fi
 
-    # Flush page caches & compact RAM physically now that Android and zram slabs are gone
+    # Flush page/slab caches & compact RAM aggressively now that Android and zram slabs are gone
+    echo 1000 > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true
+    echo 1 > /proc/sys/vm/compact_unevictable_allowed 2>/dev/null || true
+    echo 100 > /proc/sys/vm/extfrag_threshold 2>/dev/null || true
     sync
-    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
-    echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true
-    sleep 1
+    for _c in 1 2; do
+        echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+        echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true
+        sleep 0.5
+    done
     echo "    MemAvailable AFTER One UI stop:  \$(grep '^MemAvailable:' /proc/meminfo | tr -s ' ') (\$(grep '^AnonPages:' /proc/meminfo | tr -s ' '))"
 elif [ "\${SWITCH_MODE}" = "freeze" ]; then
     am kill-all 2>/dev/null || true
@@ -588,18 +602,18 @@ HP_DIR=/data/adb/modules/gh-hugepage-reserve
 HP_PARAM=/sys/module/gh_hugepage_reserve/parameters
 TARGET_PAGES=\$(( (MAX_MEM_MIB + 128) / 2 ))
 if [ ! -d "\${HP_PARAM}" ]; then
-    echo "==> Configuring & loading gh_hugepage_reserve with One UI stopped (system_reserve_mb=1024, CMA ceiling=4608)..."
+    echo "==> Configuring & loading gh_hugepage_reserve with One UI stopped (system_reserve_mb=768, CMA ceiling=4960)..."
     if [ -d "\${HP_DIR}" ]; then
         [ -f "\${HP_DIR}/settings.prop.bak" ] || cp "\${HP_DIR}/settings.prop" "\${HP_DIR}/settings.prop.bak" 2>/dev/null || true
         cat > "\${HP_DIR}/settings.prop" <<'HPROP'
 pool_want=512
-pool_want_with_cma=4608
-cma_reservoir_floor_mb=128
+pool_want_with_cma=4960
+cma_reservoir_floor_mb=256
 cma_movable_lever=hook
-system_reserve_mb=1024
+system_reserve_mb=768
 boot_acquire=3
-boot_acquire_runs=2
-boot_acquire_wait=20
+boot_acquire_runs=3
+boot_acquire_wait=25
 HPROP
         chmod 644 "\${HP_DIR}/settings.prop" 2>/dev/null || true
     fi
