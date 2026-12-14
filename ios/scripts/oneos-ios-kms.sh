@@ -269,11 +269,11 @@ restore_oneui() {
             w=\$((w + 1)); sleep 0.25
         done
         echo 1 > "\${HP_P}/moveable_to_cma_gfp_cma_hook" 2>/dev/null || true
-        # Always give One UI >=512 MiB non-CMA headroom so its BOOT_COMPLETED burst doesn't thrash kswapd/zram
-        RESTORE_ACQ="\${ORIG_ACQ_FLOOR:-512}"
-        [ "\${RESTORE_ACQ}" -lt 512 ] 2>/dev/null && RESTORE_ACQ=512
-        RESTORE_CMA="\${ORIG_CMA_FLOOR:-512}"
-        [ "\${RESTORE_CMA}" -lt 512 ] 2>/dev/null && RESTORE_CMA=512
+        # Restore safe One UI non-CMA headroom (256 MiB CMA floor keeps ~512 MiB more in pool_cma vs 512)
+        RESTORE_ACQ="\${ORIG_ACQ_FLOOR:-384}"
+        [ "\${RESTORE_ACQ}" -lt 384 ] 2>/dev/null && RESTORE_ACQ=384
+        RESTORE_CMA="\${ORIG_CMA_FLOOR:-256}"
+        [ "\${RESTORE_CMA}" -lt 256 ] 2>/dev/null && RESTORE_CMA=256
         echo "\${RESTORE_ACQ}" > "\${HP_P}/acquire_mem_floor_mb" 2>/dev/null || true
         echo "\${RESTORE_CMA}" > "\${HP_P}/cma_reservoir_floor_mb" 2>/dev/null || true
         echo "\${PMAX}" > "\${HP_P}/pool_want_with_cma" 2>/dev/null || true
