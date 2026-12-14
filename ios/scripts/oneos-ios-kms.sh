@@ -17,8 +17,9 @@ STAGE="/data/local/tmp/oneos-ios"
 
 MODE="${ONEOS_IOS_SWITCH_MODE:-full}"   # fast | freeze | full
 MEM_MIB="${MEM_MIB:-0}"                 # 0 = auto-fit up to MAX_MEM_MIB
-MAX_MEM_MIB="${MAX_MEM_MIB:-8704}"      # up to 8.5 GiB ceiling
+MAX_MEM_MIB="${MAX_MEM_MIB:-9216}"      # up to 9.0 GiB ceiling
 PARCEL_MB="${PARCEL_MB:-512}"           # 512 MiB Gunyah SHIM parcels (2x SG-entry budget vs 1024)
+COALESCE_MB="${COALESCE_MB:-0}"         # optional extra MiB above 2 MiB pool via 512 MiB coalesced parcels (0 = 100% 2 MiB)
 VCPUS="${VCPUS:-8}"                     # 8 (6E+2P full SM8750) | 6 (4E+2P) | 4 (2E+2P)
 CPU_AFFINITY="${CPU_AFFINITY:-auto}"
 THERMAL="${THERMAL:-auto}"              # auto (100% + virt-cpufreq CLPC) | cool | max
@@ -41,6 +42,7 @@ Options:
   --mem MiB                 Explicit guest RAM in MiB (default: auto up to MAX_MEM_MIB)
   --max-mem MiB             Auto-fit RAM ceiling in MiB (default: 8704 = 8.5 GiB)
   --parcel-mb MiB           Gunyah SHIM parcel size in MiB (default: 512)
+  --coalesce-mb MiB         Extra MiB above 2 MiB pool via coalesced parcels (default: 0 = 100% 2 MiB)
   --cpus 4|6|8              vCPU count (default: 8 = 6x Oryon Perf + 2x Oryon Prime)
   --thermal auto|cool|max   CPU/GPU profile (default: auto = 100% clocks + XNU CLPC virt-cpufreq)
   --planes single|split     SDE KMS plane mode (default: single for 1080x2340)
@@ -63,6 +65,7 @@ while [ $# -gt 0 ]; do
         --mem)        MEM_MIB="$2"; shift 2 ;;
         --max-mem)    MAX_MEM_MIB="$2"; shift 2 ;;
         --parcel-mb)  PARCEL_MB="$2"; shift 2 ;;
+        --coalesce-mb) COALESCE_MB="$2"; shift 2 ;;
         --cpus)       VCPUS="$2"; shift 2 ;;
         --thermal)    THERMAL="$2"; shift 2 ;;
         --planes)     PLANES="$2"; shift 2 ;;
@@ -167,6 +170,7 @@ SWITCH_MODE="${MODE}"
 MEM_MIB="${MEM_MIB}"
 MAX_MEM_MIB="${MAX_MEM_MIB}"
 PARCEL_MB="${PARCEL_MB}"
+COALESCE_MB="${COALESCE_MB}"
 VCPUS="${VCPUS}"
 CPU_CAP="${CPU_CAP}"
 CPU_CLUSTERS="${CPU_CLUSTERS}"
@@ -210,6 +214,7 @@ ZRAM_DEV="/dev/block/zram0"
 ZRAM_TEMP_ACTIVE=0
 ORIG_ACQ_FLOOR=""
 ORIG_CMA_FLOOR=""
+ORIG_BYPASS_FLOOR=""
 ZYGOTE_STOPPED=0
 RESTORED=0
 ORIG_SWAPPINESS="\$(cat /proc/sys/vm/swappiness 2>/dev/null || echo 100)"
@@ -281,13 +286,16 @@ restore_oneui() {
             w=\$((w + 1)); sleep 0.25
         done
         echo 1 > "\${HP_P}/moveable_to_cma_gfp_cma_hook" 2>/dev/null || true
-        # Restore safe One UI non-CMA headroom (256 MiB CMA floor keeps ~512 MiB more in pool_cma vs 512)
+        # Restore safe One UI non-CMA headroom (256 MiB CMA/bypass floor keeps ~512 MiB more in pool_cma vs 512)
         RESTORE_ACQ="\${ORIG_ACQ_FLOOR:-384}"
         [ "\${RESTORE_ACQ}" -lt 384 ] 2>/dev/null && RESTORE_ACQ=384
         RESTORE_CMA="\${ORIG_CMA_FLOOR:-256}"
         [ "\${RESTORE_CMA}" -lt 256 ] 2>/dev/null && RESTORE_CMA=256
+        RESTORE_BYP="\${ORIG_BYPASS_FLOOR:-256}"
+        [ "\${RESTORE_BYP}" -lt 256 ] 2>/dev/null && RESTORE_BYP=256
         echo "\${RESTORE_ACQ}" > "\${HP_P}/acquire_mem_floor_mb" 2>/dev/null || true
         echo "\${RESTORE_CMA}" > "\${HP_P}/cma_reservoir_floor_mb" 2>/dev/null || true
+        echo "\${RESTORE_BYP}" > "\${HP_P}/cma_bypass_floor_mb" 2>/dev/null || true
         echo "\${PMAX}" > "\${HP_P}/pool_want_with_cma" 2>/dev/null || true
         echo 512 > "\${HP_P}/pool_want" 2>/dev/null || true
         echo 1 > "\${HP_P}/reconcile" 2>/dev/null || true
@@ -670,12 +678,14 @@ if [ -d "\${HP_PARAM}" ] && [ "\${SWITCH_MODE}" = "full" ]; then
     done
     ORIG_ACQ_FLOOR="\$(cat "\${HP_PARAM}/acquire_mem_floor_mb" 2>/dev/null || true)"
     ORIG_CMA_FLOOR="\$(cat "\${HP_PARAM}/cma_reservoir_floor_mb" 2>/dev/null || true)"
-    echo 192 > "\${HP_PARAM}/acquire_mem_floor_mb" 2>/dev/null || true
-    echo 128 > "\${HP_PARAM}/cma_reservoir_floor_mb" 2>/dev/null || true
+    ORIG_BYPASS_FLOOR="\$(cat "\${HP_PARAM}/cma_bypass_floor_mb" 2>/dev/null || true)"
+    echo 64 > "\${HP_PARAM}/acquire_mem_floor_mb" 2>/dev/null || true
+    echo 64 > "\${HP_PARAM}/cma_reservoir_floor_mb" 2>/dev/null || true
+    echo 64 > "\${HP_PARAM}/cma_bypass_floor_mb" 2>/dev/null || true
     echo 1 > "\${HP_PARAM}/acquire_drop_slab" 2>/dev/null || true
-    POOL_MAX="\$(cat "\${HP_PARAM}/pool_size_max" 2>/dev/null || echo 4588)"
+    POOL_MAX="\$(cat "\${HP_PARAM}/pool_size_max" 2>/dev/null || echo 4972)"
     [ "\${TARGET_PAGES}" -gt "\${POOL_MAX}" ] 2>/dev/null && TARGET_PAGES="\${POOL_MAX}"
-    echo "==> Harvesting maximum 2 MiB hugepages (pool_size_max=\${POOL_MAX}, target=\${TARGET_PAGES} pages = \$((TARGET_PAGES * 2)) MiB, floors=192/128 MiB)..."
+    echo "==> Harvesting maximum 2 MiB hugepages (pool_size_max=\${POOL_MAX}, target=\${TARGET_PAGES} pages = \$((TARGET_PAGES * 2)) MiB, floors=64/64/64 MiB)..."
     echo 1 > "\${HP_PARAM}/moveable_to_cma_gfp_cma_hook" 2>/dev/null || true
     echo "\${POOL_MAX}" > "\${HP_PARAM}/pool_want_with_cma" 2>/dev/null || true
     echo "\${TARGET_PAGES}" > "\${HP_PARAM}/pool_want" 2>/dev/null || true
@@ -700,26 +710,46 @@ if [ -d "\${HP_PARAM}" ] && [ "\${SWITCH_MODE}" = "full" ]; then
             w=\$((w + 1)); sleep 1
         done
     done
-    # Final acquire=2 sweep to harvest any remaining non-CMA order-9 blocks
-    A1="\$(cat "\${HP_PARAM}/pool_avail" 2>/dev/null || echo 0)"
-    if [ "\${A1}" -lt "\${TARGET_PAGES}" ] 2>/dev/null; then
-        echo 2 > "\${HP_PARAM}/acquire" 2>/dev/null || true
+    # Stage 2 harvest: provision clean 10 GiB RAM-only zram0 (0 UFS I/O) + swappiness=200 BEFORE
+    # final reclaim passes so ~220 MiB of idle native-daemon AnonPages compress to ~55 MiB in zram0,
+    # freeing additional contiguous 2 MiB blocks for the hugepage pool AND preparing crosvm Phase 2.
+    if [ "\${DISABLE_ZRAM}" = "1" ] && [ -b "\${ZRAM_DEV}" ]; then
+        swapoff "\${ZRAM_DEV}" 2>/dev/null || true
+        echo 1 > /sys/block/zram0/reset 2>/dev/null || true
+        echo lzo-rle > /sys/block/zram0/comp_algorithm 2>/dev/null || echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+        echo "\${TEMP_ZRAM_BYTES}" > /sys/block/zram0/disksize 2>/dev/null || true
+        if mkswap "\${ZRAM_DEV}" >/dev/null 2>&1 && swapon "\${ZRAM_DEV}" 2>/dev/null; then
+            ZRAM_TEMP_ACTIVE=1
+            ZRAM_GB="\$(awk -v b="\${TEMP_ZRAM_BYTES}" 'BEGIN{printf "%.0f", b/1073741824}')"
+            echo "    Provisioned clean RAM-only temp zram0 (\${ZRAM_GB} GiB, no UFS writeback)"
+        fi
+    fi
+    echo 200 > /proc/sys/vm/swappiness 2>/dev/null || echo 100 > /proc/sys/vm/swappiness 2>/dev/null || true
+    # Proactively compress idle native-daemon AnonPages (~220 MiB -> ~55 MiB in RAM-only zram0) via GKI 6.6 cgroup v2 memory.reclaim
+    if [ -w /sys/fs/cgroup/memory.reclaim ]; then
+        timeout 4 sh -c 'echo 536870912 > /sys/fs/cgroup/memory.reclaim' 2>/dev/null || true
+        echo "    cgroup memory.reclaim done (AnonPages now: \$(awk '/^AnonPages:/{print \$2}' /proc/meminfo 2>/dev/null) kB)"
+    fi
+    # Follow-up acquire=3, 2, 1 sweeps with clean zram0 + swappiness=200 to compress idle daemon AnonPages
+    for mode in 3 2 1; do
+        A1="\$(cat "\${HP_PARAM}/pool_avail" 2>/dev/null || echo 0)"
+        [ "\${A1}" -ge "\${TARGET_PAGES}" ] 2>/dev/null && break
+        echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+        echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true
+        echo "    stage2 acquire=\${mode} sweep (avail=\${A1}, anon=\$(awk '/^AnonPages:/{print \$2}' /proc/meminfo 2>/dev/null) kB)..."
+        echo "\${mode}" > "\${HP_PARAM}/acquire" 2>/dev/null || true
         w=0
-        while [ "\$w" -lt 15 ]; do
+        while [ "\$w" -lt 20 ]; do
             ST="\$(cat "\${HP_PARAM}/refill_stat" 2>/dev/null || true)"
             case "\$ST" in *acquire_active=0*) break ;; esac
             w=\$((w + 1)); sleep 1
         done
-    fi
+    done
     echo "    refill_stat: \$(cat "\${HP_PARAM}/refill_stat" 2>/dev/null | tr '\n' ' ')"
 fi
 
-# Provision a clean, RAM-only 10 GiB zram0 (no UFS backing_dev!) right BEFORE launching crosvm!
-# Works identically with RAM Plus ON (12 GiB + UFS) or OFF (0 / 3-4 GiB):
-# crosvm Phase 2 populates guest memfd (all-zero 4 KiB shmem pages) BEFORE Phase 3 MADV_COLLAPSE
-# pulls 2 MiB hugepages from gh_hugepage_reserve. Zero-pages compress ~1000:1 (~10 MiB RAM, 0 UFS I/O)
-# avoiding global OOM regardless of host RAM Plus settings, and Phase 3 mlocks 100% physical RAM.
-if [ "\${DISABLE_ZRAM}" = "1" ] && [ -b "\${ZRAM_DEV}" ]; then
+# Fallback: ensure clean 10 GiB RAM-only zram0 is active before crosvm Phase 2 if Stage 2 didn't run
+if [ "\${DISABLE_ZRAM}" = "1" ] && [ "\${ZRAM_TEMP_ACTIVE}" != "1" ] && [ -b "\${ZRAM_DEV}" ]; then
     swapoff "\${ZRAM_DEV}" 2>/dev/null || true
     echo 1 > /sys/block/zram0/reset 2>/dev/null || true
     echo lzo-rle > /sys/block/zram0/comp_algorithm 2>/dev/null || echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
@@ -736,10 +766,10 @@ A2="\$(cat "\${HP_PARAM}/pool_avail_cma_able" 2>/dev/null || echo 0)"
 AVAIL="\$A1"
 [ "\$A2" -gt "\$A1" ] 2>/dev/null && AVAIL="\$A2"
 POOL_MIB=\$(( AVAIL * 2 ))
-# Gunyah SM8750 Stage-2 requires 100% 2 MiB folios (4 KiB fallbacks fail MEM_ACCEPT with 0x9).
-# Reserve 64 MiB of 2 MiB folios for crosvm boot regions (6 MiB) + GH-FB (10 MiB) + Drm2KgslPool (8 MiB) + margin.
+# Gunyah SM8750 Stage-2 requires 100% 2 MiB folios by default (optional COALESCE_MB adds small coalesced headroom on 512 MiB parcels).
+# Reserve 32 MiB of 2 MiB folios for crosvm boot regions (6 MiB) + GH-FB (10 MiB) + Drm2KgslPool (8 MiB) + 8 MiB margin.
 if [ "\${MEM_MIB}" = "0" ]; then
-    MEM_MIB=\$(( ((POOL_MIB - 64) / 64) * 64 ))
+    MEM_MIB=\$(( ((POOL_MIB + COALESCE_MB - 32) / 32) * 32 ))
     [ "\${MEM_MIB}" -gt "\${MAX_MEM_MIB}" ] && MEM_MIB="\${MAX_MEM_MIB}"
     if [ "\${MEM_MIB}" -lt 2048 ]; then
         [ "\${POOL_MIB}" -ge 1024 ] && MEM_MIB=1664 || MEM_MIB=2048
