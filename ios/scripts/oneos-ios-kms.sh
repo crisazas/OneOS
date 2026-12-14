@@ -834,7 +834,10 @@ EXTRA_AFF=""
 [ -f "\${STAGE}/data.img" ] || truncate -s 16G "\${STAGE}/data.img"
 echo "\${MEM_MIB}" > "\${STAGE}/last_mem"
 
-echo "==> Launching zero-copy KMS crosvm (mem=\${MEM_MIB} MiB, parcel=\${PARCEL_MB} MiB, cpus=\${VCPUS}, thermal=\${THERMAL}, planes=\${PLANES}, touch=\${TOUCH_DEV:-none})..."
+PIN_POLICY=""
+[ "\${COALESCE_MB}" -gt 0 ] 2>/dev/null && PIN_POLICY="fix"
+echo "==> Launching zero-copy KMS crosvm (mem=\${MEM_MIB} MiB, parcel=\${PARCEL_MB} MiB, coalesce=\${COALESCE_MB} MiB, cpus=\${VCPUS}, thermal=\${THERMAL}, planes=\${PLANES}, touch=\${TOUCH_DEV:-none})..."
+GUNYAH_PIN_POLICY="\${PIN_POLICY}" \
 DROIDVM_SHIM_PARCEL_MB="\${PARCEL_MB}" \
 NCTX_PWR_CONSTRAINT="\${NCTX_PWR_CONSTRAINT}" \
 NCTX_PWR_ENTER="\${NCTX_PWR_ENTER}" \
