@@ -726,7 +726,8 @@ if [ "\${DISABLE_ZRAM}" = "1" ] && [ -b "\${ZRAM_DEV}" ]; then
     echo "\${TEMP_ZRAM_BYTES}" > /sys/block/zram0/disksize 2>/dev/null || true
     if mkswap "\${ZRAM_DEV}" >/dev/null 2>&1 && swapon "\${ZRAM_DEV}" 2>/dev/null; then
         ZRAM_TEMP_ACTIVE=1
-        echo "    Provisioned clean RAM-only temp zram0 (\$((TEMP_ZRAM_BYTES / 1073741824)) GiB, no UFS writeback) for crosvm Phase 2"
+        ZRAM_GB="\$(awk -v b="\${TEMP_ZRAM_BYTES}" 'BEGIN{printf "%.0f", b/1073741824}')"
+        echo "    Provisioned clean RAM-only temp zram0 (\${ZRAM_GB} GiB, no UFS writeback) for crosvm Phase 2"
     fi
 fi
 
