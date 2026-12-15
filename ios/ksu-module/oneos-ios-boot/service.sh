@@ -6,6 +6,7 @@ STAGE="/data/local/tmp/oneos-ios"
 LOG="${STAGE}/logs/ksu-boot.log"
 CONF="${MODDIR}/settings.conf"
 ONCE_FLAG="${STAGE}/boot-to-ios.once"
+RETURN_ONEUI_FLAG="${STAGE}/return-to-oneui.once"
 STAMP="${MODDIR}/boot.stamp"
 CRASH="${MODDIR}/boot.crash"
 
@@ -18,6 +19,13 @@ log() {
 AUTO_BOOT_IOS=0
 BOOT_CANCEL_WAIT=3
 [ -f "${CONF}" ] && . "${CONF}"
+
+# One-shot return from iOS via RETURN_MODE=soft-reboot: skip auto-boot without tripping crash-guard
+if [ -f "${RETURN_ONEUI_FLAG}" ]; then
+    rm -f "${RETURN_ONEUI_FLAG}" 2>/dev/null || true
+    log "One-shot return-to-oneui flag detected -> continuing to One UI cleanly."
+    exit 0
+fi
 
 TRIGGER=""
 if [ -f "${ONCE_FLAG}" ]; then

@@ -27,6 +27,7 @@ PLANES="${KMS_PLANES:-single}"          # single (1080x2340) | split (QHD+)
 ENABLE_AUDIO=0
 ENABLE_CAMERA=0
 DIRECT_IO="${DIRECT_IO:-0}"             # O_DIRECT on APFS images (0=buffered + post-boot page-cache drop; Android f2fs O_DIRECT rejects unaligned XNU DMA iov_base)
+RETURN_MODE="${RETURN_MODE:-fast}"      # fast (in-place HAL/zygote restart) | soft-reboot (ksud soft-reboot clean userspace restart)
 DISABLE_ZRAM=1                          # swapoff+reset zram0 during harvest, then 10 GiB RAM-only zram0 for crosvm Phase 2
 TEMP_ZRAM_BYTES="${TEMP_ZRAM_BYTES:-10737418240}" # 10 GiB RAM-only zram0 (works with RAM Plus ON or OFF)
 PUSH=1
@@ -51,6 +52,7 @@ Options:
   --camera                  Keep vendor camera HAL running (default: stopped while iOS runs)
   --direct                  Enable O_DIRECT on 4 KiB APFS images (experimental; f2fs rejects unaligned DMA)
   --no-direct               Disable O_DIRECT on guest disk images (default)
+  --return-mode fast|soft-reboot  How to return to One UI (default: fast)
   --keep-zram               Do not touch zram0 during full-mode RAM harvest
   --no-push                 Skip pushing crosvm/udmabuf/sentinel/boot disk
   --stage-only              Push/generate on-device run-kms.sh without launching
@@ -76,6 +78,7 @@ while [ $# -gt 0 ]; do
         --camera)     ENABLE_CAMERA=1; shift ;;
         --direct)     DIRECT_IO=1; shift ;;
         --no-direct)  DIRECT_IO=0; shift ;;
+        --return-mode) RETURN_MODE="$2"; shift 2 ;;
         --keep-zram)  DISABLE_ZRAM=0; shift ;;
         --no-push)    PUSH=0; shift ;;
         --stage-only) STAGE_ONLY=1; shift ;;
@@ -205,6 +208,7 @@ PLANES="${PLANES}"
 ENABLE_AUDIO="${ENABLE_AUDIO}"
 ENABLE_CAMERA="${ENABLE_CAMERA}"
 DIRECT_IO="${DIRECT_IO}"
+RETURN_MODE="${RETURN_MODE}"
 DISABLE_ZRAM="${DISABLE_ZRAM}"
 TEMP_ZRAM_BYTES="${TEMP_ZRAM_BYTES}"
 KSU_BOOT_DIR="/data/adb/modules/oneos-ios-boot"
@@ -353,6 +357,38 @@ restore_oneui() {
 
     if [ -n "\${FROZEN_PIDS}" ]; then
         kill -CONT \${FROZEN_PIDS} 2>/dev/null || true
+    fi
+
+    if [ "\${ZYGOTE_STOPPED}" = "1" ] && [ "\${RETURN_MODE:-fast}" = "soft-reboot" ]; then
+        KSUD_BIN="\$(command -v ksud 2>/dev/null || true)"
+        [ -x "\${KSUD_BIN}" ] || [ ! -x /data/adb/ksud ] || KSUD_BIN=/data/adb/ksud
+        [ -x "\${KSUD_BIN}" ] || [ ! -x /data/adb/ksu/bin/ksud ] || KSUD_BIN=/data/adb/ksu/bin/ksud
+        if [ -x "\${KSUD_BIN}" ]; then
+            rm -f "\${STAGE}/stopped_hals.state" "\${STAGE}/stopped_svcs.state"
+            if [ -n "\${ORIG_SOFTDOG}" ]; then
+                setprop persist.vendor.softdog "\${ORIG_SOFTDOG}" 2>/dev/null || true
+            else
+                setprop persist.vendor.softdog "" 2>/dev/null || true
+            fi
+            if [ -n "\${ORIG_RESCUE}" ]; then
+                setprop persist.sys.disable_rescue "\${ORIG_RESCUE}" 2>/dev/null || true
+            else
+                setprop persist.sys.disable_rescue false 2>/dev/null || true
+            fi
+            echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
+            echo 0 > /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null || true
+            [ "\${GPU_HW_MAX_MHZ}" -gt 0 ] 2>/dev/null && echo "\${GPU_HW_MAX_MHZ}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
+            echo "\${ORIG_P0_MAX}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+            echo "\${ORIG_P6_MAX}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+            # Arm one-shot guard so service.sh skips AUTO_BOOT_IOS on this return soft-reboot
+            touch "\${STAGE}/return-to-oneui.once"
+            sync
+            echo "==> Returning to One UI cleanly via \${KSUD_BIN} soft-reboot..."
+            "\${KSUD_BIN}" soft-reboot >/dev/null 2>&1 || true
+            return 0
+        else
+            echo "    [warn] RETURN_MODE=soft-reboot requested but ksud not found; falling back to fast restore."
+        fi
     fi
 
     [ -n "\${COMPOSER_SVC}" ] && setprop ctl.start "\${COMPOSER_SVC}" 2>/dev/null || true
