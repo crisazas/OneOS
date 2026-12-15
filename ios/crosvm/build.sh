@@ -468,14 +468,17 @@ EOF
     fi
 
     # 2f. Build static libvirglrenderer.a (Droid-VM/virglrenderer wip/winvpu: drm2kgsl Adreno 830 + Venus)
-    for p in "${SCRIPT_DIR}/patches"/virglrenderer-*.patch; do
-        [ -f "${p}" ] || continue
-        if ! patch -d "${VIRGL_SRC}" -sfRp1 --dry-run < "${p}" >/dev/null 2>&1; then
+    VIRGL_PATCH_SIG="$(sha256sum "${SCRIPT_DIR}/patches"/virglrenderer-*.patch 2>/dev/null | sha256sum | awk '{print $1}')"
+    if [ ! -f "${DEPS_DIR}/lib/libvirglrenderer.a" ] || [ "$(cat "${DEPS_DIR}/lib/.virgl-patches.sig" 2>/dev/null || true)" != "${VIRGL_PATCH_SIG}" ]; then
+        git -C "${VIRGL_SRC}" checkout -- .
+        rm -f "${VIRGL_SRC}"/src/drm/drm2kgsl/*.rej "${VIRGL_SRC}"/src/drm/drm2kgsl/*.orig
+        for p in "${SCRIPT_DIR}/patches"/virglrenderer-*.patch; do
+            [ -f "${p}" ] || continue
             echo "==> Applying $(basename "${p}")"
             patch -d "${VIRGL_SRC}" -tNp1 < "${p}"
-            rm -f "${DEPS_DIR}/lib/libvirglrenderer.a"
-        fi
-    done
+        done
+        rm -f "${DEPS_DIR}/lib/libvirglrenderer.a"
+    fi
     if [ ! -f "${DEPS_DIR}/lib/libvirglrenderer.a" ]; then
         echo "==> Building pinned Droid-VM/virglrenderer (${VIRGLRENDERER_COMMIT:0:12}) for ${TARGET_TRIPLE}${ANDROID_API}..."
         VIRGL_BUILD="${DEPS_DIR}/virgl-build"
@@ -594,6 +597,7 @@ EOF
             VIRGL_OBJS+=("${obj}")
         done
         "${AR_TARGET}" rcs "${DEPS_DIR}/lib/libvirglrenderer.a" "${VIRGL_OBJS[@]}"
+        printf '%s\n' "${VIRGL_PATCH_SIG}" > "${DEPS_DIR}/lib/.virgl-patches.sig"
         mkdir -p "${DEPS_DIR}/include/virgl"
         cp -f "${VIRGL_SRC}/src/virglrenderer.h" "${DEPS_DIR}/include/virgl/virglrenderer.h"
     fi
