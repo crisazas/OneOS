@@ -51,8 +51,9 @@ Only **`git`**, **`docker`**, and **`adb`** are required on the Linux x86_64 hos
 # 1. Host VMM (Droid-VM/crosvm + virglrenderer drm2kgsl + v4l2r + minijail + droidvm-shim)
 ./ios/crosvm/build.sh --docker
 
-# 2. Direct-KMS sentinel binary (oneos-ios-drm)
+# 2. Direct-KMS sentinel binary (oneos-ios-drm) & direct Wi-Fi TAP bridge (oneos-wifi-bridge)
 ./ios/display/build.sh --docker
+./ios/net/build.sh --docker
 
 # 3. UEFI firmware (edk2-gunyah) & UEFI XNU loaders (UniXNU.efi + DarwinBoot.efi)
 ./ios/scripts/build-edk2-gunyah.sh --docker
@@ -84,6 +85,7 @@ Everything in this repository is built reproducibly from pinned upstream commits
 | [scripts/build-host-mods.sh](scripts/build-host-mods.sh) + [scripts/build-gh-hugepage.sh](scripts/build-gh-hugepage.sh) | Pinned GKI 6.6 Gunyah host modules (`gunyah-host-share`, `gh-unmovable`, kCFI-checked `udmabuf msm_prime`) and `gh-hugepage-reserve` module builder/installer |
 | [scripts/build-oneios.sh](scripts/build-oneios.sh) + [scripts/stage-images.sh](scripts/stage-images.sh) | End-to-end OneiOS native-EL1 XNU, IPSW APFS images, VerifiedRoot, Adreno 830 Metal/Turnip `gpuaddon`, ADT/TrustCache, FAT32 boot disk, and SHA-256 verified image stager |
 | [display/oneos-ios-drm.c](display/oneos-ios-drm.c) + [display/build.sh](display/build.sh) | `--kms-sentinel` (`--docker` buildable; pre-lights `CRTC 203`, releases DRM master for `crosvm`, watches `Vol+ + Vol−`) |
+| [net/](net/) | `oneos-wifi-bridge` (`--docker` buildable; bridges Linux TAP `oneos0` ↔ `wlan0` via `AF_PACKET` + `nl80211` + `wpa_supplicant` for native iOS `en0` Wi-Fi) |
 | [scripts/oneos-ios-kms.sh](scripts/oneos-ios-kms.sh) | End-to-end 120 Hz launcher, two-stage RAM harvest (`COALESCE_MB=1536`, `HOST_RESERVE_MB=768`), RAM-Plus-agnostic `zram0`, 4-level reversible thermal guard, post-boot page-cache trim, and `soft-reboot`/`fast` One UI return |
 | [ksu-module/oneos-ios-boot/](ksu-module/oneos-ios-boot/) + [scripts/install-ksu-module.sh](scripts/install-ksu-module.sh) | Autonomous KernelSU module (`action.sh` direct launch + `ksud soft-reboot`, `service.sh`/`boot-completed.sh` with `/tmp` anti-loop guard & crash-guard, `settings.conf`) |
 | [efi/unixnu.toml](efi/unixnu.toml) + [scripts/build-efi-disk.sh](scripts/build-efi-disk.sh) | UEFI boot config (`owner-staged-apps=1`, `sheng-vsync=120`, `sheng-vsync-grid=1`) and containerized FAT32 boot disk packer |

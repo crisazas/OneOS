@@ -27,6 +27,9 @@ THERMAL="${THERMAL:-auto}"              # auto (100% + virt-cpufreq CLPC) | cool
 PLANES="${KMS_PLANES:-single}"          # single (1080x2340) | split (QHD+)
 ENABLE_AUDIO=0
 ENABLE_CAMERA=0
+ENABLE_WIFI="${ENABLE_WIFI:-1}"         # direct wlan0 Wi-Fi bridge (AF_PACKET + nl80211 + wpa_supplicant -> virtio-mmio-net -> iOS en0)
+WIFI_IFACE="${WIFI_IFACE:-wlan0}"
+WIFI_TAP="${WIFI_TAP:-oneos0}"
 DIRECT_IO="${DIRECT_IO:-0}"             # O_DIRECT on APFS images (0=buffered + post-boot page-cache drop; Android f2fs O_DIRECT rejects unaligned XNU DMA iov_base)
 RETURN_MODE="${RETURN_MODE:-soft-reboot}" # soft-reboot (ksud soft-reboot clean userspace restart) | fast (in-place HAL/zygote restart)
 DISABLE_ZRAM=1                          # swapoff+reset zram0 during harvest, then 10 GiB RAM-only zram0 for crosvm Phase 2
@@ -52,6 +55,8 @@ Options:
   --planes single|split     SDE KMS plane mode (default: single for 1080x2340)
   --audio                   Enable virtio-mmio-snd (AAudio) and keep audio HAL running
   --camera                  Keep vendor camera HAL running (default: stopped while iOS runs)
+  --wifi                    Enable native iOS Wi-Fi (en0 via oneos-wifi-bridge + virtio-mmio-net; default)
+  --no-wifi                 Disable native iOS Wi-Fi bridge
   --direct                  Enable O_DIRECT on 4 KiB APFS images (experimental; f2fs rejects unaligned DMA)
   --no-direct               Disable O_DIRECT on guest disk images (default)
   --return-mode fast|soft-reboot  How to return to One UI (default: soft-reboot)
@@ -79,6 +84,8 @@ while [ $# -gt 0 ]; do
         --planes)     PLANES="$2"; shift 2 ;;
         --audio)      ENABLE_AUDIO=1; shift ;;
         --camera)     ENABLE_CAMERA=1; shift ;;
+        --wifi)       ENABLE_WIFI=1; shift ;;
+        --no-wifi)    ENABLE_WIFI=0; shift ;;
         --direct)     DIRECT_IO=1; shift ;;
         --no-direct)  DIRECT_IO=0; shift ;;
         --return-mode) RETURN_MODE="$2"; shift 2 ;;
@@ -155,6 +162,7 @@ EDK2="${REPO_ROOT}/out/ios/edk2/edk2-gunyah-release-ecam.fd"
 BOOT_DISK="${REPO_ROOT}/out/ios/efi/droidvm-disk.img"
 MODS_DIR="${REPO_ROOT}/out/ios/host-mods/android15-6.6"
 SENTINEL_BIN="${REPO_ROOT}/out/ios/display/oneos-ios-drm"
+WIFI_BRIDGE_BIN="${REPO_ROOT}/out/ios/net/oneos-wifi-bridge"
 
 echo "==> Checking ADB and root..."
 adb shell 'su -c id' | grep -q 'uid=0' || { echo "ERROR: root not active on S25." >&2; exit 1; }
@@ -163,10 +171,14 @@ if [ "${PUSH}" = "1" ]; then
     for f in "${CROSVM}" "${BOOT_DISK}" "${SENTINEL_BIN}" "${MODS_DIR}/udmabuf-gki-6.6.ko"; do
         [ -f "$f" ] || { echo "ERROR: missing build artifact: $f" >&2; exit 1; }
     done
-    echo "==> Staging zero-copy KMS stack (crosvm, udmabuf msm_prime, sentinel, boot disk)..."
+    echo "==> Staging zero-copy KMS stack (crosvm, udmabuf msm_prime, sentinel, wifi-bridge, boot disk)..."
     adb shell "mkdir -p ${STAGE}/mods ${STAGE}/logs"
     adb push "${CROSVM}" "${STAGE}/crosvm" >/dev/null
     adb push "${SENTINEL_BIN}" "${STAGE}/oneos-ios-drm" >/dev/null
+    if [ -f "${WIFI_BRIDGE_BIN}" ]; then
+        adb push "${WIFI_BRIDGE_BIN}" "${STAGE}/oneos-wifi-bridge" >/dev/null
+        adb shell "chmod 755 ${STAGE}/oneos-wifi-bridge"
+    fi
     adb push "${MODS_DIR}/udmabuf-gki-6.6.ko" "${STAGE}/mods/udmabuf-gki-6.6.ko" >/dev/null
     adb push "${BOOT_DISK}" "${STAGE}/droidvm-disk.img" >/dev/null
     [ -f "${EDK2}" ] && adb push "${EDK2}" "${STAGE}/edk2-gunyah.fd" >/dev/null
@@ -218,6 +230,9 @@ GPU_HW_MAX_MHZ="\$(awk '{for(i=1;i<=NF;i++) if(\$i>m) m=\$i} END{print int(m/100
 PLANES="${PLANES}"
 ENABLE_AUDIO="${ENABLE_AUDIO}"
 ENABLE_CAMERA="${ENABLE_CAMERA}"
+ENABLE_WIFI="${ENABLE_WIFI}"
+WIFI_IFACE="${WIFI_IFACE}"
+WIFI_TAP="${WIFI_TAP}"
 DIRECT_IO="${DIRECT_IO}"
 RETURN_MODE="${RETURN_MODE}"
 DISABLE_ZRAM="${DISABLE_ZRAM}"
@@ -228,6 +243,7 @@ READY_FILE="\${STAGE}/kms-lock.ready"
 FROZEN_PIDS=""
 SENTINEL_PID=""
 GUARD_PID=""
+WIFI_BRIDGE_PID=""
 CROSVM_PID=""
 STOPPED_HAL_SVCS=""
 STOPPED_SVCS=""
@@ -277,12 +293,20 @@ restore_oneui() {
     if [ -n "\${SENTINEL_PID}" ]; then
         kill -TERM "\${SENTINEL_PID}" 2>/dev/null || true
     fi
+    if [ -n "\${WIFI_BRIDGE_PID}" ]; then
+        kill -TERM "\${WIFI_BRIDGE_PID}" 2>/dev/null || true
+        n=0
+        while [ "\$n" -lt 20 ] && kill -0 "\${WIFI_BRIDGE_PID}" 2>/dev/null; do
+            n=\$((n + 1)); sleep 0.1
+        done
+        kill -9 "\${WIFI_BRIDGE_PID}" 2>/dev/null || true
+    fi
     if [ -n "\${GUARD_PID}" ]; then
         kill -TERM "\${GUARD_PID}" 2>/dev/null || true
         sleep 0.2
         kill -9 "\${GUARD_PID}" 2>/dev/null || true
     fi
-    rm -f "\${READY_FILE}" "\${STAGE}/crosvm.pid" "\${STAGE}/kms-guard.pid"
+    rm -f "\${READY_FILE}" "\${STAGE}/crosvm.pid" "\${STAGE}/kms-guard.pid" "\${STAGE}/wifi-bridge.pid" "\${STAGE}/wifi.ready" "\${STAGE}/wifi.mac"
     echo "crosvm_kms" > /sys/power/wake_unlock 2>/dev/null || true
     echo "\${ORIG_SWAPPINESS}" > /proc/sys/vm/swappiness 2>/dev/null || true
     echo "\${ORIG_VFS_PRESSURE}" > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true
@@ -532,6 +556,15 @@ fi
 if [ -f "\${STAGE}/kms-guard.pid" ]; then
     OLDG="\$(cat "\${STAGE}/kms-guard.pid" 2>/dev/null || true)"
     [ -n "\${OLDG}" ] && kill -9 "\${OLDG}" 2>/dev/null || true
+fi
+if [ -f "\${STAGE}/wifi-bridge.pid" ]; then
+    OLDW="\$(cat "\${STAGE}/wifi-bridge.pid" 2>/dev/null || true)"
+    if [ -n "\${OLDW}" ] && kill -0 "\${OLDW}" 2>/dev/null; then
+        kill -TERM "\${OLDW}" 2>/dev/null || true
+        sleep 0.5
+        kill -9 "\${OLDW}" 2>/dev/null || true
+    fi
+    rm -f "\${STAGE}/wifi-bridge.pid" "\${STAGE}/wifi.ready" "\${STAGE}/wifi.mac"
 fi
 
 echo "==> Loading Gunyah GKI 6.6 host modules (share, unmovable, kCFI-safe udmabuf msm_prime)..."
@@ -966,6 +999,31 @@ done
 
 EXTRA_INPUT=""
 [ -n "\${TOUCH_DEV}" ] && EXTRA_INPUT="--input evdev[path=\${TOUCH_DEV}]"
+EXTRA_NET=""
+if [ "\${ENABLE_WIFI:-1}" = "1" ] && [ -x "\${STAGE}/oneos-wifi-bridge" ]; then
+    rm -f "\${STAGE}/wifi.ready" "\${STAGE}/wifi.mac" "\${STAGE}/logs/wifi-bridge.log"
+    echo "==> Starting direct host Wi-Fi bridge (\${WIFI_TAP} <-> \${WIFI_IFACE}, AF_PACKET + nl80211)..."
+    "\${STAGE}/oneos-wifi-bridge" \
+        --tap "\${WIFI_TAP}" \
+        --wlan "\${WIFI_IFACE}" \
+        --state-dir "\${STAGE}" \
+        --mac-file "\${STAGE}/wifi.mac" \
+        --ready-file "\${STAGE}/wifi.ready" \
+        > "\${STAGE}/logs/wifi-bridge.log" 2>&1 &
+    WIFI_BRIDGE_PID=\$!
+    echo "\${WIFI_BRIDGE_PID}" > "\${STAGE}/wifi-bridge.pid"
+    n=0
+    while [ "\$n" -lt 50 ] && [ ! -f "\${STAGE}/wifi.ready" ] && kill -0 "\${WIFI_BRIDGE_PID}" 2>/dev/null; do
+        n=\$((n + 1)); sleep 0.1
+    done
+    if [ -f "\${STAGE}/wifi.ready" ] && [ -s "\${STAGE}/wifi.mac" ]; then
+        WIFI_MAC="\$(tr -d '\r\n ' < "\${STAGE}/wifi.mac")"
+        EXTRA_NET="--virtio-mmio-net --net tap-name=\${WIFI_TAP},mac=\${WIFI_MAC}"
+        echo "    Wi-Fi bridge ready: tap=\${WIFI_TAP} mac=\${WIFI_MAC}"
+    else
+        echo "    WARNING: Wi-Fi bridge did not become ready (see \${STAGE}/logs/wifi-bridge.log); continuing without Wi-Fi"
+    fi
+fi
 EXTRA_AUDIO=""
 [ "\${ENABLE_AUDIO}" = "1" ] && EXTRA_AUDIO="--virtio-mmio-snd --virtio-snd backend=aaudio"
 EXTRA_AFF=""
@@ -1011,6 +1069,7 @@ DRM2KGSL_PWR_CONSTRAINT_MIN_RATE="\${DRM2KGSL_PWR_MIN_RATE}" \
     --pre-alloc drm-host-mb=8 \
     --kms-display card=/dev/dri/card0,screen=gpu-0,takeover=external,planes="\${PLANES}" \
     --virtio-mmio-input \${EXTRA_INPUT} \
+    \${EXTRA_NET} \
     \${EXTRA_AUDIO} \
     --dump-device-tree-blob "\${STAGE}/logs/guest-fdt.dtb" \
     --serial type=file,path="\${STAGE}/logs/console.log",hardware=serial,num=1,console=true \

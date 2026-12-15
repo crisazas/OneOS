@@ -178,6 +178,8 @@ stage_kernel() {
     ensure_oneios_tool
     (
         cd "${WORK}"
+        # Reset Droid-VM-UniXNU so OneiOS stage_sources patches apply cleanly on repeat builds
+        [ -d "${WORK}/external/Droid-VM-UniXNU/.git" ] && git -C "${WORK}/external/Droid-VM-UniXNU" checkout -- .
         # Prepare toolchain first so /usr/bin shims exist inside the container
         bash kernel/linux/setup-toolchain.sh
         bash kernel/linux/unixnu-layout.sh
