@@ -104,11 +104,11 @@ done
 
 case "${THERMAL}" in
     auto)
-        NCTX_PWR_CONSTRAINT=0
-        NCTX_PWR_ENTER=350
+        NCTX_PWR_CONSTRAINT=max
+        NCTX_PWR_ENTER=200
         NCTX_PWR_HOLD_MS=150
-        DRM2KGSL_PWR_MIN_RATE=100
-        DRM2KGSL_UCLAMP_MIN=0
+        DRM2KGSL_PWR_MIN_RATE=80
+        DRM2KGSL_UCLAMP_MIN=128
         CPU_L0_P0=3532800; CPU_L0_P6=4473600; GPU_L0_MHZ=1200
         CPU_L1_P0=2918400; CPU_L1_P6=3513600; GPU_L1_MHZ=832
         CPU_L2_P0=2400000; CPU_L2_P6=2841600; GPU_L2_MHZ=607
@@ -144,14 +144,16 @@ esac
 
 case "${VCPUS}" in
     8)
-        CPU_CAP="0=512,1=512,2=512,3=512,4=512,5=512,6=1024,7=1024"
-        CPU_CLUSTERS="--cpu-cluster 0,1,2,3,4,5 --cpu-cluster 6,7"
-        [ "${CPU_AFFINITY}" = "auto" ] && CPU_AFFINITY="0=0:1=1:2=2:3=3:4=4:5=5:6=6:7=7"
+        # SM8750 has 8 Oryon cores (no little cores): lend 2x 3.53 GHz (cpu4,5) as E-cluster
+        # and give XNU 6 full P-cores with the 2x 4.47 GHz Prime cores (cpu6,7) FIRST in P-cluster.
+        CPU_CAP="0=512,1=512,2=1024,3=1024,4=1024,5=1024,6=1024,7=1024"
+        CPU_CLUSTERS="--cpu-cluster 0,1 --cpu-cluster 2,3,4,5,6,7"
+        [ "${CPU_AFFINITY}" = "auto" ] && CPU_AFFINITY="0=4:1=5:2=6:3=7:4=0:5=1:6=2:7=3"
         ;;
     6)
-        CPU_CAP="0=512,1=512,2=512,3=512,4=1024,5=1024"
-        CPU_CLUSTERS="--cpu-cluster 0,1,2,3 --cpu-cluster 4,5"
-        [ "${CPU_AFFINITY}" = "auto" ] && CPU_AFFINITY="0=2:1=3:2=4:3=5:4=6:5=7"
+        CPU_CAP="0=512,1=512,2=1024,3=1024,4=1024,5=1024"
+        CPU_CLUSTERS="--cpu-cluster 0,1 --cpu-cluster 2,3,4,5"
+        [ "${CPU_AFFINITY}" = "auto" ] && CPU_AFFINITY="0=4:1=5:2=6:3=7:4=2:5=3"
         ;;
     4)
         CPU_CAP="0=512,1=512,2=1024,3=1024"

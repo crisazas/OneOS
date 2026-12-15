@@ -263,7 +263,7 @@ stage_adt_tc() {
         --adt "${EFI}/kernel.kc.adt"
         --artwork-subtype 2556
         --display-scale 3
-        --corner-radius 39
+        --corner-radius 55
         --tc-out "${EFI}/kernel.kc.trustcache"
         --base-tc "${EFI}/static.raw.tc" "${EFI}/system.raw.tc" "${EFI}/app.raw.tc"
     )

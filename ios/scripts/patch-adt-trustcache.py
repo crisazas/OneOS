@@ -65,6 +65,7 @@ def patch_adt(
     artwork_subtype: int | None = None,
     display_scale: int | None = None,
     corner_radius: int | None = None,
+    ssd_io_throttle: bool = True,
 ) -> None:
     raw = adt_path.read_bytes()
     root, end = parse_adt(raw)
@@ -116,6 +117,32 @@ def patch_adt(
             else:
                 product["props"].append(["display-corner-radius", 8, val])
             changes.append(f"/product/display-corner-radius={corner_radius}pt")
+
+    if ssd_io_throttle:
+        defaults = next((c for c in root["children"] if node_name(c) == "defaults"), None)
+        if defaults is not None:
+            # Match iPhone18,2 NAND SSD I/O throttle table (5/15/20 ms, window 100 ms) so
+            # XNU does not apply its rotating-HDD 85/200 ms stalls to virtio-mmio-block disks.
+            ssd_props = [
+                ("kern.io_throttle_period_tier1", 5),
+                ("kern.io_throttle_period_tier2", 15),
+                ("kern.io_throttle_period_tier3", 20),
+                ("kern.io_throttle_window_tier3", 100),
+            ]
+            added_ssd = []
+            for key, num in ssd_props:
+                val = struct.pack("<I", num)
+                existing = next((p for p in defaults["props"] if p[0] == key), None)
+                if existing is not None:
+                    if existing[2] != val:
+                        existing[1] = 4
+                        existing[2] = val
+                        added_ssd.append(f"{key}={num}")
+                else:
+                    defaults["props"].append([key, 4, val])
+                    added_ssd.append(f"{key}={num}")
+            if added_ssd:
+                changes.append(f"/defaults({','.join(added_ssd)})")
 
     if not changes:
         print(f"adt: {adt_path}: already up to date")

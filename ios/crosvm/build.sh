@@ -468,6 +468,14 @@ EOF
     fi
 
     # 2f. Build static libvirglrenderer.a (Droid-VM/virglrenderer wip/winvpu: drm2kgsl Adreno 830 + Venus)
+    for p in "${SCRIPT_DIR}/patches"/virglrenderer-*.patch; do
+        [ -f "${p}" ] || continue
+        if ! patch -d "${VIRGL_SRC}" -sfRp1 --dry-run < "${p}" >/dev/null 2>&1; then
+            echo "==> Applying $(basename "${p}")"
+            patch -d "${VIRGL_SRC}" -tNp1 < "${p}"
+            rm -f "${DEPS_DIR}/lib/libvirglrenderer.a"
+        fi
+    done
     if [ ! -f "${DEPS_DIR}/lib/libvirglrenderer.a" ]; then
         echo "==> Building pinned Droid-VM/virglrenderer (${VIRGLRENDERER_COMMIT:0:12}) for ${TARGET_TRIPLE}${ANDROID_API}..."
         VIRGL_BUILD="${DEPS_DIR}/virgl-build"
