@@ -382,6 +382,24 @@ restore_oneui() {
                 setprop ctl.start "\$s" 2>/dev/null || true
             done
             rm -f "\${STAGE}/stopped_hals.state" "\${STAGE}/stopped_svcs.state"
+            # Restart health HAL (vendor.health-samsung) cleanly BEFORE ksud soft-reboot:
+            # ksud soft-reboot only restarts class main, leaving vendor.health-samsung holding a
+            # stale binder state that deadlocks BatteryService.onStart->getExtension() for 66s.
+            HEALTH_SVCS="\$(getprop | sed -n 's/^\[init\.svc\.\([^]]*health[^]]*\)\]: \[.*\]\$/\1/p' || true)"
+            for hs in \${HEALTH_SVCS}; do
+                setprop ctl.stop "\$hs" 2>/dev/null || true
+            done
+            sleep 0.5
+            for hs in \${HEALTH_SVCS}; do
+                setprop ctl.start "\$hs" 2>/dev/null || true
+            done
+            hw=0
+            while [ "\$hw" -lt 20 ]; do
+                case "\$(service check android.hardware.health.IHealth/default 2>/dev/null || true)" in
+                    *": found"*) break ;;
+                esac
+                hw=\$((hw + 1)); sleep 0.25
+            done
             if [ -n "\${ORIG_SOFTDOG}" ]; then
                 setprop persist.vendor.softdog "\${ORIG_SOFTDOG}" 2>/dev/null || true
             else
