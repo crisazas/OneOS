@@ -106,17 +106,20 @@ case "${THERMAL}" in
     auto)
         # 0005+0006 clock hold (95 ms = 11+ frames @120Hz, expires before 2-9 Hz cursor blinks)
         # + 0014 burst-gated vCPU uclamp follow active animations and drop to 0 at idle.
-        # Keep NCTX_PWR_CONSTRAINT=0 so kgsl_pwr_on_submit does not thrash PWR_CONSTRAINT on client contexts.
+        # Keep NCTX_PWR_CONSTRAINT=0 and DRM2KGSL_PWR_MIN_RATE=60 (BURST=2 covers gesture start,
+        # sustained >=60 fps animations stay boosted, sparse frames/text stay on governor).
+        # Sustainable SM8750 sweet-spot clocks: 832 MHz Adreno 830 renders iOS UI in ~1.8 ms
+        # while cutting peak SoC power ~45% vs 4.47 GHz / 1200 MHz (use --thermal max for peak).
         NCTX_PWR_CONSTRAINT=0
         NCTX_PWR_ENTER=200
         NCTX_PWR_HOLD_MS=95
-        DRM2KGSL_PWR_MIN_RATE=0
+        DRM2KGSL_PWR_MIN_RATE=60
         DRM2KGSL_UCLAMP_MIN=768
-        CPU_L0_P0=3532800; CPU_L0_P6=4473600; GPU_L0_MHZ=1200
-        CPU_L1_P0=2918400; CPU_L1_P6=3513600; GPU_L1_MHZ=832
-        CPU_L2_P0=2400000; CPU_L2_P6=2841600; GPU_L2_MHZ=690
-        CPU_L3_P0=1785600; CPU_L3_P6=2246400; GPU_L3_MHZ=525
-        BATT_L1_MC=44500; BATT_L2_MC=47000; BATT_L3_MC=48500; BATT_SHUTDOWN_MC=50000
+        CPU_L0_P0=2918400; CPU_L0_P6=3840000; GPU_L0_MHZ=832
+        CPU_L1_P0=2400000; CPU_L1_P6=3283200; GPU_L1_MHZ=660
+        CPU_L2_P0=1996800; CPU_L2_P6=2649600; GPU_L2_MHZ=525
+        CPU_L3_P0=1555200; CPU_L3_P6=2246400; GPU_L3_MHZ=389
+        BATT_L1_MC=40500; BATT_L2_MC=43000; BATT_L3_MC=45500; BATT_SHUTDOWN_MC=48500
         ;;
     cool)
         NCTX_PWR_CONSTRAINT=0

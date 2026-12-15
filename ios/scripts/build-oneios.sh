@@ -138,6 +138,14 @@ stage_fetch() {
         patch -d "${WORK}" -tNp1 < "${p}"
     done
     (cd "${WORK}" && bash kernel/fetch.sh)
+    if [ -d "${WORK}/external/UniXNU-droidvm/.git" ]; then
+        git -C "${WORK}/external/UniXNU-droidvm" checkout -- .
+        for p in "${REPO}/ios/patches/unixnu-droidvm"/*.patch; do
+            [ -f "${p}" ] || continue
+            echo "    applying unixnu-droidvm/$(basename "${p}")"
+            patch -d "${WORK}/external/UniXNU-droidvm" -tNp1 < "${p}"
+        done
+    fi
     ensure_oneios_tool
 
     echo "==> [1/8 fetch] Fetching pinned iOS SDK headers (${IOS_SDK_COMMIT:0:12})..."
@@ -180,6 +188,15 @@ stage_kernel() {
         cd "${WORK}"
         # Reset Droid-VM-UniXNU so OneiOS stage_sources patches apply cleanly on repeat builds
         [ -d "${WORK}/external/Droid-VM-UniXNU/.git" ] && git -C "${WORK}/external/Droid-VM-UniXNU" checkout -- .
+        if [ -d "${WORK}/external/UniXNU-droidvm/.git" ]; then
+            for p in "${REPO}/ios/patches/unixnu-droidvm"/*.patch; do
+                [ -f "${p}" ] || continue
+                if ! patch -d "${WORK}/external/UniXNU-droidvm" -sfRp1 --dry-run < "${p}" >/dev/null 2>&1; then
+                    echo "    applying unixnu-droidvm/$(basename "${p}")"
+                    patch -d "${WORK}/external/UniXNU-droidvm" -tNp1 < "${p}"
+                fi
+            done
+        fi
         # Prepare toolchain first so /usr/bin shims exist inside the container
         bash kernel/linux/setup-toolchain.sh
         bash kernel/linux/unixnu-layout.sh
