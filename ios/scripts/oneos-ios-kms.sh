@@ -19,7 +19,7 @@ MODE="${ONEOS_IOS_SWITCH_MODE:-full}"   # fast | freeze | full
 MEM_MIB="${MEM_MIB:-0}"                 # 0 = auto-fit up to MAX_MEM_MIB
 MAX_MEM_MIB="${MAX_MEM_MIB:-9216}"      # up to 9.0 GiB ceiling
 PARCEL_MB="${PARCEL_MB:-512}"           # 512 MiB Gunyah SHIM parcels (2x SG-entry budget vs 1024)
-COALESCE_MB="${COALESCE_MB:-192}"       # extra MiB above 2 MiB pool via 512 MiB coalesced parcels (default: 192; 0 = 100% 2 MiB)
+COALESCE_MB="${COALESCE_MB:-320}"       # extra MiB above 2 MiB pool via 512 MiB coalesced parcels (default: 320; 0 = 100% 2 MiB)
 VCPUS="${VCPUS:-8}"                     # 8 (6E+2P full SM8750) | 6 (4E+2P) | 4 (2E+2P)
 CPU_AFFINITY="${CPU_AFFINITY:-auto}"
 THERMAL="${THERMAL:-auto}"              # auto (100% + virt-cpufreq CLPC) | cool | max
@@ -43,7 +43,7 @@ Options:
   --mem MiB                 Explicit guest RAM in MiB (default: auto up to MAX_MEM_MIB)
   --max-mem MiB             Auto-fit RAM ceiling in MiB (default: 8704 = 8.5 GiB)
   --parcel-mb MiB           Gunyah SHIM parcel size in MiB (default: 512)
-  --coalesce-mb MiB         Extra MiB above 2 MiB pool via coalesced parcels (default: 0 = 100% 2 MiB)
+  --coalesce-mb MiB         Extra MiB above 2 MiB pool via coalesced parcels (default: 320; 0 = 100% 2 MiB)
   --cpus 4|6|8              vCPU count (default: 8 = 6x Oryon Perf + 2x Oryon Prime)
   --thermal auto|cool|max   CPU/GPU profile (default: auto = 100% clocks + XNU CLPC virt-cpufreq)
   --planes single|split     SDE KMS plane mode (default: single for 1080x2340)
@@ -300,20 +300,32 @@ restore_oneui() {
             w=\$((w + 1)); sleep 0.25
         done
         echo 1 > "\${HP_P}/moveable_to_cma_gfp_cma_hook" 2>/dev/null || true
-        # Restore safe One UI non-CMA headroom (256 MiB CMA/bypass floor keeps ~512 MiB more in pool_cma vs 512)
-        RESTORE_ACQ="\${ORIG_ACQ_FLOOR:-384}"
-        [ "\${RESTORE_ACQ}" -lt 384 ] 2>/dev/null && RESTORE_ACQ=384
-        RESTORE_CMA="\${ORIG_CMA_FLOOR:-256}"
-        [ "\${RESTORE_CMA}" -lt 256 ] 2>/dev/null && RESTORE_CMA=256
-        RESTORE_BYP="\${ORIG_BYPASS_FLOOR:-256}"
-        [ "\${RESTORE_BYP}" -lt 256 ] 2>/dev/null && RESTORE_BYP=256
+        # Restore generous One UI non-CMA headroom so GFP_KERNEL (Unmovable) NEVER hits OOM!
+        # Locking >4 GiB in MIGRATE_CMA starves One UI's kernel/system_server of Unmovable pages
+        # (causing OOM storms, system_server crash + 2-min reboot, and 52 C thermals).
+        # Keeping pool_want_with_cma=2048 (512 pool_avail + 1536 pool_cma = 4 GiB) + 1536 MiB floor
+        # preserves 4 GiB for fast re-entry while leaving ~6.5 GiB non-CMA RAM for One UI.
+        RESTORE_ACQ="\${ORIG_ACQ_FLOOR:-512}"
+        [ "\${RESTORE_ACQ}" -lt 512 ] 2>/dev/null && RESTORE_ACQ=512
+        RESTORE_CMA="\${ORIG_CMA_FLOOR:-1536}"
+        [ "\${RESTORE_CMA}" -lt 1536 ] 2>/dev/null && RESTORE_CMA=1536
+        RESTORE_BYP="\${ORIG_BYPASS_FLOOR:-1024}"
+        [ "\${RESTORE_BYP}" -lt 1024 ] 2>/dev/null && RESTORE_BYP=1024
+        ONEUI_CMA_CAP=2048
+        [ "\${PMAX}" -lt "\${ONEUI_CMA_CAP}" ] 2>/dev/null && ONEUI_CMA_CAP="\${PMAX}"
         echo "\${RESTORE_ACQ}" > "\${HP_P}/acquire_mem_floor_mb" 2>/dev/null || true
         echo "\${RESTORE_CMA}" > "\${HP_P}/cma_reservoir_floor_mb" 2>/dev/null || true
         echo "\${RESTORE_BYP}" > "\${HP_P}/cma_bypass_floor_mb" 2>/dev/null || true
-        echo "\${PMAX}" > "\${HP_P}/pool_want_with_cma" 2>/dev/null || true
+        echo "\${ONEUI_CMA_CAP}" > "\${HP_P}/pool_want_with_cma" 2>/dev/null || true
         echo 512 > "\${HP_P}/pool_want" 2>/dev/null || true
         echo 1 > "\${HP_P}/reconcile" 2>/dev/null || true
-        sleep 0.5
+        rw=0
+        while [ "\$rw" -lt 24 ]; do
+            case "\$(cat "\${HP_P}/refill_stat" 2>/dev/null || true)" in
+                *acquire_active=0*) break ;;
+            esac
+            rw=\$((rw + 1)); sleep 0.25
+        done
         echo "    Preserved hugepages in CMA reservoir for One UI: avail=\$(cat "\${HP_P}/pool_avail" 2>/dev/null) pool_cma=\$(cat "\${HP_P}/pool_cma" 2>/dev/null) with_cma=\$(cat "\${HP_P}/pool_want_with_cma" 2>/dev/null) want=\$(cat "\${HP_P}/pool_want" 2>/dev/null)"
     fi
 
@@ -689,13 +701,13 @@ HP_DIR=/data/adb/modules/gh-hugepage-reserve
 HP_PARAM=/sys/module/gh_hugepage_reserve/parameters
 TARGET_PAGES=\$(( (MAX_MEM_MIB + 128) / 2 ))
 if [ ! -d "\${HP_PARAM}" ]; then
-    echo "==> Configuring & loading gh_hugepage_reserve with One UI stopped (system_reserve_mb=768, CMA ceiling=4960)..."
+    echo "==> Configuring & loading gh_hugepage_reserve with One UI stopped (system_reserve_mb=768, One UI CMA cap=2048)..."
     if [ -d "\${HP_DIR}" ]; then
         [ -f "\${HP_DIR}/settings.prop.bak" ] || cp "\${HP_DIR}/settings.prop" "\${HP_DIR}/settings.prop.bak" 2>/dev/null || true
         cat > "\${HP_DIR}/settings.prop" <<'HPROP'
 pool_want=512
-pool_want_with_cma=4960
-cma_reservoir_floor_mb=256
+pool_want_with_cma=2048
+cma_reservoir_floor_mb=1536
 cma_movable_lever=hook
 system_reserve_mb=768
 boot_acquire=3
