@@ -29,18 +29,6 @@ Unlike userspace `xnuhost`, XNU executes directly in **hardware EL1** and iOS ap
 
 ---
 
-## Upstream PRs
-
-Patches submitted upstream for `SM-S931B` / Gunyah compatibility:
-
-- [`UniXNU/UniXNU#376`](https://github.com/UniXNU/UniXNU/pull/376) ([`Droid-VM/UniXNU#1`](https://github.com/Droid-VM/UniXNU/pull/1)) — 4 KiB bootstrap page-table pool (`BOOTSTRAP_TABLE_SIZE=34`) for >7 GiB RAM.
-- [`Droid-VM/crosvm#29`](https://github.com/Droid-VM/crosvm/pull/29) — Prepare `boot` / `SharedFramebuffer` / `Drm2KgslPool` before `SharedGuestRam` and cap 2 MiB collapse to `gh_hugepage_reserve` `pool_avail`.
-- [`Droid-VM/crosvm#28`](https://github.com/Droid-VM/crosvm/pull/28) — Samsung `cmdHS` KMS mode names and `SYS_PIDFD_OPEN=434` on Android NDK.
-- [`Droid-VM/gunyah_host_mod#1`](https://github.com/Droid-VM/gunyah_host_mod/pull/1) — Runtime kCFI check (`ukv_same_cfi()`) in `udmabuf msm_prime`.
-- [`akshaynexus/OneiOS#293`](https://github.com/akshaynexus/OneiOS/pull/293) — `SM-S931B` hardware notes and `/dev/gunyah` test report.
-
----
-
 ## Quick Launch (Galaxy S25 with Root)
 
 ```bash
