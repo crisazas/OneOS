@@ -1,17 +1,16 @@
 From: OneOS <oneos@local>
-Subject: [PATCH 0014] drm2kgsl: tie vCPU uclamp.min boost to active clock hold window
+Subject: [PATCH 0014] drm2kgsl: burst-gated vCPU uclamp.min tied to clock hold window
 
 With patch 0005 (DRM2KGSL_PWR_CONSTRAINT_MIN_RATE=0), kgsl_constraint_now()
 always returns true so kgsl_vcpu_animating(+1) fired once at boot and never
-dropped back to 0 when the screen went idle. That forced lowering
-DRM2KGSL_VCPU_UCLAMP_MIN to 128 (12.5%), leaving SM8750 Oryon Prime cores at
-idle clocks (~1.0 GHz) during short SpringBoard/UIKit layout bursts while still
-burning idle power.
+dropped back to 0 when the screen went idle. Conversely, boosting vCPU uclamp
+on every isolated 1-9 Hz frame (cursor blinks, clock ticks) kept CPU clocks
+elevated while idle.
 
-Drive kgsl_vcpu_animating(+1/-1) from oneios_hold_thread() transitions instead
-whenever the 0005/0006 clock hold is active: vCPU uclamp.min snaps immediately
-to the configured animation floor (e.g. 768) on the first frame of any gesture
-or app launch and drops cleanly back to 0 once the 250 ms hold tail expires.
+Drive kgsl_vcpu_animating(+1/-1) from oneios_hold_thread() only when an actual
+animation burst (>= 2 render server frames within 60 ms, i.e. >= 16.6 fps, or
+active client GPU work following the render server) is running, and drop back
+to 0 as soon as the hold tail (e.g. 95 ms) expires.
 
 --- a/src/drm/drm2kgsl/drm2kgsl_renderer.c
 +++ b/src/drm/drm2kgsl/drm2kgsl_renderer.c
@@ -23,15 +22,30 @@ or app launch and drops cleanly back to 0 once the 250 ms hold tail expires.
     bool constraint_rate;   /* ONEIOS: the rate rule's own last answer, which its hysteresis follows (not a burst's) */
  
     /* Whether the guest asked for its fault count (MSM_PARAM_FAULTS): then this context's GPU resets count in the shmem's
-@@ -2114,15 +2115,26 @@
+@@ -2021,10 +2022,12 @@
+  * it, so the next frame starts at the top clock. After the hold KGSL drops the constraint as before and the governor
+  * decides. KGSL's thermal limit (thermal_pwrlevel) still caps the level the constraint asks for. */
+ #define ONEIOS_HOLD_PERIOD_NS 40000000ull
++#define ONEIOS_VCPU_BURST_GAP_NS 60000000ull /* >= 16.6 fps (real animation, not 1-9 Hz cursor blink) */
+ static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t wake;
+    bool started, failed, holding;
++   bool want_vcpu_boost, vcpu_boosted;
+    uint64_t until;          /* CLOCK_MONOTONIC ns */
+    int fd;
+    uint32_t drawctxt;
+@@ -2114,15 +2117,30 @@
     (void)arg;
     pthread_mutex_lock(&g_hold.lock);
     for (;;) {
 -      while (oneios_now_ns() >= g_hold.until) {
 +      if (oneios_now_ns() >= g_hold.until) {
-+         const bool was_holding = g_hold.holding;
++         const bool drop_vcpu = g_hold.vcpu_boosted;
           g_hold.holding = false;
-+         if (was_holding) {
++         g_hold.want_vcpu_boost = false;
++         g_hold.vcpu_boosted = false;
++         if (drop_vcpu) {
 +            pthread_mutex_unlock(&g_hold.lock);
 +            kgsl_vcpu_animating(-1);
 +            pthread_mutex_lock(&g_hold.lock);
@@ -40,19 +54,20 @@ or app launch and drops cleanly back to 0 once the 250 ms hold tail expires.
           pthread_cond_wait(&g_hold.wake, &g_hold.lock);
 +         continue;
        }
--      if (!g_hold.holding) {
-+      const bool start_hold = !g_hold.holding;
-+      if (start_hold) {
+       if (!g_hold.holding) {
           g_hold.holding = true;
           g_hold.holds++;
        }
++      const bool start_vcpu = g_hold.want_vcpu_boost && !g_hold.vcpu_boosted;
++      if (start_vcpu)
++         g_hold.vcpu_boosted = true;
        pthread_mutex_unlock(&g_hold.lock);
-+      if (start_hold)
++      if (start_vcpu)
 +         kgsl_vcpu_animating(1);
        const bool ok = oneios_hold_keepalive();
        struct timespec gap = { 0, (long)ONEIOS_HOLD_PERIOD_NS };
        nanosleep(&gap, NULL);
-@@ -2136,11 +2148,12 @@
+@@ -2136,11 +2154,12 @@
  }
  
  /* A submission of the render server's queue: the hold runs until DRM2KGSL_PWR_HOLD_MS after it. */
@@ -66,9 +81,17 @@ or app launch and drops cleanly back to 0 once the 250 ms hold tail expires.
     pthread_mutex_lock(&g_hold.lock);
     if (!read) {
        kgsl_parse_u64_env("DRM2KGSL_PWR_HOLD_MS", &hold_ms);
-@@ -2163,9 +2176,11 @@
-          g_hold.last_render = oneios_now_ns();
-          g_hold.until = g_hold.last_render + hold_ms * 1000000ull;
+@@ -2160,12 +2179,17 @@
+          }
+       }
+       if (!g_hold.failed) {
+-         g_hold.last_render = oneios_now_ns();
+-         g_hold.until = g_hold.last_render + hold_ms * 1000000ull;
++         const uint64_t now = oneios_now_ns();
++         if (g_hold.last_render && now - g_hold.last_render <= ONEIOS_VCPU_BURST_GAP_NS)
++            g_hold.want_vcpu_boost = true;
++         g_hold.last_render = now;
++         g_hold.until = now + hold_ms * 1000000ull;
           pthread_cond_signal(&g_hold.wake);
 +         active = true;
        }
@@ -78,7 +101,15 @@ or app launch and drops cleanly back to 0 once the 250 ms hold tail expires.
  }
  
  /* ONEIOS (0006): a submission of any other context. An app's own Metal work (Settings opening: its first frames, its
-@@ -2208,11 +2223,14 @@
+@@ -2188,6 +2212,7 @@
+    const uint64_t now = oneios_now_ns();
+    if (g_hold.started && !g_hold.failed && hold_ms && g_hold.last_render && now - g_hold.last_render < follow_ms * 1000000ull &&
+        now + hold_ms * 1000000ull > g_hold.until) {
++      g_hold.want_vcpu_boost = true;
+       g_hold.until = now + hold_ms * 1000000ull;
+       pthread_cond_signal(&g_hold.wake);
+    }
+@@ -2208,11 +2233,14 @@
  static void
  kgsl_constraint_update(struct kgsl_context *kctx, uint32_t drawctxt_id)
  {
@@ -95,7 +126,7 @@ or app launch and drops cleanly back to 0 once the 250 ms hold tail expires.
     }
  }
  
-@@ -3614,7 +3632,7 @@
+@@ -3614,7 +3642,7 @@
     _mesa_hash_table_destroy(kctx->sq_to_timestamp_table,
                              kgsl_queue_timestamp_map_delete);
  

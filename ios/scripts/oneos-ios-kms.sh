@@ -104,11 +104,12 @@ done
 
 case "${THERMAL}" in
     auto)
-        # 0005+0006 clock hold + 0014 dynamic vCPU uclamp follow active frames and drop to 0 at idle.
+        # 0005+0006 clock hold (95 ms = 11+ frames @120Hz, expires before 2-9 Hz cursor blinks)
+        # + 0014 burst-gated vCPU uclamp follow active animations and drop to 0 at idle.
         # Keep NCTX_PWR_CONSTRAINT=0 so kgsl_pwr_on_submit does not thrash PWR_CONSTRAINT on client contexts.
         NCTX_PWR_CONSTRAINT=0
         NCTX_PWR_ENTER=200
-        NCTX_PWR_HOLD_MS=250
+        NCTX_PWR_HOLD_MS=95
         DRM2KGSL_PWR_MIN_RATE=0
         DRM2KGSL_UCLAMP_MIN=768
         CPU_L0_P0=3532800; CPU_L0_P6=4473600; GPU_L0_MHZ=1200
@@ -120,7 +121,7 @@ case "${THERMAL}" in
     cool)
         NCTX_PWR_CONSTRAINT=0
         NCTX_PWR_ENTER=350
-        NCTX_PWR_HOLD_MS=150
+        NCTX_PWR_HOLD_MS=95
         DRM2KGSL_PWR_MIN_RATE=150
         DRM2KGSL_UCLAMP_MIN=256
         CPU_L0_P0=2745600; CPU_L0_P6=3283200; GPU_L0_MHZ=832
@@ -132,7 +133,7 @@ case "${THERMAL}" in
     max)
         NCTX_PWR_CONSTRAINT=0
         NCTX_PWR_ENTER=130
-        NCTX_PWR_HOLD_MS=300
+        NCTX_PWR_HOLD_MS=150
         DRM2KGSL_PWR_MIN_RATE=0
         DRM2KGSL_UCLAMP_MIN=1024
         CPU_L0_P0=3532800; CPU_L0_P6=4473600; GPU_L0_MHZ=1200

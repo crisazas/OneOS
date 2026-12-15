@@ -263,7 +263,7 @@ stage_adt_tc() {
         --adt "${EFI}/kernel.kc.adt"
         --artwork-subtype 2556
         --display-scale 3
-        --corner-radius 39
+        --corner-radius 28
         --memory-class 8
         --product-id 4f2b231e0de7fd321395ca8a6a1d67fd435ab76f
         --product-name "iPhone 15 Pro"
