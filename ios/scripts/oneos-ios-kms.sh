@@ -453,6 +453,9 @@ restore_oneui() {
             [ "\${GPU_HW_MAX_MHZ}" -gt 0 ] 2>/dev/null && echo "\${GPU_HW_MAX_MHZ}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
             echo "\${ORIG_P0_MAX}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
             echo "\${ORIG_P6_MAX}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+            # Reset dev.bootcomplete=0 before soft-reboot so when One UI finishes starting and sets
+            # dev.bootcomplete=1, init fires bootchecker.rc's dev.platform_bootcomplete=1 cleanly.
+            setprop dev.bootcomplete 0 2>/dev/null || true
             # Arm tmpfs guard (/tmp survives ksud soft-reboot, auto-cleared on cold reboot)
             # so both service.sh and boot-completed.sh stay in One UI regardless of boot duration.
             touch /tmp/oneos-skip-autoboot.once "\${STAGE}/return-to-oneui.once"
@@ -509,6 +512,7 @@ restore_oneui() {
             hw=\$((hw + 1)); sleep 0.25
         done
         sleep 0.5
+        setprop dev.bootcomplete 0 2>/dev/null || true
         timeout 10 vdc volume abort_fuse >/dev/null 2>&1 || true
         [ "\${ORIG_ZYGOTE_NEXT}" = "running" ] && setprop ctl.restart zygote_next 2>/dev/null || true
         setprop ctl.restart netd 2>/dev/null || true
@@ -598,20 +602,26 @@ for d in /sys/class/input/event*; do
 done
 echo "==> Touch evdev: \${TOUCH_DEV:-none}"
 
-echo "==> Stopping SurfaceFlinger + \${COMPOSER_SVC:-none} for zero-copy SDE KMS..."
-setprop ctl.stop surfaceflinger
-n=0
-while [ "\$n" -lt 30 ] && [ "\$(getprop init.svc.surfaceflinger)" != "stopped" ]; do
-    kill -9 \$(pidof surfaceflinger 2>/dev/null || true) 2>/dev/null || true
-    n=\$((n + 1)); sleep 0.1
-done
-if [ -n "\${COMPOSER_SVC}" ]; then
-    setprop ctl.stop "\${COMPOSER_SVC}"
+stop_display_services() {
+    echo "==> Stopping SurfaceFlinger + \${COMPOSER_SVC:-none} for zero-copy SDE KMS..."
+    setprop ctl.stop surfaceflinger 2>/dev/null || true
     n=0
-    while [ "\$n" -lt 30 ] && [ "\$(getprop init.svc.\${COMPOSER_SVC})" != "stopped" ]; do
+    while [ "\$n" -lt 30 ] && [ "\$(getprop init.svc.surfaceflinger)" != "stopped" ]; do
+        # Wait 1.5s for clean ctl.stop before SIGKILL fallback so init never sees a crash
+        # and never fires surfaceflinger.rc's "onrestart restart zygote".
+        if [ "\$n" -ge 15 ]; then
+            kill -9 \$(pidof surfaceflinger 2>/dev/null || true) 2>/dev/null || true
+        fi
         n=\$((n + 1)); sleep 0.1
     done
-fi
+    if [ -n "\${COMPOSER_SVC}" ]; then
+        setprop ctl.stop "\${COMPOSER_SVC}" 2>/dev/null || true
+        n=0
+        while [ "\$n" -lt 30 ] && [ "\$(getprop init.svc.\${COMPOSER_SVC})" != "stopped" ]; do
+            n=\$((n + 1)); sleep 0.1
+        done
+    fi
+}
 
 if [ "\${SWITCH_MODE}" = "full" ]; then
     echo "==> [full] Shutting down One UI framework completely (zygote + system_server + apps + optional services)..."
@@ -641,10 +651,19 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
         ')"
     fi
 
+    # Stop zygote cleanly FIRST (before SurfaceFlinger) so init transitions zygote -> stopped
+    # instead of restarting. Otherwise surfaceflinger.rc ("onrestart restart zygote") triggers
+    # bootchecker.rc ("on property:init.svc.zygote=restarting -> restart bootchecker"), which
+    # triggers a sysrq kernel panic after ~9.5 min when boot_completed never arrives.
     ZYGOTE_STOPPED=1
     setprop ctl.stop zygote 2>/dev/null || true
     [ -n "\${ORIG_ZYGOTE_SEC}" ] && setprop ctl.stop zygote_secondary 2>/dev/null || true
-    sleep 0.5
+    n=0
+    while [ "\$n" -lt 30 ] && [ "\$(getprop init.svc.zygote)" != "stopped" ]; do
+        n=\$((n + 1)); sleep 0.1
+    done
+    stop_display_services
+
     for proc in bootanimation app_process64 zygote64 zygote_secondary webview_zygote system_server; do
         kill -9 \$(pidof "\$proc" 2>/dev/null || true) 2>/dev/null || true
     done
@@ -656,6 +675,16 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
         \$2 ~ /^u[0-9]+_/ { printf "%s ", \$1 }
     ')"
     [ -n "\${KILL_PIDS}" ] && kill -9 \${KILL_PIDS} 2>/dev/null || true
+
+    # Belt-and-suspenders: stop Samsung bootchecker/bugreportm (e.g. if lingering after a prior
+    # soft-reboot) and release any stale zygote_kwl wakelock so bootchecker can never trigger
+    # /proc/sysrq-trigger during a long iOS session.
+    for bc in bootchecker bootchecker-bootc bugreportm; do
+        setprop ctl.stop "\$bc" 2>/dev/null || true
+    done
+    kill -9 \$(pidof bootchecker 2>/dev/null || true) 2>/dev/null || true
+    setprop dev.platform_bootcomplete 1 2>/dev/null || true
+    echo "zygote_kwl" > /sys/power/wake_unlock 2>/dev/null || true
 
     # Disarm Samsung software watchdog immediately (same mechanism as OneOS switcher)
     SOFTDOG_V=0
@@ -755,7 +784,7 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
             [ -c /dev/softdog ] && printf V > /dev/softdog 2>/dev/null || true
             n=\$((n + 1))
             if [ \$((n % 2)) -eq 0 ]; then
-                for s in bootanim dumpstate dumpstatez bugreport bugreportd; do
+                for s in bootanim bootchecker bootchecker-bootc dumpstate dumpstatez bugreport bugreportd bugreportm; do
                     [ "\$(getprop init.svc.\$s)" = "running" ] && setprop ctl.stop "\$s" 2>/dev/null
                 done
             fi
@@ -826,6 +855,7 @@ ZSTATE
     done
     echo "    MemAvailable AFTER One UI stop:  \$(grep '^MemAvailable:' /proc/meminfo | tr -s ' ') (\$(grep '^AnonPages:' /proc/meminfo | tr -s ' '))"
 elif [ "\${SWITCH_MODE}" = "freeze" ]; then
+    stop_display_services
     am kill-all 2>/dev/null || true
     FROZEN_PIDS="\$(ps -A -o PID,USER,NAME | awk '
         NR==1 { next }
@@ -834,6 +864,8 @@ elif [ "\${SWITCH_MODE}" = "freeze" ]; then
     ')"
     [ -n "\${FROZEN_PIDS}" ] && kill -STOP \${FROZEN_PIDS} 2>/dev/null || true
     echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+else
+    stop_display_services
 fi
 
 # Load or harvest gh_hugepage_reserve AFTER One UI is down (maximum unfragmented physical RAM!)
