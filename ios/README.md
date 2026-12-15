@@ -21,10 +21,11 @@ Unlike userspace `xnuhost`, XNU executes directly in **hardware EL1** and iOS ap
 | **GPU (3D Metal)** | **Adreno 830 (`160–1200 MHz`)** via `NativeAdrenoMetal.bundle` (`metal2vulkan-rt` v0.2 + Mesa Turnip `libvulkan_freedreno.dylib` + `drm2kgsl`), **`2.5–4.5 ms/frame`**, `0` fence timeouts |
 | **Display** | **120 Hz ProMotion (`1080×2340@120Hz`, `refresh range 120..120 Hz (fixed)`)** direct zero-copy Qualcomm SDE KMS (`CRTC 203`, `PP_DONE` fence, `686/686` `mem_buf` DMA-BUFs via kCFI-checked `udmabuf msm_prime`, `v_gpu` ~2% host CPU) |
 | **Touch** | Direct Samsung `sec_touchscreen` (`/dev/input/event7`) over `virtio-mmio-input` (`0` dropped HID reports) |
-| **Memory** | **6,528 MiB (~6.5 GB)** in 100% pure 2 MiB hugepages (7 × 1 GiB parcels via `DROIDVM_SHIM_PARCEL_MB=1024`, CMA-preserved across One UI returns) |
+| **Memory** | **7,968 MiB (`7.78 GiB` / `8.36 GB`)** verified live on 12 GB S25 (`6,442 MiB` in 2 MiB folios + `1,502 MiB` non-CMA coalesced tail across `16 × 512 MiB` parcels accepted in **`598 ms`**, `GH-FB 10/10 MB pool-served`, `1.25 GiB` `MemAvailable` left on host, `AnonPages = 40 MiB`; up to **`~8.1–8.2 GiB`** when settled after cold boot). Broke the 7.0 GiB 4 KiB XNU bootstrap cap up to **15 GiB** (`BOOTSTRAP_TABLE_SIZE=34`). Works with Samsung **RAM Plus ON or OFF** |
 | **Idle CPU** | **~4–13%** of 800% inside iOS (~0.5–1.6% per core) / **~1.8%** total host CPU |
 | **Stock iOS Apps** | Lock Screen, Home Screen, Settings, Safari, Camera, Photos, Notes, Calculator, Weather, App Store & widgets (`owner-staged-apps=1`) |
-| **Return to One UI** | Hold **Vol+ + Vol− (1.5 s)** → clean `crosvm stop`, preserves 2 MiB blocks in `pool_cma`, restores One UI in place (~1 s, zero reboot) |
+| **Return to One UI** | Hold **Vol+ + Vol− (1.5 s)** → clean `crosvm stop`, caps One UI CMA reservoir (`pool_want=512` → `with_cma=2048`, leaving `~6.5 GiB` non-CMA, 0 OOM), restores original `zram0` & vendor HALs (`vendor.health-samsung`, camera, audio, biometrics), and returns cleanly via **`ksud soft-reboot`** (`~25 s`, keeps DFroot/KernelSU root, all 4 cameras & HALs intact, `/tmp` anti-loop guard) or optional `RETURN_MODE=fast` |
+| **Autonomous Boot** | On-device KernelSU module **`oneos-ios-boot`** — launch iOS 27 directly or via `ksud soft-reboot` from KernelSU ▶ Action with no PC (`Vol−` cancels auto-boot; crash-guard prevents boot loops) |
 
 ---
 
@@ -32,17 +33,24 @@ Unlike userspace `xnuhost`, XNU executes directly in **hardware EL1** and iOS ap
 
 Every fix discovered during this S25 bring-up has been contributed back upstream:
 
-- **[`akshaynexus/OneiOS#293`](https://github.com/akshaynexus/OneiOS/pull/293)** — Live `SM-S931B` (`S931BXXUCDZIF`) hardware facts, first phone-verified `/dev/gunyah` 120 Hz native-EL1 boot report, and S25 SSRM/thermal/CMA findings.
+- **[`UniXNU/UniXNU#376`](https://github.com/UniXNU/UniXNU/pull/376)** (mirrored at [`Droid-VM/UniXNU#1`](https://github.com/Droid-VM/UniXNU/pull/1)) — Raise 4 KiB bootstrap page-table pool (`BOOTSTRAP_TABLE_SIZE`) from `16` (7 GiB cap) to `34` pages (up to **15 GiB** contiguous guest RAM above `0x240000000`).
+- **[`Droid-VM/crosvm#29`](https://github.com/Droid-VM/crosvm/pull/29)** — Prepare `boot`, `SharedFramebuffer`, and `Drm2KgslPool` before `SharedGuestRam` (`100% pool-served` FB) and cap 2 MiB `MADV_HUGEPAGE`/`MADV_COLLAPSE` to `gh_hugepage_reserve` `pool_avail` (eliminating `reclaim_throttle` CMA livelock: `343 s → 178–598 ms`, unlocking up to `1,536 MiB` coalesced tail).
 - **[`Droid-VM/crosvm#28`](https://github.com/Droid-VM/crosvm/pull/28)** — Accept Samsung `...xcmdHS` command-mode DRM names (`1080x2340x120xcmdHS`) in `--kms-display` and define `SYS_PIDFD_OPEN=434` on Android NDK.
 - **[`Droid-VM/gunyah_host_mod#1`](https://github.com/Droid-VM/gunyah_host_mod/pull/1)** — Runtime ARM64 kCFI prologue hash guard (`ukv_same_cfi()`) for Qualcomm `mem_buf_*` symbols in `udmabuf msm_prime`.
+- **[`akshaynexus/OneiOS#293`](https://github.com/akshaynexus/OneiOS/pull/293)** — Live `SM-S931B` (`S931BXXUCDZIF`) hardware facts, first phone-verified `/dev/gunyah` 120 Hz native-EL1 boot report, and S25 SSRM/thermal/CMA findings.
 
 ---
 
 ## Quick Launch (Galaxy S25 with Root)
 
 ```bash
-# Default: full One UI shutdown, 8 Oryon cores + CLPC, 120 Hz zero-copy KMS, up to 8 GB auto-fit, reversible 100% SIOP thermal guard
-./ios/scripts/oneos-ios-kms.sh --full --cpus 8 --thermal auto --max-mem 8192
+# Default: full One UI shutdown, 8 Oryon cores + CLPC, 120 Hz zero-copy KMS,
+# self-protecting auto-RAM (COALESCE_MB=1536 + HOST_RESERVE_MB=768 -> up to ~8.0-8.2 GiB on cold boot),
+# RAM-Plus-agnostic zram harvest, post-boot APFS page-cache trim, and clean ksud soft-reboot return
+./ios/scripts/oneos-ios-kms.sh --full --cpus 8 --thermal auto
+
+# Optional: install autonomous KernelSU module (launch from phone without a PC via KernelSU ▶ Action)
+./ios/scripts/install-ksu-module.sh --push-bins
 
 # Return to One UI cleanly from device: hold Vol+ and Vol- together for 1.5 s
 ```
@@ -54,12 +62,13 @@ Everything in this repository is built reproducibly from pinned upstream commits
 | Path | Role |
 |---|---|
 | [VERSIONS.env](VERSIONS.env) | Pinned upstream commits (`OneiOS`, `Droid-VM/crosvm`, `virglrenderer`, `edk2-gunyah`, `gunyah_host_mod`) |
-| [crosvm/build.sh](crosvm/build.sh) + [crosvm/patches/](crosvm/patches/) | Android ARM64 `crosvm` build with `--kms-display`, Samsung `cmdHS` mode support, and `SYS_PIDFD_OPEN=434` |
+| [crosvm/build.sh](crosvm/build.sh) + [crosvm/patches/](crosvm/patches/) | Android ARM64 `crosvm` build with `--kms-display`, Samsung `cmdHS`, `SYS_PIDFD_OPEN=434`, FB/GPU region ordering, and `pool_avail` collapse cap |
 | [scripts/build-host-mods.sh](scripts/build-host-mods.sh) + [patches/host-mods/](patches/host-mods/) | GKI 6.6 Gunyah host modules (`gunyah-host-share`, `gh-unmovable`, kCFI-checked `udmabuf msm_prime`) |
 | [display/oneos-ios-drm.c](display/oneos-ios-drm.c) | `--kms-sentinel` (pre-lights `CRTC 203`, releases DRM master for `crosvm`, watches `Vol+ + Vol−`) |
-| [scripts/oneos-ios-kms.sh](scripts/oneos-ios-kms.sh) | End-to-end 120 Hz launcher, full One UI handoff/return, CMA hugepage preservation, CLPC, and reversible 3-level SIOP guard |
+| [scripts/oneos-ios-kms.sh](scripts/oneos-ios-kms.sh) | End-to-end 120 Hz launcher, two-stage RAM harvest (`COALESCE_MB=1536`, `HOST_RESERVE_MB=768`), RAM-Plus-agnostic `zram0`, post-boot page-cache trim, and `soft-reboot`/`fast` One UI return |
+| [ksu-module/oneos-ios-boot/](ksu-module/oneos-ios-boot/) + [scripts/install-ksu-module.sh](scripts/install-ksu-module.sh) | Autonomous KernelSU module (`action.sh` direct launch + `ksud soft-reboot`, `service.sh`/`boot-completed.sh` with `/tmp` anti-loop guard & crash-guard, `settings.conf`) |
 | [efi/unixnu.toml](efi/unixnu.toml) + [scripts/build-efi-disk.sh](scripts/build-efi-disk.sh) | UEFI boot config (`owner-staged-apps=1`, `sheng-vsync=120`, `sheng-vsync-grid=1`) and FAT32 boot disk packer |
-| [patches/oneios/](patches/oneios/) & [drivers/GunyahDataBlock.cpp](drivers/GunyahDataBlock.cpp) | Native-EL1 Gunyah XNU patches (GPU addon, `FlushPoU_Dcache()` skip + daemon policy, storage, PL011, 8 GB shared region) |
+| [patches/oneios/](patches/oneios/) & [drivers/GunyahDataBlock.cpp](drivers/GunyahDataBlock.cpp) | Native-EL1 Gunyah XNU patches (GPU addon, `BOOTSTRAP_TABLE_SIZE=34` up to 15 GiB, `FlushPoU_Dcache()` skip + daemon policy, storage, PL011) |
 | [CREDITS.md](CREDITS.md) | Full upstream attribution and licenses |
 
 ## Credits & Isolation
