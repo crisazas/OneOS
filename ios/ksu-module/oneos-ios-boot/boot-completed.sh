@@ -4,21 +4,26 @@
 export PATH="/data/adb/ksu/bin:/system/bin:/vendor/bin:/sbin:${PATH}"
 MODDIR="${0%/*}"
 STAGE="/data/local/tmp/oneos-ios"
+SKIP_TMP="/tmp/oneos-skip-autoboot.once"
 
 # Give service.sh a brief head start if both stages fired back-to-back
 sleep 2
 
-# If service.sh already handled a return-to-oneui or already triggered iOS recently, do nothing
+# If we returned to One UI via soft-reboot in this kernel session (and no explicit one-shot launch),
+# stay in One UI permanently until cold reboot or explicit Action button launch.
+if [ -f "${SKIP_TMP}" ] && [ ! -f "${STAGE}/boot-to-ios.once" ]; then
+    exit 0
+fi
+
+# If service.sh already triggered iOS in this boot, do nothing
 NOW="$(date +%s 2>/dev/null || echo 0)"
-for tsfile in "${STAGE}/.returned-oneui.ts" "${STAGE}/.boot-handled.ts"; do
-    if [ -f "${tsfile}" ]; then
-        TS="$(cat "${tsfile}" 2>/dev/null || echo 0)"
-        DIFF=$((NOW - TS))
-        if [ "${DIFF}" -ge 0 ] && [ "${DIFF}" -lt 60 ] 2>/dev/null; then
-            exit 0
-        fi
+if [ -f "${STAGE}/.boot-handled.ts" ]; then
+    TS="$(cat "${STAGE}/.boot-handled.ts" 2>/dev/null || echo 0)"
+    DIFF=$((NOW - TS))
+    if [ "${DIFF}" -ge 0 ] && [ "${DIFF}" -lt 120 ] 2>/dev/null; then
+        exit 0
     fi
-done
+fi
 
 # Skip if run-kms.sh or crosvm is already alive
 if ps -A -o ARGS 2>/dev/null | grep -q '/data/local/tmp/oneos-ios/run-kms.sh'; then

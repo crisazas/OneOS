@@ -72,6 +72,7 @@ if [ "${CHOICE}" = "more" ]; then
             echo "ERROR: ksud not found; cannot run soft-reboot."
             exit 1
         fi
+        rm -f /tmp/oneos-skip-autoboot.once "${STAGE}/return-to-oneui.once" 2>/dev/null || true
         touch "${STAGE}/boot-to-ios.once"
         sync
         echo "=> Armed one-shot iOS boot (hold Vol- during boot to cancel) -> running ksud soft-reboot..."
@@ -96,6 +97,7 @@ if [ "${CHOICE}" = "more" ]; then
     exit 0
 fi
 
+rm -f /tmp/oneos-skip-autoboot.once "${STAGE}/return-to-oneui.once" 2>/dev/null || true
 echo "=> Launching iOS 27 in full KMS mode (Vol+ + Vol- 1.5s returns to One UI)..."
 mkdir -p "${STAGE}/logs" 2>/dev/null || true
 ONEOS_LOAD_KSU_CONF=1 nohup setsid sh "${STAGE}/run-kms.sh" >"${STAGE}/logs/kms-session.log" 2>&1 </dev/null &

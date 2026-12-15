@@ -415,8 +415,9 @@ restore_oneui() {
             [ "\${GPU_HW_MAX_MHZ}" -gt 0 ] 2>/dev/null && echo "\${GPU_HW_MAX_MHZ}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
             echo "\${ORIG_P0_MAX}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
             echo "\${ORIG_P6_MAX}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
-            # Arm one-shot guard so service.sh skips AUTO_BOOT_IOS on this return soft-reboot
-            touch "\${STAGE}/return-to-oneui.once"
+            # Arm tmpfs guard (/tmp survives ksud soft-reboot, auto-cleared on cold reboot)
+            # so both service.sh and boot-completed.sh stay in One UI regardless of boot duration.
+            touch /tmp/oneos-skip-autoboot.once "\${STAGE}/return-to-oneui.once"
             sync
             sleep 0.4
             echo "==> Returning to One UI cleanly via \${KSUD_BIN} soft-reboot..."
