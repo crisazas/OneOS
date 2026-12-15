@@ -19,12 +19,14 @@ MODE="${ONEOS_IOS_SWITCH_MODE:-full}"   # fast | freeze | full
 MEM_MIB="${MEM_MIB:-0}"                 # 0 = auto-fit up to MAX_MEM_MIB
 MAX_MEM_MIB="${MAX_MEM_MIB:-9216}"      # up to 9.0 GiB ceiling
 PARCEL_MB="${PARCEL_MB:-512}"           # 512 MiB Gunyah SHIM parcels (2x SG-entry budget vs 1024)
-COALESCE_MB="${COALESCE_MB:-1536}"      # max extra MiB above 2 MiB pool via 512 MiB coalesced parcels (proven up to 1536 MiB in 178ms on SM8750)
-HOST_RESERVE_MB="${HOST_RESERVE_MB:-768}" # min non-CMA host RAM kept free after harvest (prevents order-0 entry explosion & protects Adreno KGSL)
+COALESCE_MB="${COALESCE_MB:-1024}"      # max extra MiB above 2 MiB pool via 512 MiB coalesced parcels
+HOST_RESERVE_MB="${HOST_RESERVE_MB:-1280}" # min non-CMA host RAM kept free after harvest (prevents kswapd0 thrashing & protects Adreno KGSL + Wi-Fi)
 VCPUS="${VCPUS:-8}"                     # 8 (6E+2P full SM8750) | 6 (4E+2P) | 4 (2E+2P)
 CPU_AFFINITY="${CPU_AFFINITY:-auto}"
 THERMAL="${THERMAL:-auto}"              # auto (100% + virt-cpufreq CLPC) | cool | max
-PLANES="${KMS_PLANES:-single}"          # single (1080x2340) | split (QHD+)
+PLANES="${KMS_PLANES:-single}"          # single (1080x2340 panel) | split (QHD+)
+GUEST_WIDTH="${GUEST_WIDTH:-1179}"      # 1179x2556 @3x (393x852 pt, subtype 2556) hardware-scaled zero-copy onto 1080x2340 SDE panel
+GUEST_HEIGHT="${GUEST_HEIGHT:-2556}"
 ENABLE_AUDIO=0
 ENABLE_CAMERA=0
 ENABLE_WIFI="${ENABLE_WIFI:-1}"         # direct wlan0 Wi-Fi bridge (AF_PACKET + nl80211 + wpa_supplicant -> virtio-mmio-net -> iOS en0)
@@ -48,11 +50,12 @@ Options:
   --mem MiB                 Explicit guest RAM in MiB (default: auto up to MAX_MEM_MIB)
   --max-mem MiB             Auto-fit RAM ceiling in MiB (default: 8704 = 8.5 GiB)
   --parcel-mb MiB           Gunyah SHIM parcel size in MiB (default: 512)
-  --coalesce-mb MiB         Max extra MiB above 2 MiB pool via coalesced parcels (default: 1536; 0 = 100% 2 MiB)
-  --host-reserve-mb MiB     Min non-CMA host RAM kept free for Adreno KGSL (default: 768)
+  --coalesce-mb MiB         Max extra MiB above 2 MiB pool via coalesced parcels (default: 1024; 0 = 100% 2 MiB)
+  --host-reserve-mb MiB     Min non-CMA host RAM kept free for Adreno KGSL & kernel (default: 1280)
   --cpus 4|6|8              vCPU count (default: 8 = 6x Oryon Perf + 2x Oryon Prime)
   --thermal auto|cool|max   CPU/GPU profile (default: auto = 100% clocks + XNU CLPC virt-cpufreq)
   --planes single|split     SDE KMS plane mode (default: single for 1080x2340)
+  --guest-res WxH           Guest canvas resolution (default: 1179x2556 @3x, SDE hardware-scaled to 1080x2340)
   --audio                   Enable virtio-mmio-snd (AAudio) and keep audio HAL running
   --camera                  Keep vendor camera HAL running (default: stopped while iOS runs)
   --wifi                    Enable native iOS Wi-Fi (en0 via oneos-wifi-bridge + virtio-mmio-net; default)
@@ -82,6 +85,7 @@ while [ $# -gt 0 ]; do
         --cpus)       VCPUS="$2"; shift 2 ;;
         --thermal)    THERMAL="$2"; shift 2 ;;
         --planes)     PLANES="$2"; shift 2 ;;
+        --guest-res)  GUEST_WIDTH="${2%x*}"; GUEST_HEIGHT="${2#*x}"; shift 2 ;;
         --audio)      ENABLE_AUDIO=1; shift ;;
         --camera)     ENABLE_CAMERA=1; shift ;;
         --wifi)       ENABLE_WIFI=1; shift ;;
@@ -228,6 +232,8 @@ ORIG_P0_MAX="\$(cat /sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq 2>/
 ORIG_P6_MAX="\$(cat /sys/devices/system/cpu/cpufreq/policy6/cpuinfo_max_freq 2>/dev/null || echo 4473600)"
 GPU_HW_MAX_MHZ="\$(awk '{for(i=1;i<=NF;i++) if(\$i>m) m=\$i} END{print int(m/1000000)}' /sys/class/kgsl/kgsl-3d0/gpu_available_frequencies 2>/dev/null || echo 1200)"
 PLANES="${PLANES}"
+GUEST_WIDTH="${GUEST_WIDTH}"
+GUEST_HEIGHT="${GUEST_HEIGHT}"
 ENABLE_AUDIO="${ENABLE_AUDIO}"
 ENABLE_CAMERA="${ENABLE_CAMERA}"
 ENABLE_WIFI="${ENABLE_WIFI}"
@@ -1095,9 +1101,9 @@ DRM2KGSL_PWR_CONSTRAINT_MIN_RATE="\${DRM2KGSL_PWR_MIN_RATE}" \
     --virtio-mmio-block "\${STAGE}/data.img",ro=false\${BLK_DIRECT} \
     --virtio-mmio-block "\${STAGE}/data.seed",ro=true \
     --virtio-mmio-edge-irq \
-    --simplefb width=1080,height=2340 \
+    --simplefb width="\${GUEST_WIDTH}",height="\${GUEST_HEIGHT}" \
     --virtio-mmio-gpu \
-    --gpu backend=virglrenderer,context-types=drm,udmabuf=true,displays=[[mode=windowed[1080,2340],refresh-rate=120]] \
+    --gpu backend=virglrenderer,context-types=drm,udmabuf=true,displays=[[mode=windowed[\${GUEST_WIDTH},\${GUEST_HEIGHT}],refresh-rate=120]] \
     --pre-alloc drm-host-mb=8 \
     --kms-display card=/dev/dri/card0,screen=gpu-0,takeover=external,planes="\${PLANES}" \
     --virtio-mmio-input \${EXTRA_INPUT} \
