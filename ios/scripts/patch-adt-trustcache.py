@@ -60,6 +60,23 @@ def node_name(node) -> str:
     return ""
 
 
+def pad32_ascii(text: str, field_name: str) -> bytes:
+    raw = text.encode("ascii")
+    if not raw or len(raw) >= 32:
+        raise ValueError(f"--{field_name} must be 1..31 ASCII chars, got {len(raw)}")
+    return raw.ljust(32, b"\0")
+
+
+def set_prop(node, name: str, val: bytes, length: int | None = None) -> None:
+    prop_len = len(val) if length is None else length
+    existing = next((p for p in node["props"] if p[0] == name), None)
+    if existing is not None:
+        existing[1] = prop_len
+        existing[2] = val
+    else:
+        node["props"].append([name, prop_len, val])
+
+
 def patch_adt(
     adt_path: Path,
     artwork_subtype: int | None = None,
@@ -67,6 +84,13 @@ def patch_adt(
     corner_radius: int | None = None,
     memory_class: int | None = None,
     product_id_hex: str | None = None,
+    product_name: str | None = None,
+    product_description: str | None = None,
+    serial_number: str | None = None,
+    mlb_serial_number: str | None = None,
+    model_number: str | None = None,
+    region_info: str | None = None,
+    regulatory_model_number: str | None = None,
     clean_promax_identity: bool = False,
     ssd_io_throttle: bool = True,
 ) -> None:
@@ -96,7 +120,15 @@ def patch_adt(
             chosen["props"].append(["display-scale", 4, val])
         changes.append(f"/chosen/display-scale={display_scale}")
 
-    if artwork_subtype is not None or corner_radius is not None or memory_class is not None or product_id_hex is not None or clean_promax_identity:
+    if (
+        artwork_subtype is not None
+        or corner_radius is not None
+        or memory_class is not None
+        or product_id_hex is not None
+        or product_name is not None
+        or product_description is not None
+        or clean_promax_identity
+    ):
         product = next((c for c in root["children"] if node_name(c) == "product"), None)
         if product is None:
             raise ValueError("ADT missing /product")
@@ -116,26 +148,22 @@ def patch_adt(
             before = len(product["props"])
             product["props"] = [p for p in product["props"] if p[0] not in drop_keys]
             dropped = before - len(product["props"])
-            for key, text in [
-                ("product-name", b"iPhone\0"),
-                ("product-description", b"OneOS iOS\0"),
-                ("artwork-display-gamut", b"sRGB\0"),
-            ]:
-                existing = next((p for p in product["props"] if p[0] == key), None)
-                if existing is not None:
-                    existing[1] = len(text)
-                    existing[2] = text
-                else:
-                    product["props"].append([key, len(text), text])
+            set_prop(product, "artwork-display-gamut", b"sRGB\0")
             # Set large-format-phone=0 explicitly (matches iPhone16,1 D83AP DeviceTree)
-            lfp_val = struct.pack("<I", 0)
-            existing_lfp = next((p for p in product["props"] if p[0] == "large-format-phone"), None)
-            if existing_lfp is not None:
-                existing_lfp[1] = 4
-                existing_lfp[2] = lfp_val
-            else:
-                product["props"].append(["large-format-phone", 4, lfp_val])
+            set_prop(product, "large-format-phone", struct.pack("<I", 0))
             changes.append(f"cleaned /product ProMax identity (-{dropped} keys, large-format-phone=0, gamut=sRGB)")
+        if product_name is not None:
+            set_prop(product, "product-name", product_name.encode("ascii") + b"\0")
+            changes.append(f"/product/product-name={product_name}")
+        elif clean_promax_identity:
+            set_prop(product, "product-name", b"iPhone 15 Pro\0")
+            changes.append("/product/product-name=iPhone 15 Pro")
+        if product_description is not None:
+            set_prop(product, "product-description", product_description.encode("ascii") + b"\0")
+            changes.append(f"/product/product-description={product_description}")
+        elif clean_promax_identity:
+            set_prop(product, "product-description", b"iPhone 15 Pro\0")
+            changes.append("/product/product-description=iPhone 15 Pro")
         if product_id_hex is not None:
             pid_bytes = bytes.fromhex(product_id_hex)
             if len(pid_bytes) != 20:
@@ -169,13 +197,22 @@ def patch_adt(
                 changes.append(f"/product/artwork-device-subtype={artwork_subtype}")
         if corner_radius is not None:
             val = struct.pack("<II", corner_radius, 1)
-            existing = next((p for p in product["props"] if p[0] == "display-corner-radius"), None)
-            if existing is not None:
-                existing[1] = 8
-                existing[2] = val
-            else:
-                product["props"].append(["display-corner-radius", 8, val])
+            set_prop(product, "display-corner-radius", val)
             changes.append(f"/product/display-corner-radius={corner_radius}pt")
+
+    # Root IODeviceTree identity fields read by IOPlatformExpert & libMobileGestalt
+    # (Settings -> General -> About: Model Number, Serial Number, Region Info, Regulatory Model).
+    # Each field is 32 bytes NUL-padded matching Apple's syscfg/SrNm/0x20 layout.
+    for prop_name, value, flag_name in [
+        ("serial-number", serial_number, "serial-number"),
+        ("mlb-serial-number", mlb_serial_number, "mlb-serial-number"),
+        ("model-number", model_number, "model-number"),
+        ("region-info", region_info, "region-info"),
+        ("regulatory-model-number", regulatory_model_number, "regulatory-model-number"),
+    ]:
+        if value is not None:
+            set_prop(root, prop_name, pad32_ascii(value, flag_name))
+            changes.append(f"/{prop_name}={value}")
 
     if ssd_io_throttle:
         defaults = next((c for c in root["children"] if node_name(c) == "defaults"), None)
@@ -270,6 +307,13 @@ def main() -> int:
     ap.add_argument("--corner-radius", type=int, default=None, help="Set /product/display-corner-radius in points (e.g. 39 for S25/S26)")
     ap.add_argument("--memory-class", type=int, default=None, help="Set /product/device-perf-memory-class (e.g. 8 for ~8 GiB VM)")
     ap.add_argument("--product-id", type=str, default=None, help="Set 20-byte /product/product-id hex (e.g. 4f2b231e0de7fd321395ca8a6a1d67fd435ab76f for iPhone16,1 15 Pro 1179x2556)")
+    ap.add_argument("--product-name", type=str, default=None, help="Set /product/product-name (e.g. 'iPhone 15 Pro')")
+    ap.add_argument("--product-description", type=str, default=None, help="Set /product/product-description (Settings -> About Model Name)")
+    ap.add_argument("--serial-number", type=str, default=None, help="Set root /serial-number (32-byte NUL-padded, e.g. G6T15PRO0001)")
+    ap.add_argument("--mlb-serial-number", type=str, default=None, help="Set root /mlb-serial-number (32-byte NUL-padded)")
+    ap.add_argument("--model-number", type=str, default=None, help="Set root /model-number (32-byte NUL-padded, e.g. MTUX3LL/A)")
+    ap.add_argument("--region-info", type=str, default=None, help="Set root /region-info (32-byte NUL-padded, e.g. LL/A)")
+    ap.add_argument("--regulatory-model-number", type=str, default=None, help="Set root /regulatory-model-number (32-byte NUL-padded, e.g. A2848)")
     ap.add_argument("--clean-promax-identity", action="store_true", help="Strip iPhone Pro Max /product layout keys (large-format-phone, etc.) and set sRGB gamut")
     ap.add_argument("--tc-out", type=Path, help="Output merged multi-trustcache file")
     ap.add_argument("--base-tc", type=Path, nargs="*", default=[], help="Base raw v2 trustcache files")
@@ -284,6 +328,13 @@ def main() -> int:
             corner_radius=args.corner_radius,
             memory_class=args.memory_class,
             product_id_hex=args.product_id,
+            product_name=args.product_name,
+            product_description=args.product_description,
+            serial_number=args.serial_number,
+            mlb_serial_number=args.mlb_serial_number,
+            model_number=args.model_number,
+            region_info=args.region_info,
+            regulatory_model_number=args.regulatory_model_number,
             clean_promax_identity=args.clean_promax_identity,
         )
 

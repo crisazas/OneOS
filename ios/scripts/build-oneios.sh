@@ -266,6 +266,13 @@ stage_adt_tc() {
         --corner-radius 39
         --memory-class 8
         --product-id 4f2b231e0de7fd321395ca8a6a1d67fd435ab76f
+        --product-name "iPhone 15 Pro"
+        --product-description "iPhone 15 Pro"
+        --serial-number "G6T15PRO0001"
+        --mlb-serial-number "F1740100123456789"
+        --model-number "MTUX3LL/A"
+        --region-info "LL/A"
+        --regulatory-model-number "A2848"
         --clean-promax-identity
         --tc-out "${EFI}/kernel.kc.trustcache"
         --base-tc "${EFI}/static.raw.tc" "${EFI}/system.raw.tc" "${EFI}/app.raw.tc"
