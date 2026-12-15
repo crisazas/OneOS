@@ -60,7 +60,7 @@ def node_name(node) -> str:
     return ""
 
 
-def ensure_adt_gpuaddon(adt_path: Path) -> None:
+def patch_adt(adt_path: Path, artwork_subtype: int | None = None, display_scale: int | None = None) -> None:
     raw = adt_path.read_bytes()
     root, end = parse_adt(raw)
     if end != len(raw):
@@ -71,13 +71,43 @@ def ensure_adt_gpuaddon(adt_path: Path) -> None:
     mmap = next((c for c in chosen["children"] if node_name(c) == "memory-map"), None)
     if mmap is None:
         raise ValueError("ADT missing /chosen/memory-map")
-    if any(p[0] == "GpuAddon" for p in mmap["props"]):
-        print(f"adt: {adt_path}: /chosen/memory-map/GpuAddon already present")
+
+    changes = []
+    if not any(p[0] == "GpuAddon" for p in mmap["props"]):
+        mmap["props"].append(["GpuAddon", 16, bytes(16)])
+        changes.append("added /chosen/memory-map/GpuAddon")
+
+    if display_scale is not None:
+        val = struct.pack("<I", display_scale)
+        existing = next((p for p in chosen["props"] if p[0] == "display-scale"), None)
+        if existing is not None:
+            existing[1] = 4
+            existing[2] = val
+        else:
+            chosen["props"].append(["display-scale", 4, val])
+        changes.append(f"/chosen/display-scale={display_scale}")
+
+    if artwork_subtype is not None:
+        product = next((c for c in root["children"] if node_name(c) == "product"), None)
+        if product is None:
+            raise ValueError("ADT missing /product")
+        val = struct.pack("<I", artwork_subtype)
+        existing = next((p for p in product["props"] if p[0] == "artwork-device-subtype"), None)
+        if existing is not None:
+            old = struct.unpack("<I", existing[2])[0] if len(existing[2]) == 4 else None
+            existing[1] = 4
+            existing[2] = val
+            changes.append(f"/product/artwork-device-subtype={old}->{artwork_subtype}")
+        else:
+            product["props"].append(["artwork-device-subtype", 4, val])
+            changes.append(f"/product/artwork-device-subtype={artwork_subtype}")
+
+    if not changes:
+        print(f"adt: {adt_path}: already up to date")
         return
-    mmap["props"].append(["GpuAddon", 16, bytes(16)])
     rebuilt = encode_adt(root)
     adt_path.write_bytes(rebuilt)
-    print(f"adt: {adt_path}: added /chosen/memory-map/GpuAddon ({len(raw)} -> {len(rebuilt)} bytes)")
+    print(f"adt: {adt_path}: {', '.join(changes)} ({len(raw)} -> {len(rebuilt)} bytes)")
 
 
 def load_cdhashes(paths) -> list[bytes]:
@@ -133,14 +163,16 @@ def pack_multi_trustcache(modules: list[bytes]) -> bytes:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--adt", type=Path, help="ADT file to ensure /chosen/memory-map/GpuAddon")
+    ap.add_argument("--adt", type=Path, help="ADT file to ensure /chosen/memory-map/GpuAddon and display properties")
+    ap.add_argument("--artwork-subtype", type=int, default=None, help="Set /product/artwork-device-subtype (e.g. 2340 for 1080x2340)")
+    ap.add_argument("--display-scale", type=int, default=None, help="Set /chosen/display-scale (e.g. 3 for @3x)")
     ap.add_argument("--tc-out", type=Path, help="Output merged multi-trustcache file")
     ap.add_argument("--base-tc", type=Path, nargs="*", default=[], help="Base raw v2 trustcache files")
     ap.add_argument("--cdhashes", type=Path, nargs="*", default=[], help="Owner .cdhashes or .json files")
     args = ap.parse_args()
 
     if args.adt:
-        ensure_adt_gpuaddon(args.adt)
+        patch_adt(args.adt, artwork_subtype=args.artwork_subtype, display_scale=args.display_scale)
 
     if args.tc_out:
         modules = [p.read_bytes() for p in args.base_tc]

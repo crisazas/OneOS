@@ -251,6 +251,8 @@ stage_adt_tc() {
         --trust-cache \
         --ipad-identity \
         --identity-tree "${dt_bin}" \
+        --text-fixup "dyld_shared_cache_arm64e.01,40b17a8,49008052,69008052" \
+        --text-fixup "dyld_shared_cache_arm64e.01,40b17bc,280080520895889a,680080521f2003d5" \
         --output "${EFI}/kernel.kc.adt"
 
     for n in static system app; do
@@ -259,6 +261,8 @@ stage_adt_tc() {
 
     local tc_args=(
         --adt "${EFI}/kernel.kc.adt"
+        --artwork-subtype 2340
+        --display-scale 3
         --tc-out "${EFI}/kernel.kc.trustcache"
         --base-tc "${EFI}/static.raw.tc" "${EFI}/system.raw.tc" "${EFI}/app.raw.tc"
     )
