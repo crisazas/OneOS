@@ -8,7 +8,11 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 source "${REPO_ROOT}/ios/VERSIONS.env"
 
 KMI="${GH_HUGEPAGE_KMI}"
-DDK_IMG="ghcr.io/ylarod/ddk-min:${KMI}"
+if [ -n "${DDK_IMAGE_DIGEST:-}" ]; then
+    DDK_IMG="ghcr.io/ylarod/ddk-min:${KMI}@${DDK_IMAGE_DIGEST}"
+else
+    DDK_IMG="ghcr.io/ylarod/ddk-min:${KMI}"
+fi
 SRC_DIR="${REPO_ROOT}/out/ios/src/gunyah_host_mod"
 OUT_DIR="${REPO_ROOT}/out/ios/host-mods/${KMI}"
 mkdir -p "$(dirname "${SRC_DIR}")" "${OUT_DIR}"
@@ -17,6 +21,7 @@ if [ ! -d "${SRC_DIR}/.git" ]; then
     git clone "${GUNYAH_HOST_MOD_URL}" "${SRC_DIR}"
 fi
 git -C "${SRC_DIR}" checkout -f -q "${GUNYAH_HOST_MOD_COMMIT}"
+git -C "${SRC_DIR}" checkout -- .
 for p in "${REPO_ROOT}"/ios/patches/host-mods/*.patch; do
     [ -f "$p" ] || continue
     git -C "${SRC_DIR}" apply "$p"

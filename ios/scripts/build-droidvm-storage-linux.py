@@ -19,10 +19,11 @@ def helper(name, path):
 
 def main():
     tree = Path(sys.argv[1]).resolve()
-    oneios = Path('/work')
+    oneios = Path(os.environ.get('ONEOS_WORK', '/work'))
+    repo = Path(os.environ.get('ONEOS_REPO', '/repo'))
     droidvm_repo = oneios / 'external/UniXNU-droidvm'
     unixnu_repo = oneios / 'external/Droid-VM-UniXNU'
-    anchor_src = Path('/repo/out/ios/verified-root/RootAnchor.c')
+    anchor_src = repo / 'out/ios/verified-root/RootAnchor.c'
     if not anchor_src.is_file():
         raise SystemExit(f'Missing {anchor_src}; run ios/scripts/build-root-policies.py first')
 
@@ -72,7 +73,7 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
             raise SystemExit(f'{patch.name} failed:\n{r.stdout}')
 
     gunyah_data = out / 'GunyahDataBlock.cpp'
-    shutil.copyfile(Path('/repo/ios/drivers/GunyahDataBlock.cpp'), gunyah_data)
+    shutil.copyfile(repo / 'ios/drivers/GunyahDataBlock.cpp', gunyah_data)
 
     source_storage = out / 'DroidVMSourceStorage.cpp'
     ss_text = (package / 'DroidVMSourceStorage.cpp').read_text()
@@ -136,7 +137,7 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
 
     archive = out / 'libDroidVMSourceStorage.a'
     archive.unlink(missing_ok=True)
-    libtool = '/work/out/toolchain/cctools/bin/libtool'
+    libtool = str(oneios / 'out/toolchain/cctools/bin/libtool')
     subprocess.run([libtool, '-static', '-o', str(archive), *[str(o) for o in objects]], check=True)
     print(f'==> Built {archive} ({archive.stat().st_size} bytes, {len(objects)} objects)')
 

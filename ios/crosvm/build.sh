@@ -71,26 +71,27 @@ find_ndk() {
     return 1
 }
 
-NDK_DIR="$(find_ndk || true)"
-if [ -z "${NDK_DIR}" ]; then
-    echo "ERROR: Android NDK not found. Set ANDROID_NDK_HOME (e.g. ~/Android/Sdk/ndk/28.2.13676358)." >&2
-    exit 1
-fi
-
 if [ "${USE_DOCKER}" = "1" ]; then
-    IMAGE="oneos-windows-build:24.04"
+    IMAGE="${ONEOS_IOS_DOCKER_IMAGE:-oneos-ios-builder:24.04}"
     docker build -t "${IMAGE}" -f "${REPO_ROOT}/ios/docker/Dockerfile" "${REPO_ROOT}/ios/docker"
+    mkdir -p "${REPO_ROOT}/out/ios/cargo-home"
     EXTRA_ARGS=(--features "${FEATURES}")
     [ "${CLEAN}" = "1" ] && EXTRA_ARGS+=(--clean)
     exec docker run --rm \
         -u "$(id -u):$(id -g)" \
         -e ANDROID_NDK_HOME=/opt/android-ndk \
+        -e RUSTUP_HOME=/opt/rustup \
         -e CARGO_HOME=/workspace/out/ios/cargo-home \
         -v "${REPO_ROOT}:/workspace" \
-        -v "${NDK_DIR}:/opt/android-ndk:ro" \
         -w /workspace \
         "${IMAGE}" \
         bash ios/crosvm/build.sh "${EXTRA_ARGS[@]}"
+fi
+
+NDK_DIR="$(find_ndk || true)"
+if [ -z "${NDK_DIR}" ]; then
+    echo "ERROR: Android NDK not found. Pass --docker or set ANDROID_NDK_HOME (e.g. ~/Android/Sdk/ndk/28.2.13676358)." >&2
+    exit 1
 fi
 
 SRC_ROOT="${REPO_ROOT}/out/ios/src"

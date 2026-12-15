@@ -72,4 +72,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends patchelf glslan
     && rustup toolchain install nightly-2026-11-03 --profile minimal -c rust-src \
     && rustup component add rust-src
 
+# Additional pinned toolchains & host utilities for 100% containerized builds:
+# - Rust 1.85.1 + aarch64-linux-android + aarch64-unknown-none-softfloat + libclang-dev (crosvm + droidvm-shim)
+# - gcc-aarch64-linux-gnu + nasm + acpica-tools (edk2-gunyah, UniXNU.efi, DarwinBoot.efi)
+# - dosfstools + mtools + openssl + bc + cpio (FAT32 UEFI boot disk & VerifiedRoot signing)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libclang-dev gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+        nasm acpica-tools dosfstools mtools openssl bc cpio \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup toolchain install 1.85.1 --profile minimal \
+        --target aarch64-linux-android \
+        --target aarch64-unknown-none-softfloat \
+    && for tool in llvm-lib llvm-rc lld-link; do \
+        if [ -x "/usr/bin/${tool}-23" ]; then ln -sf "/usr/bin/${tool}-23" "/usr/local/bin/${tool}"; fi; \
+    done \
+    && chmod -R a+rX /opt/rustup /opt/cargo /opt/android-ndk
+
 WORKDIR /work

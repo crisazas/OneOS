@@ -43,19 +43,50 @@ Unlike userspace `xnuhost`, XNU executes directly in **hardware EL1** and iOS ap
 # Return to One UI cleanly from device: hold Vol+ and Vol- together for 1.5 s
 ```
 
+## Build from Scratch (100% Containerized)
+
+Only **`git`**, **`docker`**, and **`adb`** are required on the Linux x86_64 host. All toolchains (Android NDK r28c, Rust `1.85.1` + `nightly-2026-11-03`, Clang/LLD 23, `gcc-aarch64-linux-gnu`, `dosfstools`, `mtools`, and pinned GKI `android15-6.6` DDK digest) run inside Docker.
+
+```bash
+# 1. Host VMM (Droid-VM/crosvm + virglrenderer drm2kgsl + v4l2r + minijail + droidvm-shim)
+./ios/crosvm/build.sh --docker
+
+# 2. Direct-KMS sentinel binary (oneos-ios-drm)
+./ios/display/build.sh --docker
+
+# 3. UEFI firmware (edk2-gunyah) & UEFI XNU loaders (UniXNU.efi + DarwinBoot.efi)
+./ios/scripts/build-edk2-gunyah.sh --docker
+./ios/scripts/build-uefi-loaders.sh --docker
+
+# 4. GKI 6.6 host kernel modules (gunyah-host-share, gh-unmovable, udmabuf kCFI) & hugepage pool module
+./ios/scripts/build-host-mods.sh
+./ios/scripts/build-gh-hugepage.sh --install
+
+# 5. Native-EL1 OneiOS XNU, local Apple 24A446 IPSW images, VerifiedRoot, Adreno 830 Metal/Turnip gpuaddon,
+#    ADT + TrustCache v2, and 320 MiB FAT32 droidvm-disk.img (Apple assets stay strictly under gitignored out/ios/)
+./ios/scripts/build-oneios.sh --stage all
+
+# 6. Push APFS disk images (os.img, systemos.img, app.img, data.seed) to S25 & launch
+./ios/scripts/stage-images.sh
+./ios/scripts/oneos-ios-kms.sh --full --cpus 8 --thermal auto
+```
+
 ## Architecture & Reproducible Source Layout
 
 Everything in this repository is built reproducibly from pinned upstream commits ([VERSIONS.env](VERSIONS.env)) — **zero Apple binaries are stored or distributed here**.
 
 | Path | Role |
 |---|---|
-| [VERSIONS.env](VERSIONS.env) | Pinned upstream commits (`OneiOS`, `Droid-VM/crosvm`, `virglrenderer`, `edk2-gunyah`, `gunyah_host_mod`) |
-| [crosvm/build.sh](crosvm/build.sh) + [crosvm/patches/](crosvm/patches/) | Android ARM64 `crosvm` build with `--kms-display`, Samsung `cmdHS`, `SYS_PIDFD_OPEN=434`, FB/GPU region ordering, and `pool_avail` collapse cap |
-| [scripts/build-host-mods.sh](scripts/build-host-mods.sh) + [patches/host-mods/](patches/host-mods/) | GKI 6.6 Gunyah host modules (`gunyah-host-share`, `gh-unmovable`, kCFI-checked `udmabuf msm_prime`) |
-| [display/oneos-ios-drm.c](display/oneos-ios-drm.c) | `--kms-sentinel` (pre-lights `CRTC 203`, releases DRM master for `crosvm`, watches `Vol+ + Vol−`) |
-| [scripts/oneos-ios-kms.sh](scripts/oneos-ios-kms.sh) | End-to-end 120 Hz launcher, two-stage RAM harvest (`COALESCE_MB=1536`, `HOST_RESERVE_MB=768`), RAM-Plus-agnostic `zram0`, post-boot page-cache trim, and `soft-reboot`/`fast` One UI return |
+| [VERSIONS.env](VERSIONS.env) | Pinned upstream commits & DDK digest (`OneiOS`, `Droid-VM/crosvm`, `virglrenderer`, `edk2-gunyah`, `Mu_Basecore`, `DarwinBoot`, `gh-hugepage-reserve`, `gunyah_host_mod`, `iOS-SDKs`) |
+| [docker/Dockerfile](docker/Dockerfile) | Reproducible Ubuntu 24.04 builder image (`oneos-ios-builder:24.04`) with NDK r28c, Rust `1.85.1` + `nightly-2026-11-03`, Clang 23, `aarch64-linux-gnu-gcc`, `dosfstools`, `mtools` |
+| [crosvm/build.sh](crosvm/build.sh) + [crosvm/patches/](crosvm/patches/) | Android ARM64 `crosvm` build (`--docker`) with `--kms-display`, Samsung `cmdHS`, `SYS_PIDFD_OPEN=434`, FB/GPU region ordering, and `pool_avail` collapse cap |
+| [scripts/build-edk2-gunyah.sh](scripts/build-edk2-gunyah.sh) + [scripts/build-uefi-loaders.sh](scripts/build-uefi-loaders.sh) | Containerized `edk2-gunyah`, `UniXNU.efi`, and `DarwinBoot.efi` UEFI builders |
+| [scripts/build-host-mods.sh](scripts/build-host-mods.sh) + [scripts/build-gh-hugepage.sh](scripts/build-gh-hugepage.sh) | Pinned GKI 6.6 Gunyah host modules (`gunyah-host-share`, `gh-unmovable`, kCFI-checked `udmabuf msm_prime`) and `gh-hugepage-reserve` module builder/installer |
+| [scripts/build-oneios.sh](scripts/build-oneios.sh) + [scripts/stage-images.sh](scripts/stage-images.sh) | End-to-end OneiOS native-EL1 XNU, IPSW APFS images, VerifiedRoot, Adreno 830 Metal/Turnip `gpuaddon`, ADT/TrustCache, FAT32 boot disk, and SHA-256 verified image stager |
+| [display/oneos-ios-drm.c](display/oneos-ios-drm.c) + [display/build.sh](display/build.sh) | `--kms-sentinel` (`--docker` buildable; pre-lights `CRTC 203`, releases DRM master for `crosvm`, watches `Vol+ + Vol−`) |
+| [scripts/oneos-ios-kms.sh](scripts/oneos-ios-kms.sh) | End-to-end 120 Hz launcher, two-stage RAM harvest (`COALESCE_MB=1536`, `HOST_RESERVE_MB=768`), RAM-Plus-agnostic `zram0`, 4-level reversible thermal guard, post-boot page-cache trim, and `soft-reboot`/`fast` One UI return |
 | [ksu-module/oneos-ios-boot/](ksu-module/oneos-ios-boot/) + [scripts/install-ksu-module.sh](scripts/install-ksu-module.sh) | Autonomous KernelSU module (`action.sh` direct launch + `ksud soft-reboot`, `service.sh`/`boot-completed.sh` with `/tmp` anti-loop guard & crash-guard, `settings.conf`) |
-| [efi/unixnu.toml](efi/unixnu.toml) + [scripts/build-efi-disk.sh](scripts/build-efi-disk.sh) | UEFI boot config (`owner-staged-apps=1`, `sheng-vsync=120`, `sheng-vsync-grid=1`) and FAT32 boot disk packer |
+| [efi/unixnu.toml](efi/unixnu.toml) + [scripts/build-efi-disk.sh](scripts/build-efi-disk.sh) | UEFI boot config (`owner-staged-apps=1`, `sheng-vsync=120`, `sheng-vsync-grid=1`) and containerized FAT32 boot disk packer |
 | [patches/oneios/](patches/oneios/) & [drivers/GunyahDataBlock.cpp](drivers/GunyahDataBlock.cpp) | Native-EL1 Gunyah XNU patches (GPU addon, `BOOTSTRAP_TABLE_SIZE=34` up to 15 GiB, `FlushPoU_Dcache()` skip + daemon policy, storage, PL011) |
 | [CREDITS.md](CREDITS.md) | Full upstream attribution and licenses |
 

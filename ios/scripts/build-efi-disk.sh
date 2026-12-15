@@ -5,6 +5,20 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# shellcheck source=../VERSIONS.env
+source "${REPO_ROOT}/ios/VERSIONS.env"
+
+if [ "${1:-}" = "--docker" ]; then
+    IMAGE="${ONEOS_IOS_DOCKER_IMAGE:-oneos-ios-builder:24.04}"
+    docker build -t "${IMAGE}" -f "${REPO_ROOT}/ios/docker/Dockerfile" "${REPO_ROOT}/ios/docker"
+    exec docker run --rm \
+        -u "$(id -u):$(id -g)" \
+        -v "${REPO_ROOT}:/workspace" \
+        -w /workspace \
+        "${IMAGE}" \
+        bash ios/scripts/build-efi-disk.sh
+fi
+
 EFI_DIR="${REPO_ROOT}/out/ios/efi"
 KC="${REPO_ROOT}/out/ios/src/OneiOS/out/kernel-native-vm/24A446/kernel.kc"
 VROOT="${REPO_ROOT}/out/ios/verified-root/root-policies.bin"

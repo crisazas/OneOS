@@ -94,7 +94,7 @@ POOL_AVAIL="$(adb shell "su -c '
 set -e
 if [ ! -e /sys/module/gh_hugepage_reserve ]; then
     rm -f /data/adb/modules/gh-hugepage-reserve/disable /data/adb/modules/gh-hugepage-reserve/crash /data/adb/modules/gh-hugepage-reserve/stamp
-    sh /data/adb/modules/gh-hugepage-reserve/post-fs-data.sh >/dev/null 2>&1 || true
+    sh /data/adb/modules/gh-hugepage-reserve/load.sh >/dev/null 2>&1 || true
     rm -f /data/adb/modules/gh-hugepage-reserve/stamp
 fi
 lsmod | grep -q gunyah_host_share || insmod ${STAGE}/mods/gunyah-host-share-gki-6.6.ko
