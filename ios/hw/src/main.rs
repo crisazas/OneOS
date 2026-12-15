@@ -18,7 +18,7 @@ use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use onebridges::battery::{self, Battery};
@@ -139,6 +139,9 @@ fn send_bright_state(tx: &Sender, b: &Bright) {
 
 struct Bridges {
     bright: Option<Bright>,
+    bright_gen: Arc<AtomicU64>,
+    panel_blanked: Arc<AtomicBool>,
+    last_lit: Mutex<(u32, bool)>,
     battery: Option<Battery>,
     thermal: Option<Thermal>,
     haptic: Option<Haptic>,
@@ -205,12 +208,54 @@ impl Bridges {
                 match h.kind {
                     OB_BRIGHT_SET => {
                         if let Some(set) = ObBrightSet::parse(payload) {
-                            b.set(set.level, set.flags & OB_BRIGHT_LINEAR != 0, set.fade_ms);
+                            let linear = set.flags & OB_BRIGHT_LINEAR != 0;
+                            let gen = self.bright_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                            if set.level > 0 {
+                                if let Ok(mut last) = self.last_lit.lock() {
+                                    *last = (set.level, linear);
+                                }
+                                let was_blanked = self.panel_blanked.swap(false, Ordering::AcqRel);
+                                b.set(set.level, linear, set.fade_ms);
+                                if was_blanked && b.info().panel && !b.info().node.is_empty() {
+                                    let mapped = brightness::map(
+                                        set.level,
+                                        linear,
+                                        b.info().floor,
+                                        b.info().ceiling,
+                                    );
+                                    if mapped == b.current() {
+                                        let _ = fs::write(&b.info().node, format!("{mapped}\n"));
+                                    }
+                                }
+                            } else {
+                                b.set(0, linear, set.fade_ms);
+                                // CoreBrightness sends brightness-nits <= 0 (level=0, LINEAR) at
+                                // the end of the lock fade (~250-300 ms), ~0.8-1 s before
+                                // backboardd sends request_power_change(0). Blank the OLED as soon
+                                // as that fade finishes (without touching touch IC or SSC sensors,
+                                // which OB_BRIGHT_POWER owns) so the screen turns off in sync with
+                                // lock instead of lingering dimly lit.
+                                if linear && b.info().panel && !b.info().node.is_empty() {
+                                    let node = b.info().node.clone();
+                                    let gen_ref = Arc::clone(&self.bright_gen);
+                                    let blanked = Arc::clone(&self.panel_blanked);
+                                    let wait_ms = u64::from(set.fade_ms.min(500)) + 25;
+                                    std::thread::spawn(move || {
+                                        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                                        if gen_ref.load(Ordering::SeqCst) == gen {
+                                            if fs::write(&node, b"0\n").is_ok() {
+                                                blanked.store(true, Ordering::Release);
+                                            }
+                                        }
+                                    });
+                                }
+                            }
                         }
                     }
                     OB_BRIGHT_POWER => {
                         if let Some(p) = ObBrightPower::parse(payload) {
                             let on = p.on != 0;
+                            let gen = self.bright_gen.fetch_add(1, Ordering::SeqCst) + 1;
                             let why = if p.source == OB_POWER_FRAMEBUFFER {
                                 "the framebuffer's power request"
                             } else {
@@ -218,17 +263,29 @@ impl Bridges {
                             };
                             b.display(on, Some(why));
                             sensors::display(on);
-                            // On Samsung OLED panels, Bright::display(false) drops to floor=1 so
-                            // the screen stays dimly lit until backboardd draws a black frame ~1 s
-                            // later. Write 0 directly to the backlight node right after Bright's
-                            // worker settles so the OLED blacks out in sync with lock (without
-                            // touching bl_power / DSI link).
-                            if !on && b.info().panel && !b.info().node.is_empty() {
+                            if on {
+                                if self.panel_blanked.swap(false, Ordering::AcqRel) {
+                                    let (lvl, lin) = self
+                                        .last_lit
+                                        .lock()
+                                        .map(|g| *g)
+                                        .unwrap_or((32768, false));
+                                    if b.level() == 0 && lvl > 0 {
+                                        b.set(lvl, lin, 0);
+                                    }
+                                }
+                            } else if b.info().panel && !b.info().node.is_empty() {
                                 let node = b.info().node.clone();
+                                let gen_ref = Arc::clone(&self.bright_gen);
+                                let blanked = Arc::clone(&self.panel_blanked);
                                 std::thread::spawn(move || {
                                     std::thread::sleep(std::time::Duration::from_millis(25));
-                                    if !brightness::display_on() {
-                                        let _ = fs::write(&node, b"0\n");
+                                    if gen_ref.load(Ordering::SeqCst) == gen
+                                        && !brightness::display_on()
+                                    {
+                                        if fs::write(&node, b"0\n").is_ok() {
+                                            blanked.store(true, Ordering::Release);
+                                        }
                                     }
                                 });
                             }
@@ -480,7 +537,15 @@ fn main() {
 
     let haptic = Haptic::open_as(None, Backend::Samsung, None);
 
-    let bridges = Arc::new(Bridges { bright, battery, thermal, haptic });
+    let bridges = Arc::new(Bridges {
+        bright,
+        bright_gen: Arc::new(AtomicU64::new(0)),
+        panel_blanked: Arc::new(AtomicBool::new(false)),
+        last_lit: Mutex::new((32768, false)),
+        battery,
+        thermal,
+        haptic,
+    });
     let mask = bridges.channel_mask();
     eprintln!(
         "[hw-bridge] initialized (HAL-free Samsung direct): channels={mask:#x} bright={} als={} battery={} thermal={} haptic={}",
