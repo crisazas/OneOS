@@ -26,6 +26,7 @@ THERMAL="${THERMAL:-auto}"              # auto (100% + virt-cpufreq CLPC) | cool
 PLANES="${KMS_PLANES:-single}"          # single (1080x2340) | split (QHD+)
 ENABLE_AUDIO=0
 ENABLE_CAMERA=0
+DIRECT_IO="${DIRECT_IO:-1}"             # O_DIRECT on virtio-mmio-block images (avoids host/guest double page cache)
 DISABLE_ZRAM=1                          # swapoff+reset zram0 during harvest, then 10 GiB RAM-only zram0 for crosvm Phase 2
 TEMP_ZRAM_BYTES="${TEMP_ZRAM_BYTES:-10737418240}" # 10 GiB RAM-only zram0 (works with RAM Plus ON or OFF)
 PUSH=1
@@ -48,6 +49,7 @@ Options:
   --planes single|split     SDE KMS plane mode (default: single for 1080x2340)
   --audio                   Enable virtio-mmio-snd (AAudio) and keep audio HAL running
   --camera                  Keep vendor camera HAL running (default: stopped while iOS runs)
+  --no-direct               Disable O_DIRECT on guest disk images (default: direct=true)
   --keep-zram               Do not touch zram0 during full-mode RAM harvest
   --no-push                 Skip pushing crosvm/udmabuf/sentinel/boot disk
   --stage-only              Push/generate on-device run-kms.sh without launching
@@ -71,6 +73,7 @@ while [ $# -gt 0 ]; do
         --planes)     PLANES="$2"; shift 2 ;;
         --audio)      ENABLE_AUDIO=1; shift ;;
         --camera)     ENABLE_CAMERA=1; shift ;;
+        --no-direct)  DIRECT_IO=0; shift ;;
         --keep-zram)  DISABLE_ZRAM=0; shift ;;
         --no-push)    PUSH=0; shift ;;
         --stage-only) STAGE_ONLY=1; shift ;;
@@ -199,6 +202,7 @@ GPU_HW_MAX_MHZ="\$(awk '{for(i=1;i<=NF;i++) if(\$i>m) m=\$i} END{print int(m/100
 PLANES="${PLANES}"
 ENABLE_AUDIO="${ENABLE_AUDIO}"
 ENABLE_CAMERA="${ENABLE_CAMERA}"
+DIRECT_IO="${DIRECT_IO}"
 DISABLE_ZRAM="${DISABLE_ZRAM}"
 TEMP_ZRAM_BYTES="${TEMP_ZRAM_BYTES}"
 KSU_BOOT_DIR="/data/adb/modules/oneos-ios-boot"
@@ -836,10 +840,13 @@ EXTRA_AUDIO=""
 EXTRA_AFF=""
 [ -n "\${CPU_AFFINITY}" ] && [ "\${CPU_AFFINITY}" != "none" ] && EXTRA_AFF="--cpu-affinity \${CPU_AFFINITY}"
 
+BLK_DIRECT=""
+[ "\${DIRECT_IO:-1}" = "1" ] && BLK_DIRECT=",direct=true"
+
 [ -f "\${STAGE}/data.img" ] || truncate -s 16G "\${STAGE}/data.img"
 echo "\${MEM_MIB}" > "\${STAGE}/last_mem"
 
-echo "==> Launching zero-copy KMS crosvm (mem=\${MEM_MIB} MiB, parcel=\${PARCEL_MB} MiB, coalesce=\${COALESCE_MB} MiB, cpus=\${VCPUS}, thermal=\${THERMAL}, planes=\${PLANES}, touch=\${TOUCH_DEV:-none})..."
+echo "==> Launching zero-copy KMS crosvm (mem=\${MEM_MIB} MiB, parcel=\${PARCEL_MB} MiB, coalesce=\${COALESCE_MB} MiB, direct=\${DIRECT_IO:-1}, cpus=\${VCPUS}, thermal=\${THERMAL}, planes=\${PLANES}, touch=\${TOUCH_DEV:-none})..."
 DROIDVM_SHIM_PARCEL_MB="\${PARCEL_MB}" \
 NCTX_PWR_CONSTRAINT="\${NCTX_PWR_CONSTRAINT}" \
 NCTX_PWR_ENTER="\${NCTX_PWR_ENTER}" \
@@ -858,12 +865,12 @@ DRM2KGSL_PWR_CONSTRAINT_MIN_RATE="\${DRM2KGSL_PWR_MIN_RATE}" \
     \${EXTRA_AFF} \
     --virt-cpufreq-upstream \
     --bios "\${STAGE}/edk2-gunyah.fd" \
-    --block path="\${STAGE}/droidvm-disk.img",ro=true \
-    --virtio-mmio-block "\${STAGE}/os.img",ro=true \
-    --virtio-mmio-block "\${STAGE}/systemos.img",ro=true \
-    --virtio-mmio-block "\${STAGE}/app.img",ro=true \
-    --virtio-mmio-block "\${STAGE}/data.img",ro=false \
-    --virtio-mmio-block "\${STAGE}/data.seed",ro=true \
+    --block path="\${STAGE}/droidvm-disk.img",ro=true\${BLK_DIRECT} \
+    --virtio-mmio-block "\${STAGE}/os.img",ro=true\${BLK_DIRECT} \
+    --virtio-mmio-block "\${STAGE}/systemos.img",ro=true\${BLK_DIRECT} \
+    --virtio-mmio-block "\${STAGE}/app.img",ro=true\${BLK_DIRECT} \
+    --virtio-mmio-block "\${STAGE}/data.img",ro=false\${BLK_DIRECT} \
+    --virtio-mmio-block "\${STAGE}/data.seed",ro=true\${BLK_DIRECT} \
     --virtio-mmio-edge-irq \
     --simplefb width=1080,height=2340 \
     --virtio-mmio-gpu \
