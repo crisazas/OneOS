@@ -40,14 +40,14 @@ echo "==> Checking ADB and root..."
 adb shell 'su -c id' | grep -q 'uid=0' || { echo "ERROR: root not active on S25." >&2; exit 1; }
 
 echo "==> Staging unified on-device KMS runner (${STAGE}/run-kms.sh)..."
-STAGE_ARGS=(--full --cpus 8 --thermal auto --max-mem 9216 --parcel-mb 512 --coalesce-mb 192 --stage-only)
+STAGE_ARGS=(--full --cpus 8 --thermal auto --max-mem 9216 --parcel-mb 512 --coalesce-mb 320 --return-mode soft-reboot --stage-only)
 [ "${PUSH_BINS}" = "0" ] && STAGE_ARGS=(--no-push "${STAGE_ARGS[@]}")
 "${SCRIPT_DIR}/oneos-ios-kms.sh" "${STAGE_ARGS[@]}"
 
 echo "==> Installing KernelSU module to ${MOD_DST}..."
 TMP_STAGE="/data/local/tmp/oneos-ios-ksu-stage"
 adb shell "rm -rf ${TMP_STAGE} && mkdir -p ${TMP_STAGE}"
-for f in module.prop settings.conf service.sh action.sh uninstall.sh; do
+for f in module.prop settings.conf service.sh boot-completed.sh action.sh uninstall.sh; do
     adb push "${MOD_SRC}/${f}" "${TMP_STAGE}/${f}" >/dev/null
 done
 
@@ -56,6 +56,7 @@ set -e
 mkdir -p ${MOD_DST}
 cp ${TMP_STAGE}/module.prop ${MOD_DST}/module.prop
 cp ${TMP_STAGE}/service.sh ${MOD_DST}/service.sh
+cp ${TMP_STAGE}/boot-completed.sh ${MOD_DST}/boot-completed.sh
 cp ${TMP_STAGE}/action.sh ${MOD_DST}/action.sh
 cp ${TMP_STAGE}/uninstall.sh ${MOD_DST}/uninstall.sh
 if [ \"${RESET_CONF}\" = \"1\" ] || [ ! -f ${MOD_DST}/settings.conf ]; then
@@ -65,9 +66,10 @@ if [ \"${ENABLE_AUTO}\" = \"1\" ]; then
     sed -i \"s/^AUTO_BOOT_IOS=.*/AUTO_BOOT_IOS=1/\" ${MOD_DST}/settings.conf
 fi
 chmod 0644 ${MOD_DST}/module.prop ${MOD_DST}/settings.conf
-chmod 0755 ${MOD_DST}/service.sh ${MOD_DST}/action.sh ${MOD_DST}/uninstall.sh
+chmod 0755 ${MOD_DST}/service.sh ${MOD_DST}/boot-completed.sh ${MOD_DST}/action.sh ${MOD_DST}/uninstall.sh
 rm -rf ${TMP_STAGE} ${MOD_DST}/disable ${MOD_DST}/remove ${MOD_DST}/boot.stamp ${MOD_DST}/boot.crash
 sh -n ${MOD_DST}/service.sh
+sh -n ${MOD_DST}/boot-completed.sh
 sh -n ${MOD_DST}/action.sh
 sh -n ${MOD_DST}/uninstall.sh
 sh -n ${STAGE}/run-kms.sh

@@ -27,7 +27,7 @@ PLANES="${KMS_PLANES:-single}"          # single (1080x2340) | split (QHD+)
 ENABLE_AUDIO=0
 ENABLE_CAMERA=0
 DIRECT_IO="${DIRECT_IO:-0}"             # O_DIRECT on APFS images (0=buffered + post-boot page-cache drop; Android f2fs O_DIRECT rejects unaligned XNU DMA iov_base)
-RETURN_MODE="${RETURN_MODE:-fast}"      # fast (in-place HAL/zygote restart) | soft-reboot (ksud soft-reboot clean userspace restart)
+RETURN_MODE="${RETURN_MODE:-soft-reboot}" # soft-reboot (ksud soft-reboot clean userspace restart) | fast (in-place HAL/zygote restart)
 DISABLE_ZRAM=1                          # swapoff+reset zram0 during harvest, then 10 GiB RAM-only zram0 for crosvm Phase 2
 TEMP_ZRAM_BYTES="${TEMP_ZRAM_BYTES:-10737418240}" # 10 GiB RAM-only zram0 (works with RAM Plus ON or OFF)
 PUSH=1
@@ -52,7 +52,7 @@ Options:
   --camera                  Keep vendor camera HAL running (default: stopped while iOS runs)
   --direct                  Enable O_DIRECT on 4 KiB APFS images (experimental; f2fs rejects unaligned DMA)
   --no-direct               Disable O_DIRECT on guest disk images (default)
-  --return-mode fast|soft-reboot  How to return to One UI (default: fast)
+  --return-mode fast|soft-reboot  How to return to One UI (default: soft-reboot)
   --keep-zram               Do not touch zram0 during full-mode RAM harvest
   --no-push                 Skip pushing crosvm/udmabuf/sentinel/boot disk
   --stage-only              Push/generate on-device run-kms.sh without launching
@@ -953,7 +953,7 @@ CROSVM_PID=\$!
 echo "\${CROSVM_PID}" > "\${STAGE}/crosvm.pid"
 
 # Post-boot watcher: once iOS reaches zero-copy GPU scanout, clear KernelSU crash-guard
-# stamp and drop host page cache (echo 1) to free ~1.4-1.6 GiB of duplicated APFS read cache.
+# stamp and drop host page cache (echo 1) at +5s and +45s to free ~1.5-2.3 GiB of duplicated APFS read cache.
 (
     _w=0
     while [ "\$_w" -lt 60 ] && kill -0 "\${CROSVM_PID}" 2>/dev/null; do
@@ -961,6 +961,8 @@ echo "\${CROSVM_PID}" > "\${STAGE}/crosvm.pid"
             rm -f "\${KSU_BOOT_DIR}/boot.stamp" 2>/dev/null || true
             sleep 5
             echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true
+            sleep 40
+            kill -0 "\${CROSVM_PID}" 2>/dev/null && echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true
             break
         fi
         _w=\$((_w + 1)); sleep 2

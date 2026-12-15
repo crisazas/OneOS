@@ -7,6 +7,9 @@ LOG="${STAGE}/logs/ksu-boot.log"
 CONF="${MODDIR}/settings.conf"
 ONCE_FLAG="${STAGE}/boot-to-ios.once"
 RETURN_ONEUI_FLAG="${STAGE}/return-to-oneui.once"
+RETURNED_TS="${STAGE}/.returned-oneui.ts"
+HANDLED_TS="${STAGE}/.boot-handled.ts"
+STAGE_SRC="${1:-service}"
 STAMP="${MODDIR}/boot.stamp"
 CRASH="${MODDIR}/boot.crash"
 
@@ -20,11 +23,31 @@ AUTO_BOOT_IOS=0
 BOOT_CANCEL_WAIT=3
 [ -f "${CONF}" ] && . "${CONF}"
 
+NOW="$(date +%s 2>/dev/null || echo 0)"
+
 # One-shot return from iOS via RETURN_MODE=soft-reboot: skip auto-boot without tripping crash-guard
 if [ -f "${RETURN_ONEUI_FLAG}" ]; then
     rm -f "${RETURN_ONEUI_FLAG}" 2>/dev/null || true
-    log "One-shot return-to-oneui flag detected -> continuing to One UI cleanly."
+    echo "${NOW}" > "${RETURNED_TS}" 2>/dev/null || true
+    log "One-shot return-to-oneui flag detected (${STAGE_SRC}) -> continuing to One UI cleanly."
     exit 0
+fi
+if [ -f "${RETURNED_TS}" ]; then
+    _rts="$(cat "${RETURNED_TS}" 2>/dev/null || echo 0)"
+    _rdiff=$((NOW - _rts))
+    if [ "${_rdiff}" -ge 0 ] && [ "${_rdiff}" -lt 60 ] 2>/dev/null; then
+        log "Recent return-to-oneui (${_rdiff}s ago, ${STAGE_SRC}) -> skipping auto-boot."
+        exit 0
+    fi
+fi
+
+# Prevent duplicate triggers if both service.sh and boot-completed.sh fire during late-load
+if [ -f "${HANDLED_TS}" ]; then
+    _hts="$(cat "${HANDLED_TS}" 2>/dev/null || echo 0)"
+    _hdiff=$((NOW - _hts))
+    if [ "${_hdiff}" -ge 0 ] && [ "${_hdiff}" -lt 60 ] 2>/dev/null; then
+        exit 0
+    fi
 fi
 
 TRIGGER=""
@@ -36,7 +59,8 @@ elif [ "${AUTO_BOOT_IOS}" = "1" ]; then
 fi
 
 [ -n "${TRIGGER}" ] || exit 0
-log "Triggered (mode=${TRIGGER})"
+echo "${NOW}" > "${HANDLED_TS}" 2>/dev/null || true
+log "Triggered (mode=${TRIGGER}, stage=${STAGE_SRC})"
 
 # Crash-guard: if previous boot attempt left boot.stamp or boot.crash, do NOT boot-loop
 if [ -f "${STAMP}" ] || [ -f "${CRASH}" ]; then
