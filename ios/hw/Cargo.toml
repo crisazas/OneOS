@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "oneos-hw-bridge"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libc = "0.2"
+onebridges = { path = "../../out/ios/src/OneiOS/runtime/bridges" }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = "symbols"
+panic = "abort"

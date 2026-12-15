@@ -1,0 +1,491 @@
+// SPDX-License-Identifier: Apache-2.0
+//! HAL-free host hardware bridge daemon for OneOS iOS on Qualcomm Gunyah
+//! (`crosvm --virtio-mmio-bridge PATH`, `/arm-io/bridge`, `device_id = 0x4f42`).
+//!
+//! Talks directly to Linux kernel sysfs/evdev interfaces (zero Android HALs / Binder):
+//!   - Backlight & display power: `/sys/class/backlight/*` (+ Samsung touch IC sleep)
+//!   - Ambient Light Sensor:      `/dev/input/event*` (`als_rear`, non-grabbing)
+//!   - Battery:                   `/sys/class/power_supply/battery/*`
+//!   - Thermal:                   `/sys/class/thermal/thermal_zone*` (read-only reporting)
+//!   - Haptics / Taptic Engine:   `/dev/input/event*` (`sec_vibrator_inputff`, `EVIOCSFF`)
+
+use std::ffi::CString;
+use std::fs;
+use std::io;
+use std::mem;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use onebridges::battery::{self, Battery};
+use onebridges::brightness::{self, AlsSample, Bright};
+use onebridges::haptics::Haptic;
+use onebridges::hw::Backend;
+use onebridges::proto::*;
+use onebridges::thermal::{self, Thermal};
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_sig: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+struct Sender {
+    fd: Mutex<Option<RawFd>>,
+}
+
+impl Sender {
+    fn new() -> Self {
+        Self { fd: Mutex::new(None) }
+    }
+
+    fn set(&self, fd: Option<RawFd>) {
+        if let Ok(mut g) = self.fd.lock() {
+            *g = fd;
+        }
+    }
+
+    fn send(&self, channel: u16, kind: u16, payload: &[u8]) {
+        if payload.len() > OB_MAX_PAYLOAD as usize {
+            return;
+        }
+        let header = ObHeader { channel, kind, length: payload.len() as u32 };
+        let mut pkt = Vec::with_capacity(ObHeader::SIZE + payload.len());
+        pkt.extend_from_slice(&header.to_bytes());
+        pkt.extend_from_slice(payload);
+
+        let fd = match self.fd.lock() {
+            Ok(g) => *g,
+            Err(_) => None,
+        };
+        if let Some(fd) = fd {
+            let ret = unsafe {
+                libc::send(
+                    fd,
+                    pkt.as_ptr() as *const libc::c_void,
+                    pkt.len(),
+                    libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+                )
+            };
+            if ret < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::WouldBlock && err.kind() != io::ErrorKind::BrokenPipe {
+                    eprintln!("[hw-bridge] send ch={channel} kind={kind} failed: {err}");
+                }
+            }
+        }
+    }
+}
+
+fn battery_message(b: &battery::Sample) -> Vec<u8> {
+    let flag = |on: bool, f: u32| if on { f } else { 0 };
+    ObBatteryState {
+        flags: flag(b.present, OB_BATTERY_PRESENT)
+            | flag(b.plugged, OB_BATTERY_PLUGGED)
+            | flag(b.charging, OB_BATTERY_CHARGING)
+            | flag(b.full, OB_BATTERY_FULL),
+        percent: b.percent,
+        temp_deci_c: b.temp_deci_c,
+        voltage_mv: b.voltage_mv,
+        current_ma: b.current_ma,
+        full_mah: b.full_mah,
+        design_mah: b.design_mah,
+        cycles: b.cycles,
+        minutes: b.minutes,
+    }
+    .to_bytes()
+}
+
+fn thermal_message(t: &thermal::State) -> Vec<u8> {
+    let r = &t.raw;
+    ObThermalState {
+        level: t.level,
+        reason: t.reason,
+        host_step: t.cap,
+        case_temp: r.skin,
+        soc: r.soc,
+        cpu: r.cpu,
+        gpu: r.gpu,
+        ddr: r.ddr,
+        xo: r.xo,
+        board: r.ap,
+        battery: r.battery,
+    }
+    .to_bytes()
+}
+
+fn send_bright_state(tx: &Sender, b: &Bright) {
+    let info = b.info();
+    let min_millinits = if info.ceiling != 0 {
+        u64::from(info.max_nits) * 1000 * u64::from(info.floor) / u64::from(info.ceiling)
+    } else {
+        0
+    };
+    let flags = if info.panel { OB_BRIGHT_HAS_PANEL } else { 0 }
+        | if info.als { OB_BRIGHT_HAS_ALS } else { 0 };
+    let state = ObBrightState {
+        flags,
+        max_nits: info.max_nits,
+        min_millinits: min_millinits as u32,
+        level: b.level(),
+    };
+    tx.send(OB_CH_BRIGHTNESS, OB_BRIGHT_STATE, &state.to_bytes());
+}
+
+struct Bridges {
+    bright: Option<Bright>,
+    battery: Option<Battery>,
+    thermal: Option<Thermal>,
+    haptic: Option<Haptic>,
+}
+
+impl Bridges {
+    fn channel_mask(&self) -> u32 {
+        let bit = |on: bool, ch: u16| if on { 1u32 << ch } else { 0 };
+        (1u32 << OB_CH_CONTROL)
+            | bit(self.haptic.is_some(), OB_CH_HAPTIC)
+            | bit(self.bright.is_some(), OB_CH_BRIGHTNESS)
+            | bit(self.battery.is_some(), OB_CH_BATTERY)
+            | bit(self.thermal.is_some(), OB_CH_THERMAL)
+    }
+
+    fn dispatch(&self, tx: &Arc<Sender>, raw: &[u8]) {
+        let Some(h) = ObHeader::parse(raw) else {
+            return;
+        };
+        let end = ObHeader::SIZE.saturating_add(h.length as usize);
+        if end > raw.len() {
+            return;
+        }
+        let payload = &raw[ObHeader::SIZE..end];
+
+        match h.channel {
+            OB_CH_CONTROL if h.kind == OB_CTL_HELLO => {
+                let channels = self.channel_mask();
+                let reply = if self.haptic.as_ref().is_some_and(|hp| hp.impacts_available()) {
+                    ObCtlHelloExt {
+                        version: OB_PROTO_VERSION,
+                        channels,
+                        features: OB_FEAT_HAPTIC_IMPACT,
+                    }
+                    .to_bytes()
+                } else {
+                    ObCtlHello { version: OB_PROTO_VERSION, channels }.to_bytes()
+                };
+                eprintln!("[hw-bridge] HELLO answered: channels={channels:#x}");
+                tx.send(OB_CH_CONTROL, OB_CTL_HELLO, &reply);
+            }
+            OB_CH_HAPTIC => {
+                let Some(haptic) = &self.haptic else { return };
+                match h.kind {
+                    OB_HAPTIC_VIB => {
+                        if let Some(v) = ObHapticVib::parse(payload) {
+                            haptic.vib(v.on_ms, v.intensity.into(), v.frequency_hz.into());
+                        }
+                    }
+                    OB_HAPTIC_STOP => haptic.stop(),
+                    OB_HAPTIC_IMPACT
+                        if payload.len() == ObHapticImpact::SIZE && haptic.impacts_available() =>
+                    {
+                        let impact = ObHapticImpact::read_from(payload);
+                        if (OB_IMPACT_LIGHT..=OB_IMPACT_HEAVY).contains(&impact.kind) {
+                            let _ = haptic.impact(impact.kind);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            OB_CH_BRIGHTNESS => {
+                let Some(b) = &self.bright else { return };
+                match h.kind {
+                    OB_BRIGHT_SET => {
+                        if let Some(set) = ObBrightSet::parse(payload) {
+                            b.set(set.level, set.flags & OB_BRIGHT_LINEAR != 0, set.fade_ms);
+                        }
+                    }
+                    OB_BRIGHT_POWER => {
+                        if let Some(p) = ObBrightPower::parse(payload) {
+                            let why = if p.source == OB_POWER_FRAMEBUFFER {
+                                "the framebuffer's power request"
+                            } else {
+                                "the guest"
+                            };
+                            b.display(p.on != 0, Some(why));
+                        }
+                    }
+                    OB_BRIGHT_QUERY => {
+                        send_bright_state(tx, b);
+                        let tx_cb = Arc::clone(tx);
+                        b.listen(Some(Arc::new(move |s: &AlsSample| {
+                            let als = ObBrightAls {
+                                millilux: s.millilux,
+                                clear: s.clear,
+                                ir: s.ir,
+                                uv: s.uv,
+                            };
+                            tx_cb.send(OB_CH_BRIGHTNESS, OB_BRIGHT_ALS, &als.to_bytes());
+                        })));
+                    }
+                    _ => {}
+                }
+            }
+            OB_CH_BATTERY if h.kind == OB_BATTERY_QUERY => {
+                let Some(bat) = &self.battery else { return };
+                let sample = bat.query().unwrap_or_else(|last| last);
+                tx.send(OB_CH_BATTERY, OB_BATTERY_STATE, &battery_message(&sample));
+                let tx_cb = Arc::clone(tx);
+                bat.listen(Some(Arc::new(move |b: &battery::Sample| {
+                    tx_cb.send(OB_CH_BATTERY, OB_BATTERY_STATE, &battery_message(b));
+                })));
+            }
+            OB_CH_THERMAL if h.kind == OB_THERMAL_QUERY => {
+                let Some(t) = &self.thermal else { return };
+                let state = t.get();
+                let tx_cb = Arc::clone(tx);
+                t.on_report(Some(Arc::new(move |s: &thermal::State| {
+                    tx_cb.send(OB_CH_THERMAL, OB_THERMAL_STATE, &thermal_message(s));
+                })));
+                tx.send(OB_CH_THERMAL, OB_THERMAL_STATE, &thermal_message(&state));
+            }
+            _ => {}
+        }
+    }
+
+    fn clear_listeners(&self) {
+        if let Some(b) = &self.bright {
+            b.listen(None);
+        }
+        if let Some(bat) = &self.battery {
+            bat.listen(None);
+        }
+        if let Some(t) = &self.thermal {
+            t.on_report(None);
+        }
+    }
+
+    fn shutdown(&self) {
+        self.clear_listeners();
+        if let Some(h) = &self.haptic {
+            h.shutdown();
+        }
+        if let Some(b) = &self.bright {
+            b.shutdown();
+        }
+    }
+}
+
+fn bind_seqpacket(path: &Path) -> io::Result<OwnedFd> {
+    let _ = fs::remove_file(path);
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    let mut addr: libc::sockaddr_un = unsafe { mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let cpath = CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in socket path"))?;
+    let bytes = cpath.as_bytes_with_nul();
+    if bytes.len() > addr.sun_path.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "socket path too long"));
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        addr.sun_path[i] = b as libc::c_char;
+    }
+
+    let addr_len = (mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len()) as libc::socklen_t;
+    if unsafe { libc::bind(owned.as_raw_fd(), &addr as *const _ as *const libc::sockaddr, addr_len) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::listen(owned.as_raw_fd(), 4) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(owned)
+}
+
+fn poll_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if ret < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    Ok(ret > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0)
+}
+
+fn usage() {
+    eprintln!(
+        "Usage: oneos-hw-bridge --socket PATH [--ready-file PATH] [--no-touch-off]"
+    );
+}
+
+fn main() {
+    let mut socket_path: Option<PathBuf> = None;
+    let mut ready_file: Option<PathBuf> = None;
+    let mut no_touch_off = false;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--socket" => socket_path = args.next().map(PathBuf::from),
+            "--ready-file" => ready_file = args.next().map(PathBuf::from),
+            "--no-touch-off" => no_touch_off = true,
+            "-h" | "--help" => {
+                usage();
+                return;
+            }
+            other => {
+                eprintln!("[hw-bridge] unknown arg: {other}");
+                usage();
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let Some(socket_path) = socket_path else {
+        eprintln!("[hw-bridge] --socket is required");
+        usage();
+        std::process::exit(2);
+    };
+
+    unsafe {
+        libc::signal(libc::SIGINT, on_signal as *const () as usize);
+        libc::signal(libc::SIGTERM, on_signal as *const () as usize);
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+
+    // Open all 4 bridges strictly with Backend::Samsung (direct Linux sysfs/evdev, zero Android HALs).
+    let mut b_opts = brightness::Options::from_env();
+    b_opts.backend = Backend::Samsung;
+    b_opts.hold_off = true;
+    if no_touch_off {
+        b_opts.no_touch_off = true;
+    }
+    let bright = Bright::open(&b_opts);
+
+    let mut bat_opts = battery::Options::from_env();
+    bat_opts.backend = Backend::Samsung;
+    let battery = Battery::open(&bat_opts);
+
+    let mut th_opts = thermal::Options::from_env();
+    th_opts.backend = Backend::Samsung;
+    th_opts.cap_off = true; // host thermal guard in oneos-ios-kms.sh owns CPU/GPU caps
+    let thermal = Thermal::open(&th_opts);
+
+    let haptic = Haptic::open_as(None, Backend::Samsung, None);
+
+    let bridges = Bridges { bright, battery, thermal, haptic };
+    let mask = bridges.channel_mask();
+    eprintln!(
+        "[hw-bridge] initialized (HAL-free Samsung direct): channels={mask:#x} bright={} als={} battery={} thermal={} haptic={}",
+        bridges.bright.as_ref().is_some_and(|b| b.info().panel),
+        bridges.bright.as_ref().is_some_and(|b| b.info().als),
+        bridges.battery.is_some(),
+        bridges.thermal.is_some(),
+        bridges.haptic.is_some(),
+    );
+
+    let listener = match bind_seqpacket(&socket_path) {
+        Ok(fd) => fd,
+        Err(e) => {
+            eprintln!("[hw-bridge] bind {} failed: {e}", socket_path.display());
+            bridges.shutdown();
+            std::process::exit(1);
+        }
+    };
+
+    if let Some(rf) = &ready_file {
+        let _ = fs::write(rf, format!("channels={mask:#x}\n"));
+    }
+    eprintln!("[hw-bridge] listening on {}", socket_path.display());
+
+    let tx = Arc::new(Sender::new());
+    let mut buf = [0u8; OB_MAX_MESSAGE as usize];
+
+    while !STOP.load(Ordering::Relaxed) {
+        match poll_readable(listener.as_raw_fd(), 250) {
+            Ok(false) => continue,
+            Err(e) => {
+                eprintln!("[hw-bridge] listener poll error: {e}");
+                break;
+            }
+            Ok(true) => {}
+        }
+
+        let client_fd = unsafe {
+            libc::accept4(
+                listener.as_raw_fd(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                libc::SOCK_CLOEXEC,
+            )
+        };
+        if client_fd < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted && err.kind() != io::ErrorKind::WouldBlock {
+                eprintln!("[hw-bridge] accept4 failed: {err}");
+            }
+            continue;
+        }
+        let client = unsafe { OwnedFd::from_raw_fd(client_fd) };
+        eprintln!("[hw-bridge] crosvm connected (fd={})", client.as_raw_fd());
+        tx.set(Some(client.as_raw_fd()));
+
+        while !STOP.load(Ordering::Relaxed) {
+            match poll_readable(client.as_raw_fd(), 250) {
+                Ok(false) => continue,
+                Err(e) => {
+                    eprintln!("[hw-bridge] client poll error: {e}");
+                    break;
+                }
+                Ok(true) => {}
+            }
+            let n = unsafe {
+                libc::recv(
+                    client.as_raw_fd(),
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                    0,
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                eprintln!("[hw-bridge] recv error: {err}");
+                break;
+            }
+            if n == 0 {
+                eprintln!("[hw-bridge] crosvm disconnected");
+                break;
+            }
+            bridges.dispatch(&tx, &buf[..n as usize]);
+        }
+
+        tx.set(None);
+        bridges.clear_listeners();
+    }
+
+    eprintln!("[hw-bridge] shutting down cleanly...");
+    bridges.shutdown();
+    let _ = fs::remove_file(&socket_path);
+    if let Some(rf) = &ready_file {
+        let _ = fs::remove_file(rf);
+    }
+}

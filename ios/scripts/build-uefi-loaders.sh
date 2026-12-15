@@ -93,6 +93,12 @@ if [ "$(git -C "${DARWINBOOT_DIR}" rev-parse HEAD)" != "${DARWINBOOT_COMMIT}" ];
     git -C "${DARWINBOOT_DIR}" fetch --depth 1 origin "${DARWINBOOT_COMMIT}"
     git -C "${DARWINBOOT_DIR}" checkout -f --detach "${DARWINBOOT_COMMIT}"
 fi
+git -C "${DARWINBOOT_DIR}" checkout -- .
+for p in "${REPO_ROOT}/ios/patches/darwinboot"/*.patch; do
+    [ -f "$p" ] || continue
+    echo "==> Applying DarwinBoot patch $(basename "$p")..."
+    patch -d "${DARWINBOOT_DIR}" -p1 < "$p"
+done
 
 # 4. Build UniXNU.efi (AARCH64 RELEASE)
 echo "==> Building UniXNU.efi (AARCH64 RELEASE, toolchain=${TOOLCHAIN})..."

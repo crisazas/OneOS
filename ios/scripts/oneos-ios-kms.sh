@@ -106,20 +106,20 @@ case "${THERMAL}" in
     auto)
         # 0005+0006 clock hold (95 ms = 11+ frames @120Hz, expires before 2-9 Hz cursor blinks)
         # + 0014 burst-gated vCPU uclamp follow active animations and drop to 0 at idle.
-        # Keep NCTX_PWR_CONSTRAINT=0 and DRM2KGSL_PWR_MIN_RATE=60 (BURST=2 covers gesture start,
-        # sustained >=60 fps animations stay boosted, sparse frames/text stay on governor).
+        # Keep NCTX_PWR_CONSTRAINT=0 and DRM2KGSL_PWR_MIN_RATE=30 (BURST=2 covers gesture start,
+        # sustained >=30 fps animations incl. heavy Safari blurs stay boosted, sparse frames stay on governor).
         # Sustainable SM8750 sweet-spot clocks: 832 MHz Adreno 830 renders iOS UI in ~1.8 ms
         # while cutting peak SoC power ~45% vs 4.47 GHz / 1200 MHz (use --thermal max for peak).
         NCTX_PWR_CONSTRAINT=0
         NCTX_PWR_ENTER=200
         NCTX_PWR_HOLD_MS=95
-        DRM2KGSL_PWR_MIN_RATE=60
+        DRM2KGSL_PWR_MIN_RATE=30
         DRM2KGSL_UCLAMP_MIN=768
         CPU_L0_P0=2918400; CPU_L0_P6=3840000; GPU_L0_MHZ=832
-        CPU_L1_P0=2400000; CPU_L1_P6=3283200; GPU_L1_MHZ=660
-        CPU_L2_P0=1996800; CPU_L2_P6=2649600; GPU_L2_MHZ=525
-        CPU_L3_P0=1555200; CPU_L3_P6=2246400; GPU_L3_MHZ=389
-        BATT_L1_MC=40500; BATT_L2_MC=43000; BATT_L3_MC=45500; BATT_SHUTDOWN_MC=48500
+        CPU_L1_P0=2745600; CPU_L1_P6=3513600; GPU_L1_MHZ=734
+        CPU_L2_P0=2227200; CPU_L2_P6=2841600; GPU_L2_MHZ=607
+        CPU_L3_P0=1785600; CPU_L3_P6=2246400; GPU_L3_MHZ=443
+        BATT_L1_MC=41500; BATT_L2_MC=44500; BATT_L3_MC=46500; BATT_SHUTDOWN_MC=48500
         ;;
     cool)
         NCTX_PWR_CONSTRAINT=0
@@ -177,6 +177,7 @@ BOOT_DISK="${REPO_ROOT}/out/ios/efi/droidvm-disk.img"
 MODS_DIR="${REPO_ROOT}/out/ios/host-mods/android15-6.6"
 SENTINEL_BIN="${REPO_ROOT}/out/ios/display/oneos-ios-drm"
 WIFI_BRIDGE_BIN="${REPO_ROOT}/out/ios/net/oneos-wifi-bridge"
+HW_BRIDGE_BIN="${REPO_ROOT}/out/ios/hw/oneos-hw-bridge"
 
 echo "==> Checking ADB and root..."
 adb shell 'su -c id' | grep -q 'uid=0' || { echo "ERROR: root not active on S25." >&2; exit 1; }
@@ -185,13 +186,17 @@ if [ "${PUSH}" = "1" ]; then
     for f in "${CROSVM}" "${BOOT_DISK}" "${SENTINEL_BIN}" "${MODS_DIR}/udmabuf-gki-6.6.ko"; do
         [ -f "$f" ] || { echo "ERROR: missing build artifact: $f" >&2; exit 1; }
     done
-    echo "==> Staging zero-copy KMS stack (crosvm, udmabuf msm_prime, sentinel, wifi-bridge, boot disk)..."
+    echo "==> Staging zero-copy KMS stack (crosvm, udmabuf msm_prime, sentinel, wifi/hw bridges, boot disk)..."
     adb shell "mkdir -p ${STAGE}/mods ${STAGE}/logs"
     adb push "${CROSVM}" "${STAGE}/crosvm" >/dev/null
     adb push "${SENTINEL_BIN}" "${STAGE}/oneos-ios-drm" >/dev/null
     if [ -f "${WIFI_BRIDGE_BIN}" ]; then
         adb push "${WIFI_BRIDGE_BIN}" "${STAGE}/oneos-wifi-bridge" >/dev/null
         adb shell "chmod 755 ${STAGE}/oneos-wifi-bridge"
+    fi
+    if [ -f "${HW_BRIDGE_BIN}" ]; then
+        adb push "${HW_BRIDGE_BIN}" "${STAGE}/oneos-hw-bridge" >/dev/null
+        adb shell "chmod 755 ${STAGE}/oneos-hw-bridge"
     fi
     adb push "${MODS_DIR}/udmabuf-gki-6.6.ko" "${STAGE}/mods/udmabuf-gki-6.6.ko" >/dev/null
     adb push "${BOOT_DISK}" "${STAGE}/droidvm-disk.img" >/dev/null
@@ -260,6 +265,7 @@ FROZEN_PIDS=""
 SENTINEL_PID=""
 GUARD_PID=""
 WIFI_BRIDGE_PID=""
+HW_BRIDGE_PID=""
 CROSVM_PID=""
 STOPPED_HAL_SVCS=""
 STOPPED_SVCS=""
@@ -317,12 +323,20 @@ restore_oneui() {
         done
         kill -9 "\${WIFI_BRIDGE_PID}" 2>/dev/null || true
     fi
+    if [ -n "\${HW_BRIDGE_PID}" ]; then
+        kill -TERM "\${HW_BRIDGE_PID}" 2>/dev/null || true
+        n=0
+        while [ "\$n" -lt 20 ] && kill -0 "\${HW_BRIDGE_PID}" 2>/dev/null; do
+            n=\$((n + 1)); sleep 0.1
+        done
+        kill -9 "\${HW_BRIDGE_PID}" 2>/dev/null || true
+    fi
     if [ -n "\${GUARD_PID}" ]; then
         kill -TERM "\${GUARD_PID}" 2>/dev/null || true
         sleep 0.2
         kill -9 "\${GUARD_PID}" 2>/dev/null || true
     fi
-    rm -f "\${READY_FILE}" "\${STAGE}/crosvm.pid" "\${STAGE}/kms-guard.pid" "\${STAGE}/wifi-bridge.pid" "\${STAGE}/wifi.ready" "\${STAGE}/wifi.mac"
+    rm -f "\${READY_FILE}" "\${STAGE}/crosvm.pid" "\${STAGE}/kms-guard.pid" "\${STAGE}/wifi-bridge.pid" "\${STAGE}/wifi.ready" "\${STAGE}/wifi.mac" "\${STAGE}/hw-bridge.pid" "\${STAGE}/hw-bridge.sock" "\${STAGE}/hw-bridge.ready"
     [ -w /sys/class/lcd/panel/vrr_lfd ] && echo "client=disp scope=normal fix=0" > /sys/class/lcd/panel/vrr_lfd 2>/dev/null || true
     echo "crosvm_kms" > /sys/power/wake_unlock 2>/dev/null || true
     echo "\${ORIG_SWAPPINESS}" > /proc/sys/vm/swappiness 2>/dev/null || true
@@ -586,6 +600,15 @@ if [ -f "\${STAGE}/wifi-bridge.pid" ]; then
         kill -9 "\${OLDW}" 2>/dev/null || true
     fi
     rm -f "\${STAGE}/wifi-bridge.pid" "\${STAGE}/wifi.ready" "\${STAGE}/wifi.mac"
+fi
+if [ -f "\${STAGE}/hw-bridge.pid" ]; then
+    OLDH="\$(cat "\${STAGE}/hw-bridge.pid" 2>/dev/null || true)"
+    if [ -n "\${OLDH}" ] && kill -0 "\${OLDH}" 2>/dev/null; then
+        kill -TERM "\${OLDH}" 2>/dev/null || true
+        sleep 0.5
+        kill -9 "\${OLDH}" 2>/dev/null || true
+    fi
+    rm -f "\${STAGE}/hw-bridge.pid" "\${STAGE}/hw-bridge.sock" "\${STAGE}/hw-bridge.ready"
 fi
 
 echo "==> Loading Gunyah GKI 6.6 host modules (share, unmovable, kCFI-safe udmabuf msm_prime)..."
@@ -1075,6 +1098,27 @@ if [ "\${ENABLE_WIFI:-1}" = "1" ] && [ -x "\${STAGE}/oneos-wifi-bridge" ]; then
 fi
 EXTRA_AUDIO=""
 [ "\${ENABLE_AUDIO}" = "1" ] && EXTRA_AUDIO="--virtio-mmio-snd --virtio-snd backend=aaudio"
+EXTRA_BRIDGE=""
+if [ -x "\${STAGE}/oneos-hw-bridge" ]; then
+    rm -f "\${STAGE}/hw-bridge.sock" "\${STAGE}/hw-bridge.ready" "\${STAGE}/logs/hw-bridge.log"
+    echo "==> Starting HAL-free hardware bridge (brightness/ALS/battery/thermal/haptics)..."
+    "\${STAGE}/oneos-hw-bridge" \
+        --socket "\${STAGE}/hw-bridge.sock" \
+        --ready-file "\${STAGE}/hw-bridge.ready" \
+        > "\${STAGE}/logs/hw-bridge.log" 2>&1 &
+    HW_BRIDGE_PID=\$!
+    echo "\${HW_BRIDGE_PID}" > "\${STAGE}/hw-bridge.pid"
+    n=0
+    while [ "\$n" -lt 50 ] && [ ! -f "\${STAGE}/hw-bridge.ready" ] && kill -0 "\${HW_BRIDGE_PID}" 2>/dev/null; do
+        n=\$((n + 1)); sleep 0.1
+    done
+    if [ -f "\${STAGE}/hw-bridge.ready" ] && [ -S "\${STAGE}/hw-bridge.sock" ]; then
+        EXTRA_BRIDGE="--virtio-mmio-bridge \${STAGE}/hw-bridge.sock"
+        echo "    Hardware bridge ready: \$(tr -d '\r\n' < "\${STAGE}/hw-bridge.ready")"
+    else
+        echo "    WARNING: Hardware bridge did not become ready (see \${STAGE}/logs/hw-bridge.log); continuing without it"
+    fi
+fi
 EXTRA_AFF=""
 [ -n "\${CPU_AFFINITY}" ] && [ "\${CPU_AFFINITY}" != "none" ] && EXTRA_AFF="--cpu-affinity \${CPU_AFFINITY}"
 
@@ -1124,6 +1168,7 @@ DRM2KGSL_PWR_CONSTRAINT_MIN_RATE="\${DRM2KGSL_PWR_MIN_RATE}" \
     --virtio-mmio-input \${EXTRA_INPUT} \
     \${EXTRA_NET} \
     \${EXTRA_AUDIO} \
+    \${EXTRA_BRIDGE} \
     --dump-device-tree-blob "\${STAGE}/logs/guest-fdt.dtb" \
     --serial type=file,path="\${STAGE}/logs/console.log",hardware=serial,num=1,console=true \
     --serial type=file,path="\${STAGE}/logs/sbsa.log",hardware=sbsa,num=1 \
