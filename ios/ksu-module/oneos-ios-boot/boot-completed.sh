@@ -12,6 +12,11 @@ sleep 2
 # If we returned to One UI via soft-reboot in this kernel session (and no explicit one-shot launch),
 # stay in One UI permanently until cold reboot or explicit Action button launch.
 if [ -f "${SKIP_TMP}" ] && [ ! -f "${STAGE}/boot-to-ios.once" ]; then
+    # Self-heal cameraserver if it raced system_server during soft-reboot and failed to publish media.camera
+    case "$(service check media.camera 2>/dev/null || true)" in
+        *": found"*) ;;
+        *) setprop ctl.restart cameraserver 2>/dev/null || true ;;
+    esac
     exit 0
 fi
 

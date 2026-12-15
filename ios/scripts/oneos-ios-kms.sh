@@ -378,7 +378,7 @@ restore_oneui() {
             if [ -f "\${STAGE}/stopped_svcs.state" ]; then
                 STOPPED_SVCS="\${STOPPED_SVCS} \$(cat "\${STAGE}/stopped_svcs.state" 2>/dev/null || true)"
             fi
-            for s in \${STOPPED_HAL_SVCS} \${STOPPED_SVCS}; do
+            for s in \${STOPPED_HAL_SVCS}; do
                 setprop ctl.start "\$s" 2>/dev/null || true
             done
             rm -f "\${STAGE}/stopped_hals.state" "\${STAGE}/stopped_svcs.state"
