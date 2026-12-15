@@ -10,6 +10,7 @@
 //!   - Haptics / Taptic Engine:   `/dev/input/event*` (`sec_vibrator_inputff`, `EVIOCSFF`)
 
 mod buttons;
+mod motion;
 
 use std::ffi::CString;
 use std::fs;
@@ -25,6 +26,7 @@ use onebridges::brightness::{self, AlsSample, Bright};
 use onebridges::haptics::Haptic;
 use onebridges::hw::Backend;
 use onebridges::proto::*;
+use onebridges::sensors::{self, Kind as SensorKind};
 use onebridges::thermal::{self, Thermal};
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -214,6 +216,7 @@ impl Bridges {
                                 "the guest"
                             };
                             b.display(p.on != 0, Some(why));
+                            sensors::display(p.on != 0);
                         }
                     }
                     OB_BRIGHT_QUERY => {
@@ -332,13 +335,14 @@ fn poll_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
 
 fn usage() {
     eprintln!(
-        "Usage: oneos-hw-bridge --socket PATH [--buttons-socket PATH] [--ready-file PATH] [--no-touch-off]"
+        "Usage: oneos-hw-bridge --socket PATH [--buttons-socket PATH] [--motion-socket PATH] [--ready-file PATH] [--no-touch-off]"
     );
 }
 
 fn main() {
     let mut socket_path: Option<PathBuf> = None;
     let mut buttons_socket: Option<PathBuf> = None;
+    let mut motion_socket: Option<PathBuf> = None;
     let mut ready_file: Option<PathBuf> = None;
     let mut no_touch_off = false;
 
@@ -347,6 +351,7 @@ fn main() {
         match arg.as_str() {
             "--socket" => socket_path = args.next().map(PathBuf::from),
             "--buttons-socket" => buttons_socket = args.next().map(PathBuf::from),
+            "--motion-socket" => motion_socket = args.next().map(PathBuf::from),
             "--ready-file" => ready_file = args.next().map(PathBuf::from),
             "--no-touch-off" => no_touch_off = true,
             "-h" | "--help" => {
@@ -373,10 +378,20 @@ fn main() {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
 
+    // Probe direct Qualcomm SSC QRTR sensor hub first so we know if the front light sensor is available.
+    let ssc_hub = if motion_socket.is_some() {
+        motion::MotionBridge::open_hub()
+    } else {
+        None
+    };
+
     // Open all 4 bridges strictly with Backend::Samsung (direct Linux sysfs/evdev, zero Android HALs).
     let mut b_opts = brightness::Options::from_env();
     b_opts.backend = Backend::Samsung;
     b_opts.hold_off = true;
+    if ssc_hub.as_ref().is_some_and(|h| h.has(SensorKind::Light)) {
+        b_opts.als_external = Some("Qualcomm SSC front light sensor (QRTR)".to_string());
+    }
     if no_touch_off {
         b_opts.no_touch_off = true;
     }
@@ -432,8 +447,37 @@ fn main() {
         None
     };
 
+    let motion_bridge = match (ssc_hub, motion_socket) {
+        (Some(hub), Some(mpath)) => {
+            let light_cb = if hub.has(SensorKind::Light) && bridges.bright.is_some() {
+                let br_als = Arc::clone(&bridges);
+                Some(Arc::new(move |millilux: u32| {
+                    if let Some(b) = &br_als.bright {
+                        b.als_feed(millilux);
+                    }
+                }) as sensors::LightFn)
+            } else {
+                None
+            };
+            match motion::MotionBridge::start(hub, mpath, light_cb) {
+                Ok(mb) => Some(mb),
+                Err(e) => {
+                    eprintln!("[hw-bridge] failed starting motion forwarder: {e}");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+
     if let Some(rf) = &ready_file {
-        let _ = fs::write(rf, format!("channels={mask:#x}\n"));
+        let _ = fs::write(
+            rf,
+            format!(
+                "channels={mask:#x} motion={}\n",
+                if motion_bridge.is_some() { 1 } else { 0 }
+            ),
+        );
     }
     eprintln!("[hw-bridge] listening on {}", socket_path.display());
 
@@ -506,6 +550,9 @@ fn main() {
     }
 
     eprintln!("[hw-bridge] shutting down cleanly...");
+    if let Some(mb) = motion_bridge {
+        mb.shutdown();
+    }
     btn_stop.store(true, Ordering::SeqCst);
     if let Some(h) = btn_handle {
         let _ = h.join();

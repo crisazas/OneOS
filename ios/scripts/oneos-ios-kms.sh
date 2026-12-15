@@ -179,6 +179,7 @@ SENTINEL_BIN="${REPO_ROOT}/out/ios/display/oneos-ios-drm"
 WIFI_BRIDGE_BIN="${REPO_ROOT}/out/ios/net/oneos-wifi-bridge"
 HW_BRIDGE_BIN="${REPO_ROOT}/out/ios/hw/oneos-hw-bridge"
 HW_BUTTONS_CFG="${REPO_ROOT}/ios/hw/buttons-input.json"
+HW_MOTION_CFG="${REPO_ROOT}/ios/hw/motion-input.json"
 
 echo "==> Checking ADB and root..."
 adb shell 'su -c id' | grep -q 'uid=0' || { echo "ERROR: root not active on S25." >&2; exit 1; }
@@ -201,6 +202,9 @@ if [ "${PUSH}" = "1" ]; then
     fi
     if [ -f "${HW_BUTTONS_CFG}" ]; then
         adb push "${HW_BUTTONS_CFG}" "${STAGE}/buttons-input.json" >/dev/null
+    fi
+    if [ -f "${HW_MOTION_CFG}" ]; then
+        adb push "${HW_MOTION_CFG}" "${STAGE}/motion-input.json" >/dev/null
     fi
     adb push "${MODS_DIR}/udmabuf-gki-6.6.ko" "${STAGE}/mods/udmabuf-gki-6.6.ko" >/dev/null
     adb push "${BOOT_DISK}" "${STAGE}/droidvm-disk.img" >/dev/null
@@ -340,7 +344,7 @@ restore_oneui() {
         sleep 0.2
         kill -9 "\${GUARD_PID}" 2>/dev/null || true
     fi
-    rm -f "\${READY_FILE}" "\${STAGE}/crosvm.pid" "\${STAGE}/kms-guard.pid" "\${STAGE}/wifi-bridge.pid" "\${STAGE}/wifi.ready" "\${STAGE}/wifi.mac" "\${STAGE}/hw-bridge.pid" "\${STAGE}/hw-bridge.sock" "\${STAGE}/hw-bridge.ready" "\${STAGE}/buttons.sock"
+    rm -f "\${READY_FILE}" "\${STAGE}/crosvm.pid" "\${STAGE}/kms-guard.pid" "\${STAGE}/wifi-bridge.pid" "\${STAGE}/wifi.ready" "\${STAGE}/wifi.mac" "\${STAGE}/hw-bridge.pid" "\${STAGE}/hw-bridge.sock" "\${STAGE}/hw-bridge.ready" "\${STAGE}/buttons.sock" "\${STAGE}/motion.sock"
     [ -w /sys/class/lcd/panel/vrr_lfd ] && echo "client=disp scope=normal fix=0" > /sys/class/lcd/panel/vrr_lfd 2>/dev/null || true
     echo "crosvm_kms" > /sys/power/wake_unlock 2>/dev/null || true
     echo "\${ORIG_SWAPPINESS}" > /proc/sys/vm/swappiness 2>/dev/null || true
@@ -612,7 +616,7 @@ if [ -f "\${STAGE}/hw-bridge.pid" ]; then
         sleep 0.5
         kill -9 "\${OLDH}" 2>/dev/null || true
     fi
-    rm -f "\${STAGE}/hw-bridge.pid" "\${STAGE}/hw-bridge.sock" "\${STAGE}/hw-bridge.ready" "\${STAGE}/buttons.sock"
+    rm -f "\${STAGE}/hw-bridge.pid" "\${STAGE}/hw-bridge.sock" "\${STAGE}/hw-bridge.ready" "\${STAGE}/buttons.sock" "\${STAGE}/motion.sock"
 fi
 
 echo "==> Loading Gunyah GKI 6.6 host modules (share, unmovable, kCFI-safe udmabuf msm_prime)..."
@@ -756,8 +760,8 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
         fi
     done
 
-    # Modular vendor HAL stop (only unused HALs; never touches vold/servicemanager/adbd/lmkd/keystore2/netd/thermal)
-    HAL_PAT='media[.-]c2|media[.-]codec|biometrics[.-]face|biometrics[.-]fingerprint|fingerprint-default'
+    # Modular vendor HAL stop (only unused HALs; never touches vold/servicemanager/adbd/lmkd/keystore2/netd/thermal/sscrpcd)
+    HAL_PAT='media[.-]c2|media[.-]codec|biometrics[.-]face|biometrics[.-]fingerprint|fingerprint-default|sensors[.-]hal[.-]multihal|sensors[.-]multihal'
     [ "\${ENABLE_CAMERA}" = "0" ] && HAL_PAT="\${HAL_PAT}|camera[.-]provider"
     [ "\${ENABLE_AUDIO}" = "0" ] && HAL_PAT="\${HAL_PAT}|audio-hal|audiohalservice|secaudiohal"
     for s in \$(getprop | sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[running\]\$/\1/p' | grep -E "\${HAL_PAT}" || true); do
@@ -1104,19 +1108,20 @@ EXTRA_AUDIO=""
 [ "\${ENABLE_AUDIO}" = "1" ] && EXTRA_AUDIO="--virtio-mmio-snd --virtio-snd backend=aaudio"
 EXTRA_BRIDGE=""
 if [ -x "\${STAGE}/oneos-hw-bridge" ]; then
-    rm -f "\${STAGE}/hw-bridge.sock" "\${STAGE}/hw-bridge.ready" "\${STAGE}/buttons.sock" "\${STAGE}/logs/hw-bridge.log"
-    echo "==> Starting HAL-free hardware bridge (brightness/ALS/battery/thermal/haptics + chord-safe buttons)..."
-    HW_BTN_ARGS=""
-    [ -f "\${STAGE}/buttons-input.json" ] && HW_BTN_ARGS="--buttons-socket \${STAGE}/buttons.sock"
+    rm -f "\${STAGE}/hw-bridge.sock" "\${STAGE}/hw-bridge.ready" "\${STAGE}/buttons.sock" "\${STAGE}/motion.sock" "\${STAGE}/logs/hw-bridge.log"
+    echo "==> Starting HAL-free hardware bridge (brightness/ALS/battery/thermal/haptics + buttons + QRTR SSC sensors)..."
+    HW_EXTRA_ARGS=""
+    [ -f "\${STAGE}/buttons-input.json" ] && HW_EXTRA_ARGS="\${HW_EXTRA_ARGS} --buttons-socket \${STAGE}/buttons.sock"
+    [ -f "\${STAGE}/motion-input.json" ] && HW_EXTRA_ARGS="\${HW_EXTRA_ARGS} --motion-socket \${STAGE}/motion.sock"
     "\${STAGE}/oneos-hw-bridge" \
         --socket "\${STAGE}/hw-bridge.sock" \
-        \${HW_BTN_ARGS} \
+        \${HW_EXTRA_ARGS} \
         --ready-file "\${STAGE}/hw-bridge.ready" \
         > "\${STAGE}/logs/hw-bridge.log" 2>&1 &
     HW_BRIDGE_PID=\$!
     echo "\${HW_BRIDGE_PID}" > "\${STAGE}/hw-bridge.pid"
     n=0
-    while [ "\$n" -lt 50 ] && [ ! -f "\${STAGE}/hw-bridge.ready" ] && kill -0 "\${HW_BRIDGE_PID}" 2>/dev/null; do
+    while [ "\$n" -lt 80 ] && [ ! -f "\${STAGE}/hw-bridge.ready" ] && kill -0 "\${HW_BRIDGE_PID}" 2>/dev/null; do
         n=\$((n + 1)); sleep 0.1
     done
     if [ -f "\${STAGE}/hw-bridge.ready" ] && [ -S "\${STAGE}/hw-bridge.sock" ]; then
@@ -1124,7 +1129,10 @@ if [ -x "\${STAGE}/oneos-hw-bridge" ]; then
         if [ -S "\${STAGE}/buttons.sock" ] && [ -f "\${STAGE}/buttons-input.json" ]; then
             EXTRA_INPUT="\${EXTRA_INPUT} --input custom[path=\${STAGE}/buttons.sock,config-path=\${STAGE}/buttons-input.json]"
         fi
-        echo "    Hardware bridge ready: \$(tr -d '\r\n' < "\${STAGE}/hw-bridge.ready") (buttons=\$([ -S "\${STAGE}/buttons.sock" ] && echo on || echo off))"
+        if [ -S "\${STAGE}/motion.sock" ] && [ -f "\${STAGE}/motion-input.json" ]; then
+            EXTRA_INPUT="\${EXTRA_INPUT} --input custom[path=\${STAGE}/motion.sock,config-path=\${STAGE}/motion-input.json]"
+        fi
+        echo "    Hardware bridge ready: \$(tr -d '\r\n' < "\${STAGE}/hw-bridge.ready") (buttons=\$([ -S "\${STAGE}/buttons.sock" ] && echo on || echo off), motion=\$([ -S "\${STAGE}/motion.sock" ] && echo on || echo off))"
     else
         echo "    WARNING: Hardware bridge did not become ready (see \${STAGE}/logs/hw-bridge.log); continuing without it"
     fi
