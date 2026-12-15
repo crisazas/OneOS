@@ -65,6 +65,8 @@ def patch_adt(
     artwork_subtype: int | None = None,
     display_scale: int | None = None,
     corner_radius: int | None = None,
+    memory_class: int | None = None,
+    clean_promax_identity: bool = False,
     ssd_io_throttle: bool = True,
 ) -> None:
     raw = adt_path.read_bytes()
@@ -93,10 +95,48 @@ def patch_adt(
             chosen["props"].append(["display-scale", 4, val])
         changes.append(f"/chosen/display-scale={display_scale}")
 
-    if artwork_subtype is not None or corner_radius is not None:
+    if artwork_subtype is not None or corner_radius is not None or memory_class is not None or clean_promax_identity:
         product = next((c for c in root["children"] if node_name(c) == "product"), None)
         if product is None:
             raise ValueError("ADT missing /product")
+        if clean_promax_identity:
+            # Strip iPhone 17 Pro Max (440 pt) chassis/layout flags so UIKit/UIKeyboardDockView
+            # lays out natively for 1179x2556 @3x (393x852 pt) instead of centering a 440 pt dock.
+            # Also match host sRGB framebuffer gamut so CoreAnimation skips P3->sRGB conversion.
+            drop_keys = {
+                "large-format-phone",
+                "framebuffer-identifier",
+                "chrome-identifier",
+                "compatible-device-fallback",
+                "sub-product-type",
+                "fdr-product-type",
+                "unique-model",
+                "baseband-chipset",
+            }
+            before = len(product["props"])
+            product["props"] = [p for p in product["props"] if p[0] not in drop_keys]
+            dropped = before - len(product["props"])
+            for key, text in [
+                ("product-name", b"iPhone\0"),
+                ("product-description", b"OneOS iOS\0"),
+                ("artwork-display-gamut", b"sRGB\0"),
+            ]:
+                existing = next((p for p in product["props"] if p[0] == key), None)
+                if existing is not None:
+                    existing[1] = len(text)
+                    existing[2] = text
+                else:
+                    product["props"].append([key, len(text), text])
+            changes.append(f"cleaned /product ProMax identity (-{dropped} keys, gamut=sRGB)")
+        if memory_class is not None:
+            val = struct.pack("<I", memory_class)
+            existing = next((p for p in product["props"] if p[0] == "device-perf-memory-class"), None)
+            if existing is not None:
+                existing[1] = 4
+                existing[2] = val
+            else:
+                product["props"].append(["device-perf-memory-class", 4, val])
+            changes.append(f"/product/device-perf-memory-class={memory_class}")
         if artwork_subtype is not None:
             val = struct.pack("<I", artwork_subtype)
             existing = next((p for p in product["props"] if p[0] == "artwork-device-subtype"), None)
@@ -209,6 +249,8 @@ def main() -> int:
     ap.add_argument("--artwork-subtype", type=int, default=None, help="Set /product/artwork-device-subtype (e.g. 2556 for 1179x2556 @3x)")
     ap.add_argument("--display-scale", type=int, default=None, help="Set /chosen/display-scale (e.g. 3 for @3x)")
     ap.add_argument("--corner-radius", type=int, default=None, help="Set /product/display-corner-radius in points (e.g. 39 for S25/S26)")
+    ap.add_argument("--memory-class", type=int, default=None, help="Set /product/device-perf-memory-class (e.g. 8 for ~8 GiB VM)")
+    ap.add_argument("--clean-promax-identity", action="store_true", help="Strip iPhone Pro Max /product layout keys (large-format-phone, etc.) and set sRGB gamut")
     ap.add_argument("--tc-out", type=Path, help="Output merged multi-trustcache file")
     ap.add_argument("--base-tc", type=Path, nargs="*", default=[], help="Base raw v2 trustcache files")
     ap.add_argument("--cdhashes", type=Path, nargs="*", default=[], help="Owner .cdhashes or .json files")
@@ -220,6 +262,8 @@ def main() -> int:
             artwork_subtype=args.artwork_subtype,
             display_scale=args.display_scale,
             corner_radius=args.corner_radius,
+            memory_class=args.memory_class,
+            clean_promax_identity=args.clean_promax_identity,
         )
 
     if args.tc_out:
