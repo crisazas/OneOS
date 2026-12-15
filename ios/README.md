@@ -29,15 +29,15 @@ Unlike userspace `xnuhost`, XNU executes directly in **hardware EL1** and iOS ap
 
 ---
 
-## Upstream Contributions
+## Upstream PRs
 
-Every fix discovered during this S25 bring-up has been contributed back upstream:
+Patches submitted upstream for `SM-S931B` / Gunyah compatibility:
 
-- **[`UniXNU/UniXNU#376`](https://github.com/UniXNU/UniXNU/pull/376)** (mirrored at [`Droid-VM/UniXNU#1`](https://github.com/Droid-VM/UniXNU/pull/1)) — Raise 4 KiB bootstrap page-table pool (`BOOTSTRAP_TABLE_SIZE`) from `16` (7 GiB cap) to `34` pages (up to **15 GiB** contiguous guest RAM above `0x240000000`).
-- **[`Droid-VM/crosvm#29`](https://github.com/Droid-VM/crosvm/pull/29)** — Prepare `boot`, `SharedFramebuffer`, and `Drm2KgslPool` before `SharedGuestRam` (`100% pool-served` FB) and cap 2 MiB `MADV_HUGEPAGE`/`MADV_COLLAPSE` to `gh_hugepage_reserve` `pool_avail` (eliminating `reclaim_throttle` CMA livelock: `343 s → 178–598 ms`, unlocking up to `1,536 MiB` coalesced tail).
-- **[`Droid-VM/crosvm#28`](https://github.com/Droid-VM/crosvm/pull/28)** — Accept Samsung `...xcmdHS` command-mode DRM names (`1080x2340x120xcmdHS`) in `--kms-display` and define `SYS_PIDFD_OPEN=434` on Android NDK.
-- **[`Droid-VM/gunyah_host_mod#1`](https://github.com/Droid-VM/gunyah_host_mod/pull/1)** — Runtime ARM64 kCFI prologue hash guard (`ukv_same_cfi()`) for Qualcomm `mem_buf_*` symbols in `udmabuf msm_prime`.
-- **[`akshaynexus/OneiOS#293`](https://github.com/akshaynexus/OneiOS/pull/293)** — Live `SM-S931B` (`S931BXXUCDZIF`) hardware facts, first phone-verified `/dev/gunyah` 120 Hz native-EL1 boot report, and S25 SSRM/thermal/CMA findings.
+- [`UniXNU/UniXNU#376`](https://github.com/UniXNU/UniXNU/pull/376) ([`Droid-VM/UniXNU#1`](https://github.com/Droid-VM/UniXNU/pull/1)) — 4 KiB bootstrap page-table pool (`BOOTSTRAP_TABLE_SIZE=34`) for >7 GiB RAM.
+- [`Droid-VM/crosvm#29`](https://github.com/Droid-VM/crosvm/pull/29) — Prepare `boot` / `SharedFramebuffer` / `Drm2KgslPool` before `SharedGuestRam` and cap 2 MiB collapse to `gh_hugepage_reserve` `pool_avail`.
+- [`Droid-VM/crosvm#28`](https://github.com/Droid-VM/crosvm/pull/28) — Samsung `cmdHS` KMS mode names and `SYS_PIDFD_OPEN=434` on Android NDK.
+- [`Droid-VM/gunyah_host_mod#1`](https://github.com/Droid-VM/gunyah_host_mod/pull/1) — Runtime kCFI check (`ukv_same_cfi()`) in `udmabuf msm_prime`.
+- [`akshaynexus/OneiOS#293`](https://github.com/akshaynexus/OneiOS/pull/293) — `SM-S931B` hardware notes and `/dev/gunyah` test report.
 
 ---
 
