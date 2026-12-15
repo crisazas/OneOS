@@ -19,7 +19,8 @@ MODE="${ONEOS_IOS_SWITCH_MODE:-full}"   # fast | freeze | full
 MEM_MIB="${MEM_MIB:-0}"                 # 0 = auto-fit up to MAX_MEM_MIB
 MAX_MEM_MIB="${MAX_MEM_MIB:-9216}"      # up to 9.0 GiB ceiling
 PARCEL_MB="${PARCEL_MB:-512}"           # 512 MiB Gunyah SHIM parcels (2x SG-entry budget vs 1024)
-COALESCE_MB="${COALESCE_MB:-320}"       # extra MiB above 2 MiB pool via 512 MiB coalesced parcels (default: 320; 0 = 100% 2 MiB)
+COALESCE_MB="${COALESCE_MB:-1536}"      # max extra MiB above 2 MiB pool via 512 MiB coalesced parcels (proven up to 1536 MiB in 178ms on SM8750)
+HOST_RESERVE_MB="${HOST_RESERVE_MB:-768}" # min non-CMA host RAM kept free after harvest (prevents order-0 entry explosion & protects Adreno KGSL)
 VCPUS="${VCPUS:-8}"                     # 8 (6E+2P full SM8750) | 6 (4E+2P) | 4 (2E+2P)
 CPU_AFFINITY="${CPU_AFFINITY:-auto}"
 THERMAL="${THERMAL:-auto}"              # auto (100% + virt-cpufreq CLPC) | cool | max
@@ -44,7 +45,8 @@ Options:
   --mem MiB                 Explicit guest RAM in MiB (default: auto up to MAX_MEM_MIB)
   --max-mem MiB             Auto-fit RAM ceiling in MiB (default: 8704 = 8.5 GiB)
   --parcel-mb MiB           Gunyah SHIM parcel size in MiB (default: 512)
-  --coalesce-mb MiB         Extra MiB above 2 MiB pool via coalesced parcels (default: 320; 0 = 100% 2 MiB)
+  --coalesce-mb MiB         Max extra MiB above 2 MiB pool via coalesced parcels (default: 1536; 0 = 100% 2 MiB)
+  --host-reserve-mb MiB     Min non-CMA host RAM kept free for Adreno KGSL (default: 768)
   --cpus 4|6|8              vCPU count (default: 8 = 6x Oryon Perf + 2x Oryon Prime)
   --thermal auto|cool|max   CPU/GPU profile (default: auto = 100% clocks + XNU CLPC virt-cpufreq)
   --planes single|split     SDE KMS plane mode (default: single for 1080x2340)
@@ -71,6 +73,7 @@ while [ $# -gt 0 ]; do
         --max-mem)    MAX_MEM_MIB="$2"; shift 2 ;;
         --parcel-mb)  PARCEL_MB="$2"; shift 2 ;;
         --coalesce-mb) COALESCE_MB="$2"; shift 2 ;;
+        --host-reserve-mb) HOST_RESERVE_MB="$2"; shift 2 ;;
         --cpus)       VCPUS="$2"; shift 2 ;;
         --thermal)    THERMAL="$2"; shift 2 ;;
         --planes)     PLANES="$2"; shift 2 ;;
@@ -179,6 +182,7 @@ MEM_MIB="${MEM_MIB}"
 MAX_MEM_MIB="${MAX_MEM_MIB}"
 PARCEL_MB="${PARCEL_MB}"
 COALESCE_MB="${COALESCE_MB}"
+HOST_RESERVE_MB="${HOST_RESERVE_MB}"
 VCPUS="${VCPUS}"
 CPU_CAP="${CPU_CAP}"
 CPU_CLUSTERS="${CPU_CLUSTERS}"
@@ -890,16 +894,26 @@ A2="\$(cat "\${HP_PARAM}/pool_avail_cma_able" 2>/dev/null || echo 0)"
 AVAIL="\$A1"
 [ "\$A2" -gt "\$A1" ] 2>/dev/null && AVAIL="\$A2"
 POOL_MIB=\$(( AVAIL * 2 ))
-# Gunyah SM8750 Stage-2 requires 100% 2 MiB folios by default (optional COALESCE_MB adds small coalesced headroom on 512 MiB parcels).
+# Gunyah SM8750 Stage-2 accepts up to ~1536 MiB of coalesced non-CMA 4 KiB tail cleanly (178 ms, ~10k entries)
+# when capped against non-CMA host headroom (HOST_RESERVE_MB) so buddy order-4..8 blocks stay healthy and
+# Adreno 830 KGSL always retains >=768 MiB non-CMA (~1.0 GiB total MemAvailable).
 # Reserve 32 MiB of 2 MiB folios for crosvm boot regions (6 MiB) + GH-FB (10 MiB) + Drm2KgslPool (8 MiB) + 8 MiB margin.
+HOST_AVAIL_MIB="\$(awk '/^MemAvailable:/{print int(\$2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
+HOST_CMA_FREE_MIB="\$(awk '/^CmaFree:/{print int(\$2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
+HOST_NONCMA_MIB=\$(( HOST_AVAIL_MIB - HOST_CMA_FREE_MIB ))
+[ "\${HOST_NONCMA_MIB}" -lt 0 ] && HOST_NONCMA_MIB=0
+SAFE_TAIL_MIB=\$(( HOST_NONCMA_MIB - HOST_RESERVE_MB ))
+[ "\${SAFE_TAIL_MIB}" -lt 0 ] && SAFE_TAIL_MIB=0
+EFF_COALESCE="\${COALESCE_MB}"
+[ "\${EFF_COALESCE}" -gt "\${SAFE_TAIL_MIB}" ] && EFF_COALESCE="\${SAFE_TAIL_MIB}"
 if [ "\${MEM_MIB}" = "0" ]; then
-    MEM_MIB=\$(( ((POOL_MIB + COALESCE_MB - 32) / 32) * 32 ))
+    MEM_MIB=\$(( ((POOL_MIB + EFF_COALESCE - 32) / 32) * 32 ))
     [ "\${MEM_MIB}" -gt "\${MAX_MEM_MIB}" ] && MEM_MIB="\${MAX_MEM_MIB}"
     if [ "\${MEM_MIB}" -lt 2048 ]; then
         [ "\${POOL_MIB}" -ge 1024 ] && MEM_MIB=1664 || MEM_MIB=2048
     fi
 fi
-echo "==> Hugepages: avail=\${A1}, cma_able=\${A2} (using \${AVAIL} = \${POOL_MIB} MiB, 100% 2 MiB folios) -> VM --mem \${MEM_MIB} MiB"
+echo "==> Hugepages: avail=\${A1}, cma_able=\${A2} (\${POOL_MIB} MiB 2 MiB folios) + coalesce=\${EFF_COALESCE}/\${COALESCE_MB} MiB (host_noncma=\${HOST_NONCMA_MIB} MiB, reserve=\${HOST_RESERVE_MB} MiB) -> VM --mem \${MEM_MIB} MiB"
 
 [ -w /sys/class/sec/tsp/enabled ] && echo 2,1 > /sys/class/sec/tsp/enabled 2>/dev/null || true
 [ -w /sys/class/sec/tsp/input/enabled ] && echo 1 > /sys/class/sec/tsp/input/enabled 2>/dev/null || true
