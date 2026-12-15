@@ -210,13 +210,28 @@ impl Bridges {
                     }
                     OB_BRIGHT_POWER => {
                         if let Some(p) = ObBrightPower::parse(payload) {
+                            let on = p.on != 0;
                             let why = if p.source == OB_POWER_FRAMEBUFFER {
                                 "the framebuffer's power request"
                             } else {
                                 "the guest"
                             };
-                            b.display(p.on != 0, Some(why));
-                            sensors::display(p.on != 0);
+                            b.display(on, Some(why));
+                            sensors::display(on);
+                            // On Samsung OLED panels, Bright::display(false) drops to floor=1 so
+                            // the screen stays dimly lit until backboardd draws a black frame ~1 s
+                            // later. Write 0 directly to the backlight node right after Bright's
+                            // worker settles so the OLED blacks out in sync with lock (without
+                            // touching bl_power / DSI link).
+                            if !on && b.info().panel && !b.info().node.is_empty() {
+                                let node = b.info().node.clone();
+                                std::thread::spawn(move || {
+                                    std::thread::sleep(std::time::Duration::from_millis(25));
+                                    if !brightness::display_on() {
+                                        let _ = fs::write(&node, b"0\n");
+                                    }
+                                });
+                            }
                         }
                     }
                     OB_BRIGHT_QUERY => {
@@ -345,6 +360,7 @@ fn main() {
     let mut motion_socket: Option<PathBuf> = None;
     let mut ready_file: Option<PathBuf> = None;
     let mut no_touch_off = false;
+    let mut probe_sensors = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -354,6 +370,7 @@ fn main() {
             "--motion-socket" => motion_socket = args.next().map(PathBuf::from),
             "--ready-file" => ready_file = args.next().map(PathBuf::from),
             "--no-touch-off" => no_touch_off = true,
+            "--probe-sensors" => probe_sensors = true,
             "-h" | "--help" => {
                 usage();
                 return;
@@ -364,6 +381,61 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+
+    if probe_sensors {
+        if let Ok((srv, list)) = sensors::list(&sensors::LIST_TYPES, std::time::Duration::from_millis(1500)) {
+            eprintln!("[probe] QRTR service 400 at {srv:?}");
+            for (dt, res) in list {
+                match res {
+                    Ok(v) => {
+                        for (i, (suid, a)) in v.iter().enumerate() {
+                            let desc = a.as_ref().map_or_else(
+                                || "(no attrs)".to_string(),
+                                |a| format!("{} placement={:?}", sensors::describe(a), a.placement),
+                            );
+                            eprintln!("[probe]   {dt}[{i}]: {suid} {desc}");
+                        }
+                    }
+                    Err(e) => eprintln!("[probe]   {dt}: err {e}"),
+                }
+            }
+        }
+        let Some(hub) = motion::MotionBridge::open_hub() else {
+            std::process::exit(1);
+        };
+        let last = Arc::new(Mutex::new(sensors::Motion::default()));
+        let count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let l2 = Arc::clone(&last);
+        let c2 = Arc::clone(&count);
+        hub.start_with(sensors::Listeners {
+            motion: Some(Arc::new(move |m: &sensors::Motion| {
+                if let Ok(mut g) = l2.lock() {
+                    *g = *m;
+                }
+                c2.fetch_add(1, Ordering::Relaxed);
+                true
+            })),
+            light: Some(Arc::new(|mlx| eprintln!("[probe] light={mlx} mlux"))),
+            pressure: None,
+            proximity: None,
+        });
+        for i in 0..4 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let m = *last.lock().unwrap();
+            let ax = sensors::axes(&m);
+            eprintln!(
+                "[probe t={}] n={} accel=({:.2},{:.2},{:.2}) gyro=({:.2},{:.2},{:.2}) mag=({:.2},{:.2},{:.2}) have_g={} have_m={} axes={:?}",
+                i,
+                count.load(Ordering::Relaxed),
+                m.accel[0], m.accel[1], m.accel[2],
+                m.gyro[0], m.gyro[1], m.gyro[2],
+                m.mag[0], m.mag[1], m.mag[2],
+                m.have_gyro, m.have_mag, ax
+            );
+        }
+        hub.close();
+        return;
     }
 
     let Some(socket_path) = socket_path else {

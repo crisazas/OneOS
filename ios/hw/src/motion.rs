@@ -112,6 +112,7 @@ impl MotionBridge {
 
         let motion_cb: Option<MotionFn> = if hub.has(Kind::Accel) {
             let tx_client = Arc::clone(&client);
+            let last_orient = Arc::new(std::sync::atomic::AtomicI32::new(0));
             Some(Arc::new(move |m: &Motion| -> bool {
                 let Ok(mut guard) = tx_client.lock() else {
                     return false;
@@ -120,6 +121,33 @@ impl MotionBridge {
                     return false;
                 };
                 let values = sensors::axes(m);
+                // Log orientation transitions (mirrors DroidVMVirtioInput.c motion_orientation)
+                let (x, y, z) = (i64::from(values[0]), i64::from(values[1]), i64::from(values[2]));
+                let along_x = 100 * x * x > 49 * (y * y + z * z);
+                let along_y = 100 * y * y > 49 * (x * x + z * z);
+                if along_x != along_y {
+                    let orient = if along_x {
+                        if x > 0 { 4 } else { 3 }
+                    } else if y > 0 {
+                        2
+                    } else {
+                        1
+                    };
+                    let prev = last_orient.swap(orient, Ordering::Relaxed);
+                    if prev != orient {
+                        let name = match orient {
+                            1 => "portrait",
+                            2 => "upside-down",
+                            3 => "landscape-left",
+                            4 => "landscape-right",
+                            _ => "unknown",
+                        };
+                        eprintln!(
+                            "[hw-motion] orientation -> {name} ({orient}) accel=({:.2},{:.2},{:.2}) axes=({},{},{})",
+                            m.accel[0], m.accel[1], m.accel[2], values[0], values[1], values[2]
+                        );
+                    }
+                }
                 let n_axes = if m.have_mag { 9 } else { 6 };
                 let mut pkt = [0u8; 80]; // up to 9 axes + SYN_REPORT = 10 * 8 bytes
                 for i in 0..n_axes {
