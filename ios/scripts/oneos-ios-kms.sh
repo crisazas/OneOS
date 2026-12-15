@@ -295,20 +295,22 @@ restore_oneui() {
         HP_P=/sys/module/gh_hugepage_reserve/parameters
         PMAX="\$(cat "\${HP_P}/pool_size_max" 2>/dev/null || echo 4588)"
         echo 0 > "\${HP_P}/acquire" 2>/dev/null || true
-        # Wait until crosvm's VM memory is fully returned to the pool (active_vms=0 AND served=0)
+        # Wait until crosvm's VM memory is fully returned and refill/acquire worker is idle
         w=0
-        while [ "\$w" -lt 25 ]; do
-            if grep -q '^active_vms=0$' "\${HP_P}/refill_stat" 2>/dev/null && grep -q '^served=0$' "\${HP_P}/refill_stat" 2>/dev/null; then
+        while [ "\$w" -lt 30 ]; do
+            if grep -q '^active_vms=0$' "\${HP_P}/refill_stat" 2>/dev/null && \
+               grep -q '^served=0$' "\${HP_P}/refill_stat" 2>/dev/null && \
+               grep -q '^acquire_active=0$' "\${HP_P}/refill_stat" 2>/dev/null; then
                 break
             fi
             w=\$((w + 1)); sleep 0.25
         done
         echo 1 > "\${HP_P}/moveable_to_cma_gfp_cma_hook" 2>/dev/null || true
         # Restore generous One UI non-CMA headroom so GFP_KERNEL (Unmovable) NEVER hits OOM!
-        # Locking >4 GiB in MIGRATE_CMA starves One UI's kernel/system_server of Unmovable pages
-        # (causing OOM storms, system_server crash + 2-min reboot, and 52 C thermals).
-        # Keeping pool_want_with_cma=2048 (512 pool_avail + 1536 pool_cma = 4 GiB) + 1536 MiB floor
-        # preserves 4 GiB for fast re-entry while leaving ~6.5 GiB non-CMA RAM for One UI.
+        # Two-step kernel state machine requirement in gh_hugepage_reserve:
+        #   1) Lower pool_want -> 512 FIRST and wait until acquire_active=0 (otherwise pool_want_with_cma returns EINVAL/EBUSY)
+        #   2) Then cap pool_want_with_cma -> 2048 (512 pool_avail + 1536 pool_cma = 4 GiB) + reconcile + wait acquire_active=0
+        # This preserves 4 GiB for fast re-entry while leaving ~6.5 GiB non-CMA RAM for One UI.
         RESTORE_ACQ="\${ORIG_ACQ_FLOOR:-512}"
         [ "\${RESTORE_ACQ}" -lt 512 ] 2>/dev/null && RESTORE_ACQ=512
         RESTORE_CMA="\${ORIG_CMA_FLOOR:-1536}"
@@ -320,14 +322,17 @@ restore_oneui() {
         echo "\${RESTORE_ACQ}" > "\${HP_P}/acquire_mem_floor_mb" 2>/dev/null || true
         echo "\${RESTORE_CMA}" > "\${HP_P}/cma_reservoir_floor_mb" 2>/dev/null || true
         echo "\${RESTORE_BYP}" > "\${HP_P}/cma_bypass_floor_mb" 2>/dev/null || true
-        echo "\${ONEUI_CMA_CAP}" > "\${HP_P}/pool_want_with_cma" 2>/dev/null || true
         echo 512 > "\${HP_P}/pool_want" 2>/dev/null || true
+        rw=0
+        while [ "\$rw" -lt 24 ]; do
+            grep -q '^acquire_active=0$' "\${HP_P}/refill_stat" 2>/dev/null && break
+            rw=\$((rw + 1)); sleep 0.25
+        done
+        echo "\${ONEUI_CMA_CAP}" > "\${HP_P}/pool_want_with_cma" 2>/dev/null || true
         echo 1 > "\${HP_P}/reconcile" 2>/dev/null || true
         rw=0
         while [ "\$rw" -lt 24 ]; do
-            case "\$(cat "\${HP_P}/refill_stat" 2>/dev/null || true)" in
-                *acquire_active=0*) break ;;
-            esac
+            grep -q '^acquire_active=0$' "\${HP_P}/refill_stat" 2>/dev/null && break
             rw=\$((rw + 1)); sleep 0.25
         done
         echo "    Preserved hugepages in CMA reservoir for One UI: avail=\$(cat "\${HP_P}/pool_avail" 2>/dev/null) pool_cma=\$(cat "\${HP_P}/pool_cma" 2>/dev/null) with_cma=\$(cat "\${HP_P}/pool_want_with_cma" 2>/dev/null) want=\$(cat "\${HP_P}/pool_want" 2>/dev/null)"
