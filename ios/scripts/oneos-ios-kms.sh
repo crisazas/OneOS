@@ -33,7 +33,7 @@ ENABLE_WIFI="${ENABLE_WIFI:-1}"         # direct wlan0 Wi-Fi bridge (AF_PACKET +
 WIFI_IFACE="${WIFI_IFACE:-wlan0}"
 WIFI_TAP="${WIFI_TAP:-oneos0}"
 DIRECT_IO="${DIRECT_IO:-0}"             # O_DIRECT on APFS images (0=buffered + post-boot page-cache drop; Android f2fs O_DIRECT rejects unaligned XNU DMA iov_base)
-RETURN_MODE="${RETURN_MODE:-soft-reboot}" # soft-reboot (ksud soft-reboot clean userspace restart) | fast (in-place HAL/zygote restart)
+RETURN_MODE="${RETURN_MODE:-reboot}" # reboot (clean full reboot to One UI) | soft-reboot (ksud soft-reboot) | fast (in-place HAL/zygote restart)
 DISABLE_ZRAM=1                          # swapoff+reset zram0 during harvest, then 10 GiB RAM-only zram0 for crosvm Phase 2
 TEMP_ZRAM_BYTES="${TEMP_ZRAM_BYTES:-10737418240}" # 10 GiB RAM-only zram0 (works with RAM Plus ON or OFF)
 PUSH=1
@@ -62,7 +62,7 @@ Options:
   --no-wifi                 Disable native iOS Wi-Fi bridge
   --direct                  Enable O_DIRECT on 4 KiB APFS images (experimental; f2fs rejects unaligned DMA)
   --no-direct               Disable O_DIRECT on guest disk images (default)
-  --return-mode fast|soft-reboot  How to return to One UI (default: soft-reboot)
+  --return-mode reboot|soft-reboot|fast  How to return to One UI (default: reboot)
   --keep-zram               Do not touch zram0 during full-mode RAM harvest
   --no-push                 Skip pushing crosvm/udmabuf/sentinel/boot disk
   --stage-only              Push/generate on-device run-kms.sh without launching
@@ -106,14 +106,14 @@ case "${THERMAL}" in
     auto)
         # 0005+0006 clock hold (95 ms = 11+ frames @120Hz, expires before 2-9 Hz cursor blinks)
         # + 0014 burst-gated vCPU uclamp follow active animations and drop to 0 at idle.
-        # Keep NCTX_PWR_CONSTRAINT=0 and DRM2KGSL_PWR_MIN_RATE=30 (BURST=2 covers gesture start,
-        # sustained >=30 fps animations incl. heavy Safari blurs stay boosted, sparse frames stay on governor).
+        # Keep NCTX_PWR_CONSTRAINT=0 and DRM2KGSL_PWR_MIN_RATE=12 (BURST=2 covers gesture start,
+        # sustained >=12 fps animations incl. heavy Safari/Shortcuts blurs stay boosted without toggling, sparse idle frames stay on governor).
         # Sustainable SM8750 sweet-spot clocks: 832 MHz Adreno 830 renders iOS UI in ~1.8 ms
         # while cutting peak SoC power ~45% vs 4.47 GHz / 1200 MHz (use --thermal max for peak).
         NCTX_PWR_CONSTRAINT=0
         NCTX_PWR_ENTER=200
         NCTX_PWR_HOLD_MS=95
-        DRM2KGSL_PWR_MIN_RATE=30
+        DRM2KGSL_PWR_MIN_RATE=12
         DRM2KGSL_UCLAMP_MIN=768
         CPU_L0_P0=2918400; CPU_L0_P6=3840000; GPU_L0_MHZ=832
         CPU_L1_P0=2745600; CPU_L1_P6=3513600; GPU_L1_MHZ=734
@@ -253,6 +253,7 @@ BATT_L3_MC="${BATT_L3_MC}"
 BATT_SHUTDOWN_MC="${BATT_SHUTDOWN_MC}"
 ORIG_P0_MAX="\$(cat /sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq 2>/dev/null || echo 3532800)"
 ORIG_P6_MAX="\$(cat /sys/devices/system/cpu/cpufreq/policy6/cpuinfo_max_freq 2>/dev/null || echo 4473600)"
+ORIG_P0_GOV="\$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || echo walt)"
 GPU_HW_MAX_MHZ="\$(awk '{for(i=1;i<=NF;i++) if(\$i>m) m=\$i} END{print int(m/1000000)}' /sys/class/kgsl/kgsl-3d0/gpu_available_frequencies 2>/dev/null || echo 1200)"
 PLANES="${PLANES}"
 GUEST_WIDTH="${GUEST_WIDTH}"
@@ -347,6 +348,26 @@ restore_oneui() {
     rm -f "\${READY_FILE}" "\${STAGE}/crosvm.pid" "\${STAGE}/kms-guard.pid" "\${STAGE}/wifi-bridge.pid" "\${STAGE}/wifi.ready" "\${STAGE}/wifi.mac" "\${STAGE}/hw-bridge.pid" "\${STAGE}/hw-bridge.sock" "\${STAGE}/hw-bridge.ready" "\${STAGE}/buttons.sock" "\${STAGE}/motion.sock"
     [ -w /sys/class/lcd/panel/vrr_lfd ] && echo "client=disp scope=normal fix=0" > /sys/class/lcd/panel/vrr_lfd 2>/dev/null || true
     echo "crosvm_kms" > /sys/power/wake_unlock 2>/dev/null || true
+
+    if [ "\${ZYGOTE_STOPPED}" = "1" ] && [ "\${RETURN_MODE:-reboot}" = "reboot" ] && [ ! -f /tmp/oneos-no-reboot.once ]; then
+        rm -f "\${KSU_BOOT_DIR}/boot.stamp" "\${STAGE}/stopped_hals.state" "\${STAGE}/stopped_svcs.state" "\${STAGE}/zram.state" "\${LOCK_FILE}" 2>/dev/null || true
+        if [ -n "\${ORIG_SOFTDOG}" ]; then
+            setprop persist.vendor.softdog "\${ORIG_SOFTDOG}" 2>/dev/null || true
+        else
+            setprop persist.vendor.softdog "" 2>/dev/null || true
+        fi
+        if [ -n "\${ORIG_RESCUE}" ]; then
+            setprop persist.sys.disable_rescue "\${ORIG_RESCUE}" 2>/dev/null || true
+        else
+            setprop persist.sys.disable_rescue false 2>/dev/null || true
+        fi
+        [ -w /sys/class/backlight/panel0-backlight/brightness ] && echo 200 > /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || true
+        sync
+        sleep 0.3
+        echo "==> Returning to One UI cleanly via full reboot (RETURN_MODE=reboot)..."
+        /system/bin/reboot 2>/dev/null || reboot 2>/dev/null || svc power reboot 2>/dev/null || true
+        return 0
+    fi
     echo "\${ORIG_SWAPPINESS}" > /proc/sys/vm/swappiness 2>/dev/null || true
     echo "\${ORIG_VFS_PRESSURE}" > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true
     echo "\${ORIG_EXTFRAG}" > /proc/sys/vm/extfrag_threshold 2>/dev/null || true
@@ -441,7 +462,12 @@ restore_oneui() {
         kill -CONT \${FROZEN_PIDS} 2>/dev/null || true
     fi
 
-    if [ "\${ZYGOTE_STOPPED}" = "1" ] && [ "\${RETURN_MODE:-fast}" = "soft-reboot" ]; then
+    _SKIP_REBOOT=0
+    if [ -f /tmp/oneos-no-reboot.once ]; then
+        _SKIP_REBOOT=1
+        rm -f /tmp/oneos-no-reboot.once 2>/dev/null || true
+    fi
+    if [ "\${ZYGOTE_STOPPED}" = "1" ] && { [ "\${RETURN_MODE:-fast}" = "soft-reboot" ] || [ "\${_SKIP_REBOOT}" = "1" ]; }; then
         KSUD_BIN="\$(command -v ksud 2>/dev/null || true)"
         [ -x "\${KSUD_BIN}" ] || [ ! -x /data/adb/ksud ] || KSUD_BIN=/data/adb/ksud
         [ -x "\${KSUD_BIN}" ] || [ ! -x /data/adb/ksu/bin/ksud ] || KSUD_BIN=/data/adb/ksu/bin/ksud
@@ -487,9 +513,13 @@ restore_oneui() {
             else
                 setprop persist.sys.disable_rescue false 2>/dev/null || true
             fi
+            echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_min_limit 2>/dev/null || true
             echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
+            echo 556800 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null || true
+            echo 1017600 > /sys/devices/system/cpu/cpufreq/policy6/scaling_min_freq 2>/dev/null || true
             echo 0 > /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null || true
             [ "\${GPU_HW_MAX_MHZ}" -gt 0 ] 2>/dev/null && echo "\${GPU_HW_MAX_MHZ}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
+            echo "\${ORIG_P0_GOV}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || true
             echo "\${ORIG_P0_MAX}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
             echo "\${ORIG_P6_MAX}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
             # Reset dev.bootcomplete=0 before soft-reboot so when One UI finishes starting and sets
@@ -750,7 +780,7 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
     fi
 
     # Stop optional framework daemons not needed by iOS KMS (restarted cleanly on return)
-    OPT_SVCS="media mediaextractor mediametrics media.swcodec update_engine statsd traced perfmond"
+    OPT_SVCS="media mediaextractor mediametrics media.swcodec update_engine statsd traced perfmond perfservice perfsdkserver"
     [ "\${ENABLE_CAMERA}" = "0" ] && OPT_SVCS="cameraserver \$OPT_SVCS"
     [ "\${ENABLE_AUDIO}" = "0" ] && OPT_SVCS="audioserver \$OPT_SVCS"
     for s in \$OPT_SVCS; do
@@ -761,7 +791,7 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
     done
 
     # Modular vendor HAL stop (only unused HALs; never touches vold/servicemanager/adbd/lmkd/keystore2/netd/thermal/sscrpcd)
-    HAL_PAT='media[.-]c2|media[.-]codec|biometrics[.-]face|biometrics[.-]fingerprint|fingerprint-default|sensors[.-]hal[.-]multihal|sensors[.-]multihal'
+    HAL_PAT='media[.-]c2|media[.-]codec|biometrics[.-]face|biometrics[.-]fingerprint|fingerprint-default|sensors[.-]hal[.-]multihal|sensors[.-]multihal|qti\.hardware\.perf|perf2-hal|perf-hal|vendor\.perfservice'
     [ "\${ENABLE_CAMERA}" = "0" ] && HAL_PAT="\${HAL_PAT}|camera[.-]provider"
     [ "\${ENABLE_AUDIO}" = "0" ] && HAL_PAT="\${HAL_PAT}|audio-hal|audiohalservice|secaudiohal"
     for s in \$(getprop | sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[running\]\$/\1/p' | grep -E "\${HAL_PAT}" || true); do
@@ -773,13 +803,25 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
     [ -n "\${STOPPED_SVCS}" ] && printf '%s\n' "\${STOPPED_SVCS}" >> "\${STAGE}/stopped_svcs.state"
     [ -n "\${STOPPED_HAL_SVCS}" ] && printf '%s\n' "\${STOPPED_HAL_SVCS}" >> "\${STAGE}/stopped_hals.state"
 
-    # Release ALL stuck Samsung SSRM/SIOP votes left by One UI (CPU cpufreq_max_limit + GPU thermal_pwrlevel/gpu_max_clock)
+    # Switch policy0 (cpu0..5) from Qualcomm WALT to schedutil (rate_limit_us=500):
+    # On SM8750 GKI 6.6, WALT's normalized-load (nl=520..812 from memlat/bwmon kworkers on cpu3..5)
+    # pins all 6 policy0 cores at 100% scaling_max_freq (2.23-2.92 GHz, under_half=0%) even at 2% busy
+    # with iOS display off. schedutil honors virt-cpufreq & virglrenderer uclamp.min in 0.5 ms while
+    # dropping straight to 556 MHz at idle (policy6 stays on walt, already 95% under_half at idle).
+    if grep -qw schedutil /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors 2>/dev/null; then
+        echo schedutil > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || true
+        echo 500 > /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us 2>/dev/null || true
+    fi
+    # Release ALL stuck Samsung SSRM/SIOP & One UI touch-boost votes (cpufreq_min_limit / cpufreq_max_limit / scaling_min_freq)
+    echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_min_limit 2>/dev/null || true
     echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
+    echo 556800 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null || true
+    echo 1017600 > /sys/devices/system/cpu/cpufreq/policy6/scaling_min_freq 2>/dev/null || true
     echo 0 > /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null || true
     echo "\${GPU_L0_MHZ}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
     echo "\${CPU_L0_P0}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
     echo "\${CPU_L0_P6}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
-    echo "    Clocks (\${THERMAL}): policy0=\$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null) policy6=\$(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null) gpu_max=\$(cat /sys/class/kgsl/kgsl-3d0/max_gpuclk 2>/dev/null) thermal_pwrlevel=\$(cat /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null)"
+    echo "    Clocks (\${THERMAL}): policy0=\$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null)..\$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null) policy6=\$(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_min_freq 2>/dev/null)..\$(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null) gpu_max=\$(cat /sys/class/kgsl/kgsl-3d0/max_gpuclk 2>/dev/null) thermal_pwrlevel=\$(cat /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null)"
 
     # Lightweight anti-resurrection + softdog feeder + reversible 4-level SIOP thermal guard (every 2s; ~0.2% CPU)
     # Level 0 (<43C): 100% CPU (3.53/4.47 GHz) + 100% GPU (1.20 GHz)
@@ -802,7 +844,10 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
         apply_tlevel() {
             lvl="\$1"
             bt_now="\${2:-0}"
+            echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_min_limit 2>/dev/null || true
             echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
+            echo 556800 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null || true
+            echo 1017600 > /sys/devices/system/cpu/cpufreq/policy6/scaling_min_freq 2>/dev/null || true
             echo 0 > /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null || true
             case "\$lvl" in
                 0)

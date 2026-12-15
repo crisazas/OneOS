@@ -21,7 +21,7 @@ Usage: ios/scripts/install-ksu-module.sh [options]
 Options:
   --enable-auto    Set AUTO_BOOT_IOS=1 after install (default: keep existing or 0)
   --reset-config   Overwrite /data/adb/modules/oneos-ios-boot/settings.conf with defaults
-  --push-bins      Also push crosvm/udmabuf/sentinel/droidvm-disk.img (default: skip)
+  --push-bins      Also push crosvm/udmabuf/sentinel/wifi-bridge/hw-bridge/droidvm-disk.img (default: skip)
   -h, --help       Show this help
 EOF
 }
@@ -40,7 +40,7 @@ echo "==> Checking ADB and root..."
 adb shell 'su -c id' | grep -q 'uid=0' || { echo "ERROR: root not active on S25." >&2; exit 1; }
 
 echo "==> Staging unified on-device KMS runner (${STAGE}/run-kms.sh)..."
-STAGE_ARGS=(--full --cpus 8 --thermal auto --max-mem 9216 --parcel-mb 512 --coalesce-mb 1536 --host-reserve-mb 768 --return-mode soft-reboot --stage-only)
+STAGE_ARGS=(--full --cpus 8 --thermal auto --max-mem 9216 --parcel-mb 512 --coalesce-mb 1024 --host-reserve-mb 1280 --return-mode reboot --stage-only)
 [ "${PUSH_BINS}" = "0" ] && STAGE_ARGS=(--no-push "${STAGE_ARGS[@]}")
 "${SCRIPT_DIR}/oneos-ios-kms.sh" "${STAGE_ARGS[@]}"
 

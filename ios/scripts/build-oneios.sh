@@ -22,7 +22,7 @@ Usage: ios/scripts/build-oneios.sh [options]
 
 Options:
   --stage STAGE         Run one stage or full pipeline (default: all):
-                          fetch     - Clone pinned OneiOS + iOS SDK, apply 14 Gunyah patches, fetch externals
+                          fetch     - Clone pinned OneiOS + iOS SDK, apply Gunyah patches, fetch externals
                           images    - Fetch Apple 24A446 IPSW locally and build os/systemos/app/data.seed + kernel-inputs
                           policies  - Generate local RSA-3072 keys, RootAnchor.c, and VerifiedRoot root-policies.bin
                           kernel    - Build native-EL1 Gunyah XNU (xnu.macho + libDroidVMSourceStorage.a)
@@ -129,7 +129,7 @@ stage_fetch() {
         git -C "${WORK}" fetch --depth 1 origin "${ONEIOS_COMMIT}"
         git -C "${WORK}" checkout -f --detach "${ONEIOS_COMMIT}"
     fi
-    # Reset tracked files and copy/apply all 14 Gunyah patches idempotently
+    # Reset tracked files and copy/apply all Gunyah patches idempotently
     git -C "${WORK}" checkout -- .
     cp -f "${REPO}/ios/patches/oneios"/oneos-gunyah-*.patch "${WORK}/kernel/device/patches/xnu-12377/"
     for p in "${REPO}/ios/patches/oneios"/0*.patch; do

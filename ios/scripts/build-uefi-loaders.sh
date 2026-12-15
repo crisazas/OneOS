@@ -79,8 +79,12 @@ fi
 if [ ! -d "${UNIXNU_DIR}/package" ]; then
     UNIXNU_DIR="${REPO_ROOT}/out/ios/src/Droid-VM-UniXNU"
     if [ ! -d "${UNIXNU_DIR}/.git" ]; then
-        echo "==> Cloning Droid-VM/UniXNU..."
-        git clone --depth 1 https://github.com/Droid-VM/UniXNU.git "${UNIXNU_DIR}"
+        echo "==> Cloning pinned Droid-VM/UniXNU (${UNIXNU_COMMIT:0:12})..."
+        git clone --depth 1 "${UNIXNU_URL}" "${UNIXNU_DIR}"
+    fi
+    if [ -n "${UNIXNU_COMMIT:-}" ] && [ "$(git -C "${UNIXNU_DIR}" rev-parse HEAD)" != "${UNIXNU_COMMIT}" ]; then
+        git -C "${UNIXNU_DIR}" fetch --depth 1 origin "${UNIXNU_COMMIT}"
+        git -C "${UNIXNU_DIR}" checkout -f --detach "${UNIXNU_COMMIT}"
     fi
 fi
 

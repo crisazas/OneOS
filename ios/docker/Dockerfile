@@ -34,7 +34,7 @@ ENV RUSTUP_HOME=/opt/rustup \
     CARGO_HOME=/opt/cargo \
     PATH=/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal \
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.1 --profile minimal \
     && rustup target add aarch64-linux-android aarch64-unknown-none \
     && rustup component add rustfmt clippy
 
@@ -62,7 +62,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Components for iOS userland Metal plugin (Turnip + metal2vulkan-rt + ld64-tapi)
 RUN apt-get update && apt-get install -y --no-install-recommends patchelf glslang-tools \
     && rm -rf /var/lib/apt/lists/* \
-    && pip3 install --no-cache-dir --break-system-packages 'meson>=1.5.0' \
+    && pip3 install --no-cache-dir --break-system-packages 'meson==1.12.1' \
     && for tool in llvm-as llvm-dis opt llc; do \
         if [ -x "/usr/bin/${tool}-23" ]; then ln -sf "/usr/bin/${tool}-23" "/usr/local/bin/${tool}"; fi; \
     done \

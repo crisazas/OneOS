@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use onebridges::sensors::{self, Hub, Kind, LightFn, Listeners, Motion, MotionFn};
 
@@ -39,7 +40,7 @@ pub struct MotionBridge {
 impl MotionBridge {
     pub fn open_hub() -> Option<Arc<Hub>> {
         let opts = sensors::Options {
-            hz: 50,
+            hz: 20,
             motion: true,
             coalesce_motion: true,
             light: true,
@@ -113,6 +114,7 @@ impl MotionBridge {
         let motion_cb: Option<MotionFn> = if hub.has(Kind::Accel) {
             let tx_client = Arc::clone(&client);
             let last_orient = Arc::new(std::sync::atomic::AtomicI32::new(0));
+            let last_sent: Arc<Mutex<Option<([i32; 9], Instant)>>> = Arc::new(Mutex::new(None));
             Some(Arc::new(move |m: &Motion| -> bool {
                 let Ok(mut guard) = tx_client.lock() else {
                     return false;
@@ -121,6 +123,27 @@ impl MotionBridge {
                     return false;
                 };
                 let values = sensors::axes(m);
+                let n_axes = if m.have_mag { 9 } else { 6 };
+                // Deadband + 2 Hz idle heartbeat: when the phone is resting or held steady, skip
+                // redundant virtio-input IRQs so policy0 & backboardd/locationd can sleep cleanly.
+                // Any real movement/rotation bypasses the deadband immediately at full hub Hz (20 Hz).
+                let now = Instant::now();
+                if let Ok(mut prev) = last_sent.lock() {
+                    if let Some((ref prev_vals, prev_at)) = *prev {
+                        let accel_changed = (0..3).any(|i| values[i].abs_diff(prev_vals[i]) >= 4);
+                        let gyro_changed = (3..6).any(|i| values[i].abs_diff(prev_vals[i]) >= 6);
+                        let mag_changed = m.have_mag
+                            && (6..9).any(|i| values[i].abs_diff(prev_vals[i]) >= 48);
+                        if !accel_changed
+                            && !gyro_changed
+                            && !mag_changed
+                            && now.duration_since(prev_at) < Duration::from_millis(500)
+                        {
+                            return true;
+                        }
+                    }
+                    *prev = Some((values, now));
+                }
                 // Log orientation transitions (mirrors DroidVMVirtioInput.c motion_orientation)
                 let (x, y, z) = (i64::from(values[0]), i64::from(values[1]), i64::from(values[2]));
                 let along_x = 100 * x * x > 49 * (y * y + z * z);
@@ -148,7 +171,6 @@ impl MotionBridge {
                         );
                     }
                 }
-                let n_axes = if m.have_mag { 9 } else { 6 };
                 let mut pkt = [0u8; 80]; // up to 9 axes + SYN_REPORT = 10 * 8 bytes
                 for i in 0..n_axes {
                     pkt[i * 8..(i + 1) * 8]
