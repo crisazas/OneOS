@@ -101,7 +101,8 @@ case "${THERMAL}" in
         CPU_L0_P0=3532800; CPU_L0_P6=4473600; GPU_L0_MHZ=1200
         CPU_L1_P0=2918400; CPU_L1_P6=3513600; GPU_L1_MHZ=832
         CPU_L2_P0=2400000; CPU_L2_P6=2841600; GPU_L2_MHZ=607
-        BATT_L1_MC=43000; BATT_L2_MC=46000; BATT_SHUTDOWN_MC=50000
+        CPU_L3_P0=1785600; CPU_L3_P6=2246400; GPU_L3_MHZ=443
+        BATT_L1_MC=43000; BATT_L2_MC=46000; BATT_L3_MC=48000; BATT_SHUTDOWN_MC=50000
         ;;
     cool)
         NCTX_PWR_CONSTRAINT=0
@@ -112,7 +113,8 @@ case "${THERMAL}" in
         CPU_L0_P0=2745600; CPU_L0_P6=3283200; GPU_L0_MHZ=832
         CPU_L1_P0=2400000; CPU_L1_P6=2841600; GPU_L1_MHZ=607
         CPU_L2_P0=1996800; CPU_L2_P6=2438400; GPU_L2_MHZ=443
-        BATT_L1_MC=41000; BATT_L2_MC=44000; BATT_SHUTDOWN_MC=48000
+        CPU_L3_P0=1555200; CPU_L3_P6=1958400; GPU_L3_MHZ=389
+        BATT_L1_MC=41000; BATT_L2_MC=44000; BATT_L3_MC=46000; BATT_SHUTDOWN_MC=48000
         ;;
     max)
         NCTX_PWR_CONSTRAINT=max
@@ -123,7 +125,8 @@ case "${THERMAL}" in
         CPU_L0_P0=3532800; CPU_L0_P6=4473600; GPU_L0_MHZ=1200
         CPU_L1_P0=3321600; CPU_L1_P6=4089600; GPU_L1_MHZ=1050
         CPU_L2_P0=2918400; CPU_L2_P6=3513600; GPU_L2_MHZ=832
-        BATT_L1_MC=46000; BATT_L2_MC=48000; BATT_SHUTDOWN_MC=51000
+        CPU_L3_P0=1996800; CPU_L3_P6=2438400; GPU_L3_MHZ=525
+        BATT_L1_MC=46000; BATT_L2_MC=48000; BATT_L3_MC=49500; BATT_SHUTDOWN_MC=51000
         ;;
     *) echo "ERROR: invalid --thermal '${THERMAL}' (expected auto|cool|max)" >&2; exit 2 ;;
 esac
@@ -202,8 +205,12 @@ GPU_L1_MHZ="${GPU_L1_MHZ}"
 CPU_L2_P0="${CPU_L2_P0}"
 CPU_L2_P6="${CPU_L2_P6}"
 GPU_L2_MHZ="${GPU_L2_MHZ}"
+CPU_L3_P0="${CPU_L3_P0}"
+CPU_L3_P6="${CPU_L3_P6}"
+GPU_L3_MHZ="${GPU_L3_MHZ}"
 BATT_L1_MC="${BATT_L1_MC}"
 BATT_L2_MC="${BATT_L2_MC}"
+BATT_L3_MC="${BATT_L3_MC}"
 BATT_SHUTDOWN_MC="${BATT_SHUTDOWN_MC}"
 ORIG_P0_MAX="\$(cat /sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq 2>/dev/null || echo 3532800)"
 ORIG_P6_MAX="\$(cat /sys/devices/system/cpu/cpufreq/policy6/cpuinfo_max_freq 2>/dev/null || echo 4473600)"
@@ -255,6 +262,9 @@ restore_oneui() {
     RESTORED=1
     set +e
     echo "==> Restoring One UI (KMS mode=\${SWITCH_MODE})..."
+    if [ -s "\${STAGE}/logs/last-exit-reason.txt" ]; then
+        echo "    Exit reason: \$(cat "\${STAGE}/logs/last-exit-reason.txt" 2>/dev/null)"
+    fi
     if [ -S "\${STAGE}/crosvm.sock" ]; then
         "\${STAGE}/crosvm" stop "\${STAGE}/crosvm.sock" >/dev/null 2>&1 || true
     fi
@@ -661,39 +671,48 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
     echo "\${CPU_L0_P6}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
     echo "    Clocks (\${THERMAL}): policy0=\$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null) policy6=\$(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null) gpu_max=\$(cat /sys/class/kgsl/kgsl-3d0/max_gpuclk 2>/dev/null) thermal_pwrlevel=\$(cat /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null)"
 
-    # Lightweight anti-resurrection + softdog feeder + reversible 3-level SIOP thermal guard (every 2s; ~0.2% CPU)
+    # Lightweight anti-resurrection + softdog feeder + reversible 4-level SIOP thermal guard (every 2s; ~0.2% CPU)
     # Level 0 (<43C): 100% CPU (3.53/4.47 GHz) + 100% GPU (1.20 GHz)
-    # Level 1 (43-45.9C): 2.92/3.51 GHz + 832 MHz GPU (still smooth 120 Hz; returns to L0 at <=41C)
-    # Level 2 (46-49.9C): 2.40/2.84 GHz + 607 MHz GPU (returns to L1 at <=44C)
-    # Level 3 (>=50C): clean emergency VM stop + return to One UI to protect battery
+    # Level 1 (43-45.9C): 2.92/3.51 GHz + 832 MHz GPU (smooth 120 Hz; returns to L0 at <=41C)
+    # Level 2 (46-47.9C): 2.40/2.84 GHz + 607 MHz GPU (returns to L1 at <=44C)
+    # Level 3 (48-49.9C): 1.79/2.25 GHz + 443 MHz GPU (holds temp ~47-48C; returns to L2 at <=46.5C)
+    # Emergency (>=50C): clean VM stop + return to One UI to protect battery
+    mkdir -p "\${STAGE}/logs"
+    rm -f "\${STAGE}/logs/last-exit-reason.txt"
+    : > "\${STAGE}/logs/thermal.log"
     (
         n=0
         tlevel=0
+        THERMAL_LOG="\${STAGE}/logs/thermal.log"
+        EXIT_REASON_FILE="\${STAGE}/logs/last-exit-reason.txt"
         BATT_ZONE=""
         for z in /sys/class/thermal/thermal_zone*; do
             [ "\$(cat "\$z/type" 2>/dev/null)" = "battery" ] && { BATT_ZONE="\$z/temp"; break; }
         done
         apply_tlevel() {
+            lvl="\$1"
+            bt_now="\${2:-0}"
             echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
             echo 0 > /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null || true
-            case "\$1" in
+            case "\$lvl" in
                 0)
-                    echo "\${CPU_L0_P0}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
-                    echo "\${CPU_L0_P6}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
-                    echo "\${GPU_L0_MHZ}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
+                    p0="\${CPU_L0_P0}"; p6="\${CPU_L0_P6}"; gm="\${GPU_L0_MHZ}"
                     ;;
                 1)
-                    echo "\${CPU_L1_P0}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
-                    echo "\${CPU_L1_P6}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
-                    echo "\${GPU_L1_MHZ}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
+                    p0="\${CPU_L1_P0}"; p6="\${CPU_L1_P6}"; gm="\${GPU_L1_MHZ}"
                     ;;
                 2)
-                    echo "\${CPU_L2_P0}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
-                    echo "\${CPU_L2_P6}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
-                    echo "\${GPU_L2_MHZ}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
+                    p0="\${CPU_L2_P0}"; p6="\${CPU_L2_P6}"; gm="\${GPU_L2_MHZ}"
+                    ;;
+                3)
+                    p0="\${CPU_L3_P0}"; p6="\${CPU_L3_P6}"; gm="\${GPU_L3_MHZ}"
                     ;;
             esac
-            tlevel="\$1"
+            echo "\$p0" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+            echo "\$p6" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+            echo "\$gm" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
+            echo "\$(date '+%F %T') [thermal] L\${tlevel} -> L\${lvl} (battery=\${bt_now} mC, p0=\${p0} p6=\${p6} gpu=\${gm} MHz)" >> "\${THERMAL_LOG}" 2>/dev/null || true
+            tlevel="\$lvl"
         }
         while true; do
             [ "\$(getprop init.svc.zygote)" = "running" ] && setprop ctl.stop zygote 2>/dev/null
@@ -710,17 +729,28 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
             if [ \$((n % 3)) -eq 0 ] && [ -n "\${BATT_ZONE}" ]; then
                 bt="\$(cat "\${BATT_ZONE}" 2>/dev/null || echo 0)"
                 if [ "\$bt" -ge "\${BATT_SHUTDOWN_MC}" ] 2>/dev/null; then
-                    echo "    [THERMAL EMERGENCY] battery=\${bt} mC >= \${BATT_SHUTDOWN_MC} mC -> stopping VM cleanly" >> "\${STAGE}/logs/kms-session.log"
+                    msg="[THERMAL EMERGENCY] battery=\${bt} mC >= \${BATT_SHUTDOWN_MC} mC -> stopping VM cleanly"
+                    echo "\$(date '+%F %T') \${msg}" >> "\${THERMAL_LOG}" 2>/dev/null || true
+                    printf '%s\n' "\${msg}" > "\${EXIT_REASON_FILE}" 2>/dev/null || true
+                    log -p w -t oneos-ios "\${msg}" 2>/dev/null || true
                     "\${STAGE}/crosvm" stop "\${STAGE}/crosvm.sock" >/dev/null 2>&1 || true
                     break
+                elif [ "\$bt" -ge "\${BATT_L3_MC}" ] 2>/dev/null; then
+                    [ "\$tlevel" -ne 3 ] && apply_tlevel 3 "\$bt"
                 elif [ "\$bt" -ge "\${BATT_L2_MC}" ] 2>/dev/null; then
-                    [ "\$tlevel" -ne 2 ] && apply_tlevel 2
+                    if [ "\$tlevel" -lt 2 ] || { [ "\$tlevel" -eq 3 ] && [ "\$bt" -le \$((BATT_L3_MC - 1500)) ]; }; then
+                        apply_tlevel 2 "\$bt"
+                    fi
                 elif [ "\$bt" -ge "\${BATT_L1_MC}" ] 2>/dev/null; then
-                    if [ "\$tlevel" -eq 0 ] || { [ "\$tlevel" -eq 2 ] && [ "\$bt" -le \$((BATT_L2_MC - 2000)) ]; }; then
-                        apply_tlevel 1
+                    if [ "\$tlevel" -lt 1 ] || { [ "\$tlevel" -ge 2 ] && [ "\$bt" -le \$((BATT_L2_MC - 2000)) ]; }; then
+                        apply_tlevel 1 "\$bt"
+                    elif [ "\$tlevel" -eq 3 ] && [ "\$bt" -le \$((BATT_L3_MC - 1500)) ]; then
+                        apply_tlevel 2 "\$bt"
                     fi
                 elif [ "\$bt" -le \$((BATT_L1_MC - 2000)) ] 2>/dev/null; then
-                    [ "\$tlevel" -ne 0 ] && apply_tlevel 0
+                    [ "\$tlevel" -ne 0 ] && apply_tlevel 0 "\$bt"
+                else
+                    [ "\$tlevel" -ge 2 ] && apply_tlevel 1 "\$bt"
                 fi
             fi
             sleep 2
