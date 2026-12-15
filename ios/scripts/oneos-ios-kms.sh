@@ -21,7 +21,7 @@ MAX_MEM_MIB="${MAX_MEM_MIB:-9216}"      # up to 9.0 GiB ceiling
 PARCEL_MB="${PARCEL_MB:-512}"           # 512 MiB Gunyah SHIM parcels (2x SG-entry budget vs 1024)
 COALESCE_MB="${COALESCE_MB:-1024}"      # max extra MiB above 2 MiB pool via 512 MiB coalesced parcels
 HOST_RESERVE_MB="${HOST_RESERVE_MB:-1280}" # min non-CMA host RAM kept free after harvest (prevents kswapd0 thrashing & protects Adreno KGSL + Wi-Fi)
-VCPUS="${VCPUS:-8}"                     # 8 (6E+2P full SM8750) | 6 (4E+2P) | 4 (2E+2P)
+VCPUS="${VCPUS:-8}"                     # 8 (4E+4P full SM8750) | 6 (3E+3P) | 4 (2E+2P)
 CPU_AFFINITY="${CPU_AFFINITY:-auto}"
 THERMAL="${THERMAL:-auto}"              # auto (100% + virt-cpufreq CLPC) | cool | max
 PLANES="${KMS_PLANES:-single}"          # single (1080x2340 panel) | split (QHD+)
@@ -48,11 +48,11 @@ Options:
   --mode fast|freeze|full   One UI handling (default: full = stops zygote/system_server + softdog)
   --fast | --freeze | --full
   --mem MiB                 Explicit guest RAM in MiB (default: auto up to MAX_MEM_MIB)
-  --max-mem MiB             Auto-fit RAM ceiling in MiB (default: 8704 = 8.5 GiB)
+  --max-mem MiB             Auto-fit RAM ceiling in MiB (default: 9216 = 9.0 GiB)
   --parcel-mb MiB           Gunyah SHIM parcel size in MiB (default: 512)
   --coalesce-mb MiB         Max extra MiB above 2 MiB pool via coalesced parcels (default: 1024; 0 = 100% 2 MiB)
   --host-reserve-mb MiB     Min non-CMA host RAM kept free for Adreno KGSL & kernel (default: 1280)
-  --cpus 4|6|8              vCPU count (default: 8 = 6x Oryon Perf + 2x Oryon Prime)
+  --cpus 4|6|8              vCPU count (default: 8 = 4E + 4P Oryon with Prime cores first)
   --thermal auto|cool|max   CPU/GPU profile (default: auto = 100% clocks + XNU CLPC virt-cpufreq)
   --planes single|split     SDE KMS plane mode (default: single for 1080x2340)
   --guest-res WxH           Guest canvas resolution (default: 1179x2556 @3x, SDE hardware-scaled to 1080x2340)
