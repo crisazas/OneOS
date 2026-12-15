@@ -147,16 +147,18 @@ esac
 
 case "${VCPUS}" in
     8)
-        # SM8750 has 8 Oryon cores (no little cores): lend 2x 3.53 GHz (cpu4,5) as E-cluster
-        # and give XNU 6 full P-cores with the 2x 4.47 GHz Prime cores (cpu6,7) FIRST in P-cluster.
-        CPU_CAP="0=512,1=512,2=1024,3=1024,4=1024,5=1024,6=1024,7=1024"
-        CPU_CLUSTERS="--cpu-cluster 0,1 --cpu-cluster 2,3,4,5,6,7"
-        [ "${CPU_AFFINITY}" = "auto" ] && CPU_AFFINITY="0=4:1=5:2=6:3=7:4=0:5=1:6=2:7=3"
+        # SM8750 has 8 full Oryon cores (6x 3.53 GHz + 2x 4.47 GHz Prime, zero weak little cores).
+        # DroidVMCpufreq places DEFAULT/USER_INITIATED (app launches, dyld, XPC, shader compile) on
+        # E-cluster and UI/backboardd on P-cluster: 4E (cpu0..3) + 4P (Prime cpu6,7 FIRST + cpu4,5)
+        # doubles app-launch parallelism while keeping both 4.47 GHz Prime cores leading P-cluster.
+        CPU_CAP="0=512,1=512,2=512,3=512,4=1024,5=1024,6=1024,7=1024"
+        CPU_CLUSTERS="--cpu-cluster 0,1,2,3 --cpu-cluster 4,5,6,7"
+        [ "${CPU_AFFINITY}" = "auto" ] && CPU_AFFINITY="0=0:1=1:2=2:3=3:4=6:5=7:6=4:7=5"
         ;;
     6)
-        CPU_CAP="0=512,1=512,2=1024,3=1024,4=1024,5=1024"
-        CPU_CLUSTERS="--cpu-cluster 0,1 --cpu-cluster 2,3,4,5"
-        [ "${CPU_AFFINITY}" = "auto" ] && CPU_AFFINITY="0=4:1=5:2=6:3=7:4=2:5=3"
+        CPU_CAP="0=512,1=512,2=512,3=1024,4=1024,5=1024"
+        CPU_CLUSTERS="--cpu-cluster 0,1,2 --cpu-cluster 3,4,5"
+        [ "${CPU_AFFINITY}" = "auto" ] && CPU_AFFINITY="0=0:1=1:2=2:3=6:4=7:5=4"
         ;;
     4)
         CPU_CAP="0=512,1=512,2=1024,3=1024"
@@ -1073,15 +1075,18 @@ EXTRA_AUDIO=""
 EXTRA_AFF=""
 [ -n "\${CPU_AFFINITY}" ] && [ "\${CPU_AFFINITY}" != "none" ] && EXTRA_AFF="--cpu-affinity \${CPU_AFFINITY}"
 
-BLK_DIRECT=""
-[ "\${DIRECT_IO:-0}" = "1" ] && BLK_DIRECT=",direct=true,block-size=4096"
+BLK_OPTS=""
+[ "\${DIRECT_IO:-0}" = "1" ] && BLK_OPTS=",direct=true,block-size=4096"
+if [ -r /proc/sys/kernel/io_uring_disabled ] && [ "\$(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo 1)" = "0" ]; then
+    BLK_OPTS="\${BLK_OPTS},async-executor=uring"
+fi
 
 [ -f "\${STAGE}/data.img" ] || truncate -s 16G "\${STAGE}/data.img"
 echo "\${MEM_MIB}" > "\${STAGE}/last_mem"
 : > "\${STAGE}/logs/crosvm.log"
 : > "\${STAGE}/logs/console.log"
 
-echo "==> Launching zero-copy KMS crosvm (mem=\${MEM_MIB} MiB, parcel=\${PARCEL_MB} MiB, coalesce=\${COALESCE_MB} MiB, direct=\${DIRECT_IO:-1}, cpus=\${VCPUS}, thermal=\${THERMAL}, planes=\${PLANES}, touch=\${TOUCH_DEV:-none})..."
+echo "==> Launching zero-copy KMS crosvm (mem=\${MEM_MIB} MiB, parcel=\${PARCEL_MB} MiB, coalesce=\${COALESCE_MB} MiB, blk=\${BLK_OPTS:-default}, cpus=\${VCPUS}, thermal=\${THERMAL}, planes=\${PLANES}, touch=\${TOUCH_DEV:-none})..."
 DROIDVM_SHIM_PARCEL_MB="\${PARCEL_MB}" \
 NCTX_PWR_CONSTRAINT="\${NCTX_PWR_CONSTRAINT}" \
 NCTX_PWR_ENTER="\${NCTX_PWR_ENTER}" \
@@ -1102,10 +1107,10 @@ DRM2KGSL_PWR_CONSTRAINT_MIN_RATE="\${DRM2KGSL_PWR_MIN_RATE}" \
     --virt-cpufreq-upstream \
     --bios "\${STAGE}/edk2-gunyah.fd" \
     --block path="\${STAGE}/droidvm-disk.img",ro=true \
-    --virtio-mmio-block "\${STAGE}/os.img",ro=true\${BLK_DIRECT} \
-    --virtio-mmio-block "\${STAGE}/systemos.img",ro=true\${BLK_DIRECT} \
-    --virtio-mmio-block "\${STAGE}/app.img",ro=true\${BLK_DIRECT} \
-    --virtio-mmio-block "\${STAGE}/data.img",ro=false\${BLK_DIRECT} \
+    --virtio-mmio-block "\${STAGE}/os.img",ro=true\${BLK_OPTS} \
+    --virtio-mmio-block "\${STAGE}/systemos.img",ro=true\${BLK_OPTS} \
+    --virtio-mmio-block "\${STAGE}/app.img",ro=true\${BLK_OPTS} \
+    --virtio-mmio-block "\${STAGE}/data.img",ro=false\${BLK_OPTS} \
     --virtio-mmio-block "\${STAGE}/data.seed",ro=true \
     --virtio-mmio-edge-irq \
     --simplefb width="\${GUEST_WIDTH}",height="\${GUEST_HEIGHT}" \
@@ -1125,16 +1130,21 @@ CROSVM_PID=\$!
 echo "\${CROSVM_PID}" > "\${STAGE}/crosvm.pid"
 
 # Post-boot watcher: once iOS reaches zero-copy GPU scanout, clear KernelSU crash-guard
-# stamp and drop host page cache (echo 1) at +5s and +45s to free ~1.5-2.3 GiB of duplicated APFS read cache.
+# stamp and only trim host page cache if MemAvailable drops below 1200 MiB (keeping hot APFS
+# reads cached in free host RAM for faster app launches).
 (
     _w=0
     while [ "\$_w" -lt 60 ] && kill -0 "\${CROSVM_PID}" 2>/dev/null; do
         if grep -q "kms: first direct dmabuf scanout" "\${STAGE}/logs/crosvm.log" 2>/dev/null; then
             rm -f "\${KSU_BOOT_DIR}/boot.stamp" 2>/dev/null || true
             sleep 5
-            echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true
+            _ma=\$(awk '/^MemAvailable:/{print \$2; exit}' /proc/meminfo 2>/dev/null || echo 2000000)
+            [ "\${_ma:-0}" -lt 1228800 ] && echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true
             sleep 40
-            kill -0 "\${CROSVM_PID}" 2>/dev/null && echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true
+            if kill -0 "\${CROSVM_PID}" 2>/dev/null; then
+                _ma=\$(awk '/^MemAvailable:/{print \$2; exit}' /proc/meminfo 2>/dev/null || echo 2000000)
+                [ "\${_ma:-0}" -lt 1228800 ] && echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true
+            fi
             break
         fi
         _w=\$((_w + 1)); sleep 2
