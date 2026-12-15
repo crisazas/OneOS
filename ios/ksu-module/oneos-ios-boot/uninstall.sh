@@ -1,4 +1,4 @@
 #!/system/bin/sh
 # Clean temporary boot markers on uninstall; keep iOS disk images intact in /data/local/tmp/oneos-ios.
-rm -f /data/local/tmp/oneos-ios/boot-to-ios.once 2>/dev/null || true
+rm -f /data/local/tmp/oneos-ios/boot-to-ios.once /data/local/tmp/oneos-ios/return-to-oneui.once 2>/dev/null || true
 exit 0

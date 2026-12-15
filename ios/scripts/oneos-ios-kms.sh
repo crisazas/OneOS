@@ -364,6 +364,18 @@ restore_oneui() {
         [ -x "\${KSUD_BIN}" ] || [ ! -x /data/adb/ksud ] || KSUD_BIN=/data/adb/ksud
         [ -x "\${KSUD_BIN}" ] || [ ! -x /data/adb/ksu/bin/ksud ] || KSUD_BIN=/data/adb/ksu/bin/ksud
         if [ -x "\${KSUD_BIN}" ]; then
+            # Start stopped class-hal vendor HALs (composer/camera/audio/biometrics/media) first,
+            # because ksud soft-reboot restarts class main/zygote and may leave explicitly stopped HALs down.
+            [ -n "\${COMPOSER_SVC}" ] && setprop ctl.start "\${COMPOSER_SVC}" 2>/dev/null || true
+            if [ -f "\${STAGE}/stopped_hals.state" ]; then
+                STOPPED_HAL_SVCS="\${STOPPED_HAL_SVCS} \$(cat "\${STAGE}/stopped_hals.state" 2>/dev/null || true)"
+            fi
+            if [ -f "\${STAGE}/stopped_svcs.state" ]; then
+                STOPPED_SVCS="\${STOPPED_SVCS} \$(cat "\${STAGE}/stopped_svcs.state" 2>/dev/null || true)"
+            fi
+            for s in \${STOPPED_HAL_SVCS} \${STOPPED_SVCS}; do
+                setprop ctl.start "\$s" 2>/dev/null || true
+            done
             rm -f "\${STAGE}/stopped_hals.state" "\${STAGE}/stopped_svcs.state"
             if [ -n "\${ORIG_SOFTDOG}" ]; then
                 setprop persist.vendor.softdog "\${ORIG_SOFTDOG}" 2>/dev/null || true
@@ -383,6 +395,7 @@ restore_oneui() {
             # Arm one-shot guard so service.sh skips AUTO_BOOT_IOS on this return soft-reboot
             touch "\${STAGE}/return-to-oneui.once"
             sync
+            sleep 0.4
             echo "==> Returning to One UI cleanly via \${KSUD_BIN} soft-reboot..."
             "\${KSUD_BIN}" soft-reboot >/dev/null 2>&1 || true
             return 0
