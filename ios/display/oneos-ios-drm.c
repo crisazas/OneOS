@@ -137,6 +137,23 @@ static int connector_priority(uint32_t type) {
     }
 }
 
+static int read_samsung_panel_vrr(int *out_hs) {
+    FILE *f = fopen("/sys/class/lcd/panel/vrr", "r");
+    if (!f) return -1;
+    int hz = -1, hs = -1;
+    if (fscanf(f, "%d %d", &hz, &hs) < 1) hz = -1;
+    fclose(f);
+    if (out_hs) *out_hs = hs;
+    return hz;
+}
+
+static void set_samsung_vrr_lfd_fix(int fix) {
+    FILE *f = fopen("/sys/class/lcd/panel/vrr_lfd", "w");
+    if (!f) return;
+    fprintf(f, "client=disp scope=normal fix=%d\n", fix ? 1 : 0);
+    fclose(f);
+}
+
 static int drm_init(kms_ctx_t *d, const char *dev_path, int force_rotate) {
     memset(d, 0, sizeof(*d));
     d->fd = open(dev_path, O_RDWR | O_CLOEXEC);
@@ -170,6 +187,8 @@ static int drm_init(kms_ctx_t *d, const char *dev_path, int force_rotate) {
     int best_prio = -1;
     uint32_t best_conn = 0, best_crtc = 0;
     struct drm_mode_modeinfo best_mode = {0};
+    struct drm_mode_modeinfo alt_mode = {0};
+    bool has_alt_mode = false;
 
     for (uint32_t i = 0; i < res.count_connectors; i++) {
         struct drm_mode_get_connector c = {0};
@@ -217,6 +236,20 @@ static int drm_init(kms_ctx_t *d, const char *dev_path, int force_rotate) {
             for (uint32_t mi = 0; mi < c.count_modes; mi++) {
                 if (modes[mi].type & DRM_MODE_TYPE_PREFERRED) { best_mode = modes[mi]; break; }
             }
+            /* Pick an alternate same-resolution refresh mode (prefer 60 Hz) so we can bounce
+             * modeset while panel_initialized==1 if Samsung LTPO VRR stayed parked at 30/60 Hz. */
+            has_alt_mode = false;
+            for (uint32_t mi = 0; mi < c.count_modes; mi++) {
+                if (modes[mi].hdisplay == best_mode.hdisplay &&
+                    modes[mi].vdisplay == best_mode.vdisplay &&
+                    modes[mi].vrefresh != best_mode.vrefresh) {
+                    if (!has_alt_mode || modes[mi].vrefresh == 60) {
+                        alt_mode = modes[mi];
+                        has_alt_mode = true;
+                        if (modes[mi].vrefresh == 60) break;
+                    }
+                }
+            }
         }
         free(modes); free(cencs); free(props); free(pvals);
     }
@@ -250,6 +283,32 @@ static int drm_init(kms_ctx_t *d, const char *dev_path, int force_rotate) {
         perror("DRM_IOCTL_MODE_SETCRTC");
         return -1;
     }
+
+    /* On Samsung SM8750 LTPO panels (msm_drm ss_vrr_apply_dsi_bridge_mode_fixup),
+     * VRR switch is skipped while panel_initialized==0 (first OFF->ON SETCRTC), leaving
+     * the DDIC hardware TE stuck at whatever idle rate One UI last used (often 30 Hz!).
+     * Now that panel_initialized==1, bounce alt_mode -> best_mode if VRR != target Hz,
+     * then pin LFD fix=1 so LTPO stays at full 120 Hz TE for iOS zero-copy scanout. */
+    int hs = -1;
+    int cur_vrr = read_samsung_panel_vrr(&hs);
+    if (cur_vrr > 0 && cur_vrr != (int)d->mode.vrefresh && has_alt_mode) {
+        fprintf(stderr, "[oneos-ios-drm] Samsung panel VRR stuck at %d Hz (hs=%d, want %u Hz); bouncing %s -> %s...\n",
+                cur_vrr, hs, d->mode.vrefresh, alt_mode.name, d->mode.name);
+        crtc.fb_id = d->bufs[1].fb_id;
+        crtc.mode = alt_mode;
+        xioctl(d->fd, DRM_IOCTL_MODE_SETCRTC, &crtc);
+        usleep(50000);
+        crtc.fb_id = d->bufs[0].fb_id;
+        crtc.mode = d->mode;
+        xioctl(d->fd, DRM_IOCTL_MODE_SETCRTC, &crtc);
+        usleep(50000);
+        cur_vrr = read_samsung_panel_vrr(&hs);
+    }
+    if (cur_vrr > 0) {
+        set_samsung_vrr_lfd_fix(1);
+        fprintf(stderr, "[oneos-ios-drm] Samsung panel VRR=%d Hz (hs=%d), LFD fix=1\n", cur_vrr, hs);
+    }
+
     fprintf(stderr, "[oneos-ios-drm] Active DRM output: conn=%u crtc=%u mode=%ux%u@%uHz rotate_cw90=%d\n",
             d->conn_id, d->crtc_id, d->w, d->h, d->mode.vrefresh, d->rotate_cw90);
     return 0;
