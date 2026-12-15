@@ -9,6 +9,8 @@
 //!   - Thermal:                   `/sys/class/thermal/thermal_zone*` (read-only reporting)
 //!   - Haptics / Taptic Engine:   `/dev/input/event*` (`sec_vibrator_inputff`, `EVIOCSFF`)
 
+mod buttons;
+
 use std::ffi::CString;
 use std::fs;
 use std::io;
@@ -330,12 +332,13 @@ fn poll_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
 
 fn usage() {
     eprintln!(
-        "Usage: oneos-hw-bridge --socket PATH [--ready-file PATH] [--no-touch-off]"
+        "Usage: oneos-hw-bridge --socket PATH [--buttons-socket PATH] [--ready-file PATH] [--no-touch-off]"
     );
 }
 
 fn main() {
     let mut socket_path: Option<PathBuf> = None;
+    let mut buttons_socket: Option<PathBuf> = None;
     let mut ready_file: Option<PathBuf> = None;
     let mut no_touch_off = false;
 
@@ -343,6 +346,7 @@ fn main() {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--socket" => socket_path = args.next().map(PathBuf::from),
+            "--buttons-socket" => buttons_socket = args.next().map(PathBuf::from),
             "--ready-file" => ready_file = args.next().map(PathBuf::from),
             "--no-touch-off" => no_touch_off = true,
             "-h" | "--help" => {
@@ -389,7 +393,7 @@ fn main() {
 
     let haptic = Haptic::open_as(None, Backend::Samsung, None);
 
-    let bridges = Bridges { bright, battery, thermal, haptic };
+    let bridges = Arc::new(Bridges { bright, battery, thermal, haptic });
     let mask = bridges.channel_mask();
     eprintln!(
         "[hw-bridge] initialized (HAL-free Samsung direct): channels={mask:#x} bright={} als={} battery={} thermal={} haptic={}",
@@ -407,6 +411,25 @@ fn main() {
             bridges.shutdown();
             std::process::exit(1);
         }
+    };
+
+    let btn_stop = Arc::new(AtomicBool::new(false));
+    let btn_handle = if let Some(bpath) = buttons_socket {
+        let br_wake = Arc::clone(&bridges);
+        let on_power = Arc::new(move || {
+            if let Some(b) = &br_wake.bright {
+                b.key();
+            }
+        });
+        match buttons::spawn(bpath, Arc::clone(&btn_stop), on_power) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                eprintln!("[hw-bridge] failed starting button forwarder: {e}");
+                None
+            }
+        }
+    } else {
+        None
     };
 
     if let Some(rf) = &ready_file {
@@ -483,6 +506,10 @@ fn main() {
     }
 
     eprintln!("[hw-bridge] shutting down cleanly...");
+    btn_stop.store(true, Ordering::SeqCst);
+    if let Some(h) = btn_handle {
+        let _ = h.join();
+    }
     bridges.shutdown();
     let _ = fs::remove_file(&socket_path);
     if let Some(rf) = &ready_file {
