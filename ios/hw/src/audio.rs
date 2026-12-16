@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 const HEADER_MAGIC: u32 = 0x4F41_5544; // "OAUD" LE
 const DIR_PLAYBACK: u8 = 0;
 const DIR_CAPTURE: u8 = 1;
+const DIR_HAPTIC: u8 = 2;
 
 const AGM_DIR_RX: u32 = 1;
 const AGM_DIR_TX: u32 = 2;
@@ -39,8 +40,10 @@ const AGM_DATA_FORMAT_FIXED_POINT: u32 = 1;
 // KV constants from Qualcomm kvh2xml.h + S25 /vendor/etc/usecaseKvManager.xml
 const KV_STREAMRX: u32 = 0xA100_0000;
 const KV_PCM_LL_PLAYBACK: u32 = 0xA100_000E;
+const KV_HAPTICS_PLAYBACK: u32 = 0xA100_0015;
 const KV_DEVICERX: u32 = 0xA200_0000;
 const KV_SPEAKER: u32 = 0xA200_0001;
+const KV_HAPTICS_DEVICE: u32 = 0xA200_0009;
 const KV_DEVICETX: u32 = 0xA300_0000;
 const KV_SPEAKER_MIC: u32 = 0xA300_0001;
 const KV_VOLUME: u32 = 0xA400_0000;
@@ -69,9 +72,11 @@ const VOL_CTRL_UNITY_Q13: u16 = 0x2000;
 
 const RX_SESSION_ID: u32 = 100;
 const TX_SESSION_ID: u32 = 101;
+const HAP_SESSION_ID: u32 = 102;
 
 const SPK_AIF_NAME: &str = "TDM-LPAIF-RX-PRIMARY";
 const MIC_AIF_NAME: &str = "CODEC_DMA-LPAIF_RXTX-TX-3";
+const HAP_AIF_NAME: &str = "MI2S-LPAIF-RX-SECONDARY";
 const MIXER_PATHS_XML: &str = "/vendor/etc/audio/sku_sun/mixer_paths.xml";
 
 #[repr(C)]
@@ -176,9 +181,11 @@ struct AgmApi {
     audio_route_reset: FnAudioRouteReset,
     spk_aif: Option<u32>,
     mic_aif: Option<u32>,
+    hap_aif: Option<u32>,
     ctl_lock: Mutex<()>,
     rx_lock: Mutex<()>,
     tx_lock: Mutex<()>,
+    hap_lock: Mutex<()>,
 }
 
 unsafe impl Send for AgmApi {}
@@ -300,6 +307,7 @@ impl AgmApi {
 
             let mut spk_aif = None;
             let mut mic_aif = None;
+            let mut hap_aif = None;
             for (idx, item) in list.iter().enumerate() {
                 let end = item.aif_name.iter().position(|&b| b == 0).unwrap_or(32);
                 let name = std::str::from_utf8(&item.aif_name[..end]).unwrap_or("");
@@ -307,6 +315,8 @@ impl AgmApi {
                     spk_aif = Some(idx as u32);
                 } else if name == MIC_AIF_NAME {
                     mic_aif = Some(idx as u32);
+                } else if name == HAP_AIF_NAME {
+                    hap_aif = Some(idx as u32);
                 }
             }
 
@@ -317,7 +327,7 @@ impl AgmApi {
             }
 
             eprintln!(
-                "[audio] HAL-free libagm ready: aifs={n_aif} speaker={spk_aif:?} ({SPK_AIF_NAME}) mic={mic_aif:?} ({MIC_AIF_NAME}) ar={}",
+                "[audio] HAL-free libagm ready: aifs={n_aif} speaker={spk_aif:?} ({SPK_AIF_NAME}) mic={mic_aif:?} ({MIC_AIF_NAME}) haptics={hap_aif:?} ({HAP_AIF_NAME}) ar={}",
                 !ar_handle.is_null()
             );
 
@@ -348,9 +358,11 @@ impl AgmApi {
                 audio_route_reset,
                 spk_aif,
                 mic_aif,
+                hap_aif,
                 ctl_lock: Mutex::new(()),
                 rx_lock: Mutex::new(()),
                 tx_lock: Mutex::new(()),
+                hap_lock: Mutex::new(()),
             })
         }
     }
@@ -1063,6 +1075,228 @@ fn handle_capture(agm: Arc<AgmApi>, mut sock: UnixStream, hdr: StreamHeader, sto
     eprintln!("[audio] mic OFF after {periods} x10ms (peak={peak_abs})");
 }
 
+fn handle_haptics(agm: Arc<AgmApi>, mut sock: UnixStream, hdr: StreamHeader, stop: Arc<AtomicBool>) {
+    let Some(hap_aif) = agm.hap_aif else {
+        eprintln!("[audio] haptics PCM requested but CS40L26A AIF ({HAP_AIF_NAME}) not found");
+        return;
+    };
+    let _hap_guard = agm.hap_lock.lock().unwrap();
+    boost_audio_thread();
+
+    let in_ch = hdr.channels as usize;
+    let in_frame_size = in_ch * ((hdr.bits as usize) / 8).max(1);
+    let sock_period = hdr.period_bytes as usize;
+    // CS40L26A ASP runs 48 kHz 2 ch S16_LE (4 bytes/frame); 10 ms = 480 frames = 1920 B.
+    let out_frame_size: usize = 4;
+    let agm_period: usize = ((hdr.sample_rate as usize) / 100) * out_frame_size; // 1920 B @ 48kHz
+
+    let q = Arc::new(JitterQueue::new(agm_period * 8, out_frame_size));
+    let q_reader = Arc::clone(&q);
+    let stop_reader = Arc::clone(&stop);
+    let reader_handle = std::thread::Builder::new()
+        .name("agm-hap-sock".to_string())
+        .spawn(move || {
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+            let mut rbuf = vec![0u8; sock_period];
+            let mut stereo = Vec::with_capacity(sock_period * 2);
+            while !stop_reader.load(Ordering::Relaxed) {
+                match sock.read_exact(&mut rbuf) {
+                    Ok(()) => {
+                        if in_ch == 1 && in_frame_size == 2 {
+                            stereo.clear();
+                            for s in rbuf.chunks_exact(2) {
+                                stereo.extend_from_slice(s);
+                                stereo.extend_from_slice(s);
+                            }
+                            q_reader.push(&stereo);
+                        } else {
+                            q_reader.push(&rbuf);
+                        }
+                    }
+                    Err(ref e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            || e.kind() == io::ErrorKind::TimedOut =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
+            q_reader.set_eof();
+        })
+        .ok();
+
+    // Minimal 10 ms pre-fill so UI taps/keyboard clicks start almost immediately.
+    if !q.wait_prefill(agm_period, Duration::from_millis(80), &stop) {
+        if let Some(h) = reader_handle {
+            let _ = h.join();
+        }
+        return;
+    }
+
+    let mut hndl: u64 = 0;
+    let open_res = {
+        let _ctl = agm.ctl_lock.lock().unwrap();
+        agm.apply_route("haptics-dev");
+
+        let mut be_cfg = AgmMediaConfig {
+            rate: 48000,
+            channels: 2,
+            format: AGM_FORMAT_PCM_S16_LE,
+            data_format: AGM_DATA_FORMAT_FIXED_POINT,
+        };
+        let mut rc = unsafe { (agm.agm_aif_set_media_config)(hap_aif, &mut be_cfg) };
+        if rc == 0 {
+            let mut m = pack_meta(
+                &[(KV_DEVICERX, KV_HAPTICS_DEVICE)],
+                &[(KV_SAMPLINGRATE, 48000), (KV_BITWIDTH, 16)],
+                true,
+            );
+            rc = unsafe { (agm.agm_aif_set_metadata)(hap_aif, m.len() as u32, m.as_mut_ptr()) };
+        }
+        if rc == 0 {
+            let mut m = pack_meta(
+                &[(KV_STREAMRX, KV_HAPTICS_PLAYBACK)],
+                &[(KV_VOLUME, KV_LEVEL_15)],
+                true,
+            );
+            rc = unsafe {
+                (agm.agm_session_set_metadata)(HAP_SESSION_ID, m.len() as u32, m.as_mut_ptr())
+            };
+        }
+        if rc == 0 {
+            rc = unsafe { (agm.agm_session_aif_connect)(HAP_SESSION_ID, hap_aif, true) };
+        }
+        let tags = if rc == 0 {
+            agm.query_tag_modules(HAP_SESSION_ID, hap_aif)
+        } else {
+            Vec::new()
+        };
+        if rc == 0 {
+            for &(tag, _mid, miid) in &tags {
+                if tag == PER_STREAM_PER_DEVICE_MFC || tag == TAG_DEVICE_PP_MFC {
+                    let _ = agm.set_mfc_output_fmt(HAP_SESSION_ID, hap_aif, miid, 48000, 16, 2);
+                }
+            }
+            rc = unsafe { (agm.agm_session_open)(HAP_SESSION_ID, AGM_SESSION_DEFAULT, &mut hndl) };
+        }
+        if rc == 0 && hndl != 0 {
+            let mut st_media = AgmMediaConfig {
+                rate: hdr.sample_rate,
+                channels: 2,
+                format: AGM_FORMAT_PCM_S16_LE,
+                data_format: AGM_DATA_FORMAT_FIXED_POINT,
+            };
+            let mut buf_cfg = AgmBufferConfig {
+                count: 4,
+                size: agm_period,
+                max_metadata_size: 0,
+            };
+            let mut sess_cfg = AgmSessionConfig {
+                dir: AGM_DIR_RX,
+                sess_mode: AGM_SESSION_DEFAULT,
+                start_threshold: agm_period as u32,
+                stop_threshold: 0,
+                codec: [0u8; 32],
+                data_mode: AGM_DATA_BLOCKING,
+                sess_flags: 0,
+            };
+            rc = unsafe {
+                (agm.agm_session_set_config)(hndl, &mut sess_cfg, &mut st_media, &mut buf_cfg)
+            };
+            if rc == 0 {
+                rc = unsafe { (agm.agm_session_prepare)(hndl) };
+            }
+            if rc == 0 {
+                rc = unsafe { (agm.agm_session_start)(hndl) };
+            }
+            if rc == 0 {
+                for &(tag, _mid, miid) in &tags {
+                    if tag == TAG_STREAM_VOLUME || tag == TAG_MUTE {
+                        let _ = agm.set_master_volume_unity(HAP_SESSION_ID, hap_aif, miid);
+                        let _ = agm.set_unmute(HAP_SESSION_ID, miid);
+                    }
+                }
+            }
+        }
+        rc
+    };
+
+    if open_res != 0 || hndl == 0 {
+        eprintln!("[audio] haptics PCM session open/start failed: rc={open_res} hdr={hdr:?}");
+        let _ctl = agm.ctl_lock.lock().unwrap();
+        if hndl != 0 {
+            let _ = unsafe { (agm.agm_session_close)(hndl) };
+        }
+        let _ = unsafe { (agm.agm_session_aif_connect)(HAP_SESSION_ID, hap_aif, false) };
+        agm.reset_route("haptics-dev");
+        if let Some(h) = reader_handle {
+            let _ = h.join();
+        }
+        return;
+    }
+
+    eprintln!(
+        "[audio] haptics PCM ON (CS40L26A): {} Hz {}->2 ch {}-bit sock={} B agm={} B x4 (10 ms prefill)",
+        hdr.sample_rate, hdr.channels, hdr.bits, sock_period, agm_period
+    );
+
+    let mut pcm = vec![0u8; agm_period];
+    let mut periods: u64 = 0;
+    let mut underruns: u64 = 0;
+    let mut peak_abs: i32 = 0;
+    let mut nonzero_periods: u64 = 0;
+
+    while !stop.load(Ordering::Relaxed) {
+        match q.pop_chunk(&mut pcm, Duration::from_millis(12), &stop) {
+            Ok(real) => {
+                if !real {
+                    underruns += 1;
+                } else {
+                    let mut p_peak: i32 = 0;
+                    for ch in pcm.chunks_exact(2) {
+                        let a = (i16::from_le_bytes([ch[0], ch[1]]) as i32).abs();
+                        if a > p_peak {
+                            p_peak = a;
+                        }
+                    }
+                    if p_peak > 0 {
+                        nonzero_periods += 1;
+                        if p_peak > peak_abs {
+                            peak_abs = p_peak;
+                        }
+                    }
+                }
+                let mut cnt = agm_period;
+                let rc = unsafe {
+                    (agm.agm_session_write)(hndl, pcm.as_mut_ptr() as *mut c_void, &mut cnt)
+                };
+                if rc != 0 {
+                    eprintln!("[audio] haptics agm_session_write error {rc} after {periods} periods");
+                    break;
+                }
+                periods += 1;
+            }
+            Err(()) => break,
+        }
+    }
+
+    {
+        let _ctl = agm.ctl_lock.lock().unwrap();
+        let _ = unsafe { (agm.agm_session_stop)(hndl) };
+        let _ = unsafe { (agm.agm_session_close)(hndl) };
+        let _ = unsafe { (agm.agm_session_aif_connect)(HAP_SESSION_ID, hap_aif, false) };
+        agm.reset_route("haptics-dev");
+    }
+    let overruns = q.st.lock().unwrap().overruns;
+    if let Some(h) = reader_handle {
+        let _ = h.join();
+    }
+    eprintln!(
+        "[audio] haptics PCM OFF after {periods} x10ms (nonzero={nonzero_periods} peak={peak_abs} underruns={underruns} overruns={overruns})"
+    );
+}
+
 pub struct AudioBridge {
     stop: Arc<AtomicBool>,
     socket_path: PathBuf,
@@ -1099,16 +1333,19 @@ impl AudioBridge {
                                     let stop_c = Arc::clone(&stop_loop);
                                     let dir = hdr.dir;
                                     let _ = std::thread::Builder::new()
-                                        .name(if dir == DIR_PLAYBACK {
-                                            "agm-rx".to_string()
-                                        } else {
-                                            "agm-tx".to_string()
+                                        .name(match dir {
+                                            DIR_PLAYBACK => "agm-rx".to_string(),
+                                            DIR_CAPTURE => "agm-tx".to_string(),
+                                            DIR_HAPTIC => "agm-hap".to_string(),
+                                            _ => "agm-unk".to_string(),
                                         })
                                         .spawn(move || {
                                             if dir == DIR_PLAYBACK {
                                                 handle_playback(agm_c, stream, hdr, stop_c);
                                             } else if dir == DIR_CAPTURE {
                                                 handle_capture(agm_c, stream, hdr, stop_c);
+                                            } else if dir == DIR_HAPTIC {
+                                                handle_haptics(agm_c, stream, hdr, stop_c);
                                             } else {
                                                 eprintln!("[audio] unknown dir={dir}");
                                             }

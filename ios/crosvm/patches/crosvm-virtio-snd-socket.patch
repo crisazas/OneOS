@@ -1,5 +1,5 @@
 diff --git a/devices/src/virtio/snd/sys/linux.rs b/devices/src/virtio/snd/sys/linux.rs
-index 64be9f5..65d0ff4 100644
+index 64be9f5..3001b9c 100644
 --- a/devices/src/virtio/snd/sys/linux.rs
 +++ b/devices/src/virtio/snd/sys/linux.rs
 @@ -27,7 +27,10 @@ use libcras::CrasStreamType;
@@ -37,7 +37,7 @@ index 64be9f5..65d0ff4 100644
              _ => Err(ParametersError::InvalidBackend),
          }
      }
-@@ -163,6 +169,19 @@ pub(crate) fn create_cras_stream_source_generators(
+@@ -163,6 +169,27 @@ pub(crate) fn create_cras_stream_source_generators(
      generators
  }
  
@@ -48,8 +48,16 @@ index 64be9f5..65d0ff4 100644
 +    let mut generators: Vec<Box<dyn StreamSourceGenerator>> =
 +        Vec::with_capacity(snd_data.pcm_info_len());
 +    let path = PathBuf::from(&params.playback_path);
-+    for _ in snd_data.pcm_info_iter() {
-+        generators.push(Box::new(SocketStreamSourceGenerator::new(path.clone())));
++    let mut out_idx: usize = 0;
++    for pcm_info in snd_data.pcm_info_iter() {
++        let dir = if pcm_info.direction == VIRTIO_SND_D_INPUT {
++            1 // DIR_CAPTURE
++        } else {
++            let d = if out_idx == 0 { 0 } else { 2 }; // 0=PLAYBACK (Speaker), 2=HAPTIC (CS40L26A)
++            out_idx += 1;
++            d
++        };
++        generators.push(Box::new(SocketStreamSourceGenerator::new(path.clone(), dir)));
 +    }
 +    generators
 +}
@@ -57,7 +65,7 @@ index 64be9f5..65d0ff4 100644
  #[allow(unused_variables)]
  pub(crate) fn create_stream_source_generators(
      backend: StreamSourceBackend,
-@@ -174,6 +193,7 @@ pub(crate) fn create_stream_source_generators(
+@@ -174,6 +201,7 @@ pub(crate) fn create_stream_source_generators(
          StreamSourceBackend::AAUDIO => create_aaudio_stream_source_generators(params, snd_data),
          #[cfg(feature = "audio_cras")]
          StreamSourceBackend::CRAS => create_cras_stream_source_generators(params, snd_data),
@@ -100,10 +108,10 @@ index a8e67df..ed87f33 100644
      let jail = if let Some(jail_config) = jail_config {
 diff --git a/devices/src/virtio/snd/sys/socket_backend.rs b/devices/src/virtio/snd/sys/socket_backend.rs
 new file mode 100644
-index 0000000..fd637af
+index 0000000..e69eb3e
 --- /dev/null
 +++ b/devices/src/virtio/snd/sys/socket_backend.rs
-@@ -0,0 +1,687 @@
+@@ -0,0 +1,697 @@
 +// Copyright 2026 OneOS Project
 +// SPDX-License-Identifier: BSD-3-Clause
 +//
@@ -146,8 +154,8 @@ index 0000000..fd637af
 +use base::warn;
 +
 +const HEADER_MAGIC: u32 = 0x4F41_5544; // "OAUD" LE
-+const DIR_PLAYBACK: u8 = 0;
 +const DIR_CAPTURE: u8 = 1;
++const DIR_HAPTIC: u8 = 2;
 +const RING_PERIODS: usize = 8;
 +const NANOS_PER_SEC: u64 = 1_000_000_000;
 +const SILENCE_IDLE_CLOSE: Duration = Duration::from_millis(2000);
@@ -166,11 +174,12 @@ index 0000000..fd637af
 +
 +pub struct SocketStreamSourceGenerator {
 +    socket_path: PathBuf,
++    dir: u8,
 +}
 +
 +impl SocketStreamSourceGenerator {
-+    pub fn new(socket_path: PathBuf) -> Self {
-+        Self { socket_path }
++    pub fn new(socket_path: PathBuf, dir: u8) -> Self {
++        Self { socket_path, dir }
 +    }
 +}
 +
@@ -178,12 +187,14 @@ index 0000000..fd637af
 +    fn generate(&self) -> Result<Box<dyn StreamSource>, BoxError> {
 +        Ok(Box::new(SocketStreamSource {
 +            socket_path: self.socket_path.clone(),
++            dir: self.dir,
 +        }))
 +    }
 +}
 +
 +struct SocketStreamSource {
 +    socket_path: PathBuf,
++    dir: u8,
 +}
 +
 +#[async_trait(?Send)]
@@ -208,6 +219,7 @@ index 0000000..fd637af
 +    ) -> Result<(Box<dyn StreamControl>, Box<dyn AsyncPlaybackBufferStream>), BoxError> {
 +        let stream = SocketPlaybackStream::new(
 +            self.socket_path.clone(),
++            self.dir,
 +            num_channels,
 +            format,
 +            frame_rate,
@@ -343,6 +355,7 @@ index 0000000..fd637af
 +impl SocketPlaybackStream {
 +    fn new(
 +        socket_path: PathBuf,
++        dir: u8,
 +        num_channels: usize,
 +        format: SampleFormat,
 +        frame_rate: u32,
@@ -356,15 +369,20 @@ index 0000000..fd637af
 +        let ring = Arc::new(PlaybackRing::new(period_bytes * RING_PERIODS));
 +        let worker_ring = ring.clone();
 +        let header = encode_header(
-+            DIR_PLAYBACK,
++            dir,
 +            num_channels as u8,
 +            bits,
 +            frame_rate,
 +            period_bytes as u32,
 +        );
 +
++        let worker_name = if dir == DIR_HAPTIC {
++            "virtio-snd-sock-hap".to_string()
++        } else {
++            "virtio-snd-sock-tx".to_string()
++        };
 +        let worker = std::thread::Builder::new()
-+            .name("virtio-snd-sock-tx".to_string())
++            .name(worker_name)
 +            .spawn(move || {
 +                playback_worker(socket_path, worker_ring, header, period_bytes);
 +            })

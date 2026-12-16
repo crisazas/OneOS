@@ -1179,7 +1179,7 @@ if [ -x "\${STAGE}/oneos-hw-bridge" ]; then
             EXTRA_INPUT="\${EXTRA_INPUT} --input custom[path=\${STAGE}/motion.sock,config-path=\${STAGE}/motion-input.json]"
         fi
         if [ "\${ENABLE_AUDIO}" = "1" ] && [ -S "\${STAGE}/audio.sock" ]; then
-            EXTRA_AUDIO="--virtio-mmio-snd --virtio-snd backend=socket,playback_path=\${STAGE}/audio.sock,capture=true"
+            EXTRA_AUDIO="--virtio-mmio-snd --virtio-snd backend=socket,playback_path=\${STAGE}/audio.sock,capture=true,num_output_streams=2"
         fi
         echo "    Hardware bridge ready: \$(tr -d '\r\n' < "\${STAGE}/hw-bridge.ready") (buttons=\$([ -S "\${STAGE}/buttons.sock" ] && echo on || echo off), motion=\$([ -S "\${STAGE}/motion.sock" ] && echo on || echo off), audio=\$([ -S "\${STAGE}/audio.sock" ] && echo on || echo off))"
     else
