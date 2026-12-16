@@ -20,7 +20,7 @@ MEM_MIB="${MEM_MIB:-0}"                 # 0 = auto-fit up to MAX_MEM_MIB
 MAX_MEM_MIB="${MAX_MEM_MIB:-9216}"      # up to 9.0 GiB ceiling
 PARCEL_MB="${PARCEL_MB:-512}"           # 512 MiB Gunyah SHIM parcels (2x SG-entry budget vs 1024)
 COALESCE_MB="${COALESCE_MB:-1024}"      # max extra MiB above 2 MiB pool via 512 MiB coalesced parcels
-HOST_RESERVE_MB="${HOST_RESERVE_MB:-1280}" # min non-CMA host RAM kept free after harvest (prevents kswapd0 thrashing & protects Adreno KGSL + Wi-Fi)
+HOST_RESERVE_MB="${HOST_RESERVE_MB:-1792}" # min non-CMA host RAM kept free after harvest (protects Adreno KGSL + msm_vidc DMA-heap + Samsung rbincache + Wi-Fi)
 VCPUS="${VCPUS:-8}"                     # 8 (4E+4P full SM8750) | 6 (3E+3P) | 4 (2E+2P)
 CPU_AFFINITY="${CPU_AFFINITY:-auto}"
 THERMAL="${THERMAL:-auto}"              # auto (100% + virt-cpufreq CLPC) | cool | max
@@ -54,7 +54,7 @@ Options:
   --max-mem MiB             Auto-fit RAM ceiling in MiB (default: 9216 = 9.0 GiB)
   --parcel-mb MiB           Gunyah SHIM parcel size in MiB (default: 512)
   --coalesce-mb MiB         Max extra MiB above 2 MiB pool via coalesced parcels (default: 1024; 0 = 100% 2 MiB)
-  --host-reserve-mb MiB     Min non-CMA host RAM kept free for Adreno KGSL & kernel (default: 1280)
+  --host-reserve-mb MiB     Min non-CMA host RAM kept free for Adreno KGSL/msm_vidc & kernel (default: 1792)
   --cpus 4|6|8              vCPU count (default: 8 = 4E + 4P Oryon with Prime cores first)
   --thermal auto|cool|max   CPU/GPU profile (default: auto = 100% clocks + XNU CLPC virt-cpufreq)
   --planes single|split     SDE KMS plane mode (default: single for 1080x2340)
@@ -286,6 +286,9 @@ KSU_BOOT_DIR="/data/adb/modules/oneos-ios-boot"
 LOCK_FILE="/data/local/tmp/crosvm-kms.lock"
 READY_FILE="\${STAGE}/kms-lock.ready"
 RESTART_ONCE="\${STAGE}/.restart-ios.once"
+if [ "\${1:-}" = "--restart-ios" ]; then
+    touch "\${RESTART_ONCE}"
+fi
 echo "\$\$" > "\${STAGE}/run-kms.pid"
 FROZEN_PIDS=""
 SENTINEL_PID=""

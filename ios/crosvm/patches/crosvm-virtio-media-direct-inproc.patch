@@ -408,7 +408,7 @@ index d2286da..0e2408a 100644
 +    }
 +}
 diff --git a/devices/src/virtio/media/android_codec_backend/vidc.rs b/devices/src/virtio/media/android_codec_backend/vidc.rs
-index 1b6918d..a76db9e 100644
+index 1b6918d..c50fad3 100644
 --- a/devices/src/virtio/media/android_codec_backend/vidc.rs
 +++ b/devices/src/virtio/media/android_codec_backend/vidc.rs
 @@ -28,6 +28,7 @@
@@ -419,7 +419,14 @@ index 1b6918d..a76db9e 100644
  use std::collections::HashMap;
  use std::collections::VecDeque;
  use std::fs::File;
-@@ -42,11 +43,16 @@ use std::sync::Arc;
+@@ -37,16 +38,23 @@ use std::os::fd::FromRawFd;
+ use std::os::fd::OwnedFd;
+ use std::os::fd::RawFd;
+ use std::os::unix::fs::OpenOptionsExt;
++use std::sync::atomic::AtomicUsize;
++use std::sync::atomic::Ordering;
+ use std::sync::mpsc;
+ use std::sync::Arc;
  use std::sync::Mutex;
  use std::thread::JoinHandle;
  use std::time::Duration;
@@ -436,12 +443,77 @@ index 1b6918d..a76db9e 100644
  use virtio_media::ioctl::IoctlResult;
  use virtio_media::v4l2r::bindings;
  use virtio_media::v4l2r::PixelFormat;
-@@ -59,10 +65,16 @@ const DEVICE: &str = "/dev/video32";
+@@ -59,10 +67,81 @@ const DEVICE: &str = "/dev/video32";
  pub(super) const DMA_HEAP: &str = "/dev/dma_heap/system";
  /// Bitstream buffers in flight: an access unit each.
  const OUTPUT_BUFFERS: u32 = 8;
-+/// Bitstream buffers in bounce mode (matches guest `OutputBuffers = 4`; saves ~70 MiB dma-heap/session).
-+const BOUNCE_OUTPUT_BUFFERS: u32 = 4;
++/// Bitstream buffers in bounce mode (2 double-buffered slots save ~17 MiB dma-heap/session vs 4).
++const BOUNCE_OUTPUT_BUFFERS: u32 = 2;
++/// Hard cap on concurrent `msm_vidc` hardware decoder sessions to prevent host DMA-heap exhaustion
++/// while allowing iOS's multi-stream HEVC-with-alpha animations (e.g. AirPods 3D cards, Photos)
++/// to decode 100% on hardware VPU when host non-CMA RAM headroom is healthy.
++const MAX_CONCURRENT_VIDC_DECODERS: usize = 12;
++/// Minimum non-CMA host RAM (`MemAvailable - CmaFree`, MiB) required before opening a new
++/// `msm_vidc` decoder session or allocating its CAPTURE DMA-heap pool.
++const MIN_HOST_NONCMA_OPEN_MIB: usize = 320;
++const MIN_HOST_NONCMA_CAPTURE_MIB: usize = 192;
++
++static ACTIVE_VIDC_DECODERS: AtomicUsize = AtomicUsize::new(0);
++
++/// RAII guard tracking an active `msm_vidc` decoder session slot.
++struct ActiveDecoderSlot;
++
++impl ActiveDecoderSlot {
++    fn acquire(id: u32) -> Result<Self, String> {
++        let mut cur = ACTIVE_VIDC_DECODERS.load(Ordering::Relaxed);
++        loop {
++            if cur >= MAX_CONCURRENT_VIDC_DECODERS {
++                warn!(
++                    "decoder session {}: refusing msm_vidc open ({} active sessions >= cap {}); falling back to guest CPU decode",
++                    id, cur, MAX_CONCURRENT_VIDC_DECODERS
++                );
++                return Err(format!(
++                    "msm_vidc concurrent session cap reached ({}/{})",
++                    cur, MAX_CONCURRENT_VIDC_DECODERS
++                ));
++            }
++            match ACTIVE_VIDC_DECODERS.compare_exchange_weak(
++                cur,
++                cur + 1,
++                Ordering::AcqRel,
++                Ordering::Relaxed,
++            ) {
++                Ok(_) => return Ok(Self),
++                Err(actual) => cur = actual,
++            }
++        }
++    }
++}
++
++impl Drop for ActiveDecoderSlot {
++    fn drop(&mut self) {
++        ACTIVE_VIDC_DECODERS.fetch_sub(1, Ordering::AcqRel);
++    }
++}
++
++/// Returns host non-CMA available RAM (`MemAvailable - CmaFree`) in MiB, if readable.
++fn host_noncma_avail_mib() -> Option<usize> {
++    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
++    let mut avail_kib: Option<usize> = None;
++    let mut cma_free_kib: usize = 0;
++    for line in text.lines() {
++        if let Some(rest) = line.strip_prefix("MemAvailable:") {
++            avail_kib = rest.split_whitespace().next().and_then(|s| s.parse().ok());
++        } else if let Some(rest) = line.strip_prefix("CmaFree:") {
++            cma_free_kib = rest
++                .split_whitespace()
++                .next()
++                .and_then(|s| s.parse().ok())
++                .unwrap_or(0);
++        }
++    }
++    Some(avail_kib?.saturating_sub(cma_free_kib) / 1024)
++}
  /// `CAPTURE` slots asked of the driver; the guest's buffer indices map onto them one to one.
  const CAPTURE_SLOTS: u32 = 32;
 -/// The timestamp step the driver is fed: a 240 fps stream, so it clocks for the fastest.
@@ -455,7 +527,7 @@ index 1b6918d..a76db9e 100644
  /// How long the session waits for the worker to answer a command it must finish first.
  const ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
  /// The worker's poll timeout while the driver holds bitstream, and while it holds
-@@ -77,6 +89,26 @@ const fn fourcc(code: &[u8; 4]) -> u32 {
+@@ -77,6 +156,26 @@ const fn fourcc(code: &[u8; 4]) -> u32 {
  }
  const NV12: u32 = fourcc(b"NV12");
  const P010: u32 = fourcc(b"P010");
@@ -482,7 +554,7 @@ index 1b6918d..a76db9e 100644
  
  // The ioctls used, as the kernel's `_IOC` makes them (`'V'` and the type's size).
  pub(super) const IOC_WRITE: u32 = 1;
-@@ -100,6 +132,7 @@ pub(super) const VIDIOC_STREAMON: u32 = vidioc::<libc::c_int>(IOC_WRITE, 18);
+@@ -100,6 +199,7 @@ pub(super) const VIDIOC_STREAMON: u32 = vidioc::<libc::c_int>(IOC_WRITE, 18);
  pub(super) const VIDIOC_STREAMOFF: u32 = vidioc::<libc::c_int>(IOC_WRITE, 19);
  const VIDIOC_G_CTRL: u32 = vidioc::<bindings::v4l2_control>(IOC_READ | IOC_WRITE, 27);
  const VIDIOC_S_CTRL: u32 = vidioc::<bindings::v4l2_control>(IOC_READ | IOC_WRITE, 28);
@@ -490,7 +562,7 @@ index 1b6918d..a76db9e 100644
  const VIDIOC_DQEVENT: u32 = vidioc::<bindings::v4l2_event>(IOC_READ, 89);
  const VIDIOC_SUBSCRIBE_EVENT: u32 = vidioc::<bindings::v4l2_event_subscription>(IOC_WRITE, 90);
  const VIDIOC_G_SELECTION: u32 = vidioc::<bindings::v4l2_selection>(IOC_READ | IOC_WRITE, 94);
-@@ -145,7 +178,79 @@ pub(super) fn zeroed<T>() -> T {
+@@ -145,7 +245,79 @@ pub(super) fn zeroed<T>() -> T {
  
  /// The msm_vidc coded formats this backend takes.
  fn vidc_takes(format: PixelFormat) -> bool {
@@ -571,7 +643,7 @@ index 1b6918d..a76db9e 100644
  }
  
  /// A bitstream buffer of ours: a dma-heap buffer, mapped. (The direct encoder, `vidc_enc`, keeps its
-@@ -199,10 +304,40 @@ impl BitstreamBuffer {
+@@ -199,10 +371,40 @@ impl BitstreamBuffer {
      }
  }
  
@@ -612,8 +684,11 @@ index 1b6918d..a76db9e 100644
      ClearCapture(mpsc::Sender<()>),
      Flush(mpsc::Sender<()>),
      Drain,
-@@ -214,22 +349,33 @@ enum Command {
+@@ -212,24 +414,36 @@ enum Command {
+ 
+ /// The worker's state: the driver, its queues, and what is waiting to go into them.
  struct Stream {
++    _slot: ActiveDecoderSlot,
      id: u32,
      dev: File,
 +    heap: File,
@@ -649,7 +724,7 @@ index 1b6918d..a76db9e 100644
      drain_wanted: bool,
      drain_sent: bool,
      /// The size the guest said the stream is (`S_FMT(OUTPUT)`), the visible size when the driver
-@@ -262,6 +408,9 @@ impl Drop for Stream {
+@@ -262,6 +476,9 @@ impl Drop for Stream {
          }
          self.queued_capture.clear();
          self.pending_capture.clear();
@@ -659,7 +734,7 @@ index 1b6918d..a76db9e 100644
      }
  }
  
-@@ -276,6 +425,7 @@ impl Stream {
+@@ -276,10 +493,24 @@ impl Stream {
          coded: PixelFormat,
          size: (u32, u32),
          display_delay: Option<u32>,
@@ -667,7 +742,24 @@ index 1b6918d..a76db9e 100644
          wake: OwnedFd,
          events: Arc<Mutex<Vec<DecoderEvent>>>,
          sink: DecoderSink,
-@@ -287,11 +437,31 @@ impl Stream {
+     ) -> Result<Self, String> {
++        let slot = ActiveDecoderSlot::acquire(id)?;
++        if let Some(noncma_mib) = host_noncma_avail_mib() {
++            if noncma_mib < MIN_HOST_NONCMA_OPEN_MIB {
++                warn!(
++                    "decoder session {}: refusing msm_vidc open (host non-CMA avail {} MiB < {} MiB)",
++                    id, noncma_mib, MIN_HOST_NONCMA_OPEN_MIB
++                );
++                return Err(format!(
++                    "host non-CMA memory low ({} MiB < {} MiB)",
++                    noncma_mib, MIN_HOST_NONCMA_OPEN_MIB
++                ));
++            }
++        }
+         let dev = OpenOptions::new()
+             .read(true)
+             .write(true)
+@@ -287,11 +518,31 @@ impl Stream {
              .open(DEVICE)
              .map_err(|e| format!("cannot open {}: {}", DEVICE, e))?;
          let fd = dev.as_raw_fd();
@@ -700,7 +792,7 @@ index 1b6918d..a76db9e 100644
              format.fmt.pix_mp.width = size.0.max(16);
              format.fmt.pix_mp.height = size.1.max(16);
              format.fmt.pix_mp.num_planes = 1;
-@@ -321,8 +491,9 @@ impl Stream {
+@@ -321,8 +572,9 @@ impl Stream {
              xioctl(fd, VIDIOC_SUBSCRIBE_EVENT, &mut sub)
                  .map_err(|e| format!("SUBSCRIBE_EVENT {}: errno {}", event, e))?;
          }
@@ -711,7 +803,7 @@ index 1b6918d..a76db9e 100644
          request.type_ = OUTPUT_MPLANE;
          request.memory = MEMORY_DMABUF;
          xioctl(fd, VIDIOC_REQBUFS, &mut request)
-@@ -331,7 +502,7 @@ impl Stream {
+@@ -331,7 +583,7 @@ impl Stream {
              .read(true)
              .open(DMA_HEAP)
              .map_err(|e| format!("cannot open {}: {}", DMA_HEAP, e))?;
@@ -720,8 +812,11 @@ index 1b6918d..a76db9e 100644
              .map(|_| BitstreamBuffer::new(&heap, bitstream_len))
              .collect::<Result<Vec<_>, _>>()?;
          let mut kind = OUTPUT_MPLANE as libc::c_int;
-@@ -348,6 +519,8 @@ impl Stream {
+@@ -346,8 +598,11 @@ impl Stream {
+             bitstream_len
+         );
          Ok(Self {
++            _slot: slot,
              id,
              dev,
 +            heap,
@@ -729,7 +824,7 @@ index 1b6918d..a76db9e 100644
              wake,
              events,
              sink,
-@@ -355,12 +528,18 @@ impl Stream {
+@@ -355,12 +610,18 @@ impl Stream {
              pending_bitstream: VecDeque::new(),
              pending_capture: VecDeque::new(),
              queued_capture: HashMap::new(),
@@ -750,7 +845,7 @@ index 1b6918d..a76db9e 100644
              drain_wanted: false,
              drain_sent: false,
              stream_size: size,
-@@ -391,7 +570,11 @@ impl Stream {
+@@ -391,7 +652,11 @@ impl Stream {
                      revents: 0,
                  },
              ];
@@ -763,7 +858,7 @@ index 1b6918d..a76db9e 100644
              // SAFETY: two live pollfds.
              unsafe { libc::poll(fds.as_mut_ptr(), 2, if busy { POLL_BUSY_MS } else { POLL_IDLE_MS }) };
              let mut count = 0u64;
-@@ -423,15 +606,26 @@ impl Stream {
+@@ -423,15 +688,26 @@ impl Stream {
          match command {
              Command::Bitstream(bytes, timestamp) => self.pending_bitstream.push_back((bytes, timestamp)),
              Command::Capture { index, fd, len } => self.pending_capture.push_back((index, fd, len)),
@@ -797,7 +892,7 @@ index 1b6918d..a76db9e 100644
                  let _ = done.send(());
              }
              Command::Flush(done) => {
-@@ -442,8 +636,17 @@ impl Stream {
+@@ -442,8 +718,17 @@ impl Stream {
                      buffer.free = true;
                  }
                  self.pending_bitstream.clear();
@@ -815,7 +910,7 @@ index 1b6918d..a76db9e 100644
                  xioctl(self.fd(), VIDIOC_STREAMON, &mut kind)
                      .map_err(|e| format!("STREAMON(OUTPUT): errno {}", e))?;
                  let _ = done.send(());
-@@ -454,6 +657,15 @@ impl Stream {
+@@ -454,6 +739,15 @@ impl Stream {
                  cmd.cmd = bindings::V4L2_DEC_CMD_START;
                  xioctl(self.fd(), VIDIOC_DECODER_CMD, &mut cmd)
                      .map_err(|e| format!("DECODER_CMD START: errno {}", e))?;
@@ -831,7 +926,7 @@ index 1b6918d..a76db9e 100644
              }
              Command::Stop => {}
          }
-@@ -473,7 +685,11 @@ impl Stream {
+@@ -473,7 +767,11 @@ impl Stream {
              self.drain_sent = true;
          }
          self.queue_capture()?;
@@ -844,7 +939,7 @@ index 1b6918d..a76db9e 100644
      }
  
      fn take_events(&mut self) -> Result<(), String> {
-@@ -521,11 +737,46 @@ impl Stream {
+@@ -521,11 +819,46 @@ impl Stream {
          }
      }
  
@@ -892,12 +987,24 @@ index 1b6918d..a76db9e 100644
          }
          let fd = self.fd();
          let mut offered = Vec::new();
-@@ -560,6 +811,70 @@ impl Stream {
+@@ -560,6 +893,82 @@ impl Stream {
              Ok(()) => (control.value.max(1) as u32).min(CAPTURE_SLOTS),
              Err(_) => 4,
          };
 +        if self.bounce_mode {
-+            let want_slots = (self.min_capture + 2).min(CAPTURE_SLOTS);
++            if let Some(noncma_mib) = host_noncma_avail_mib() {
++                if noncma_mib < MIN_HOST_NONCMA_CAPTURE_MIB {
++                    warn!(
++                        "decoder session {}: refusing msm_vidc bounce CAPTURE alloc (host non-CMA avail {} MiB < {} MiB)",
++                        self.id, noncma_mib, MIN_HOST_NONCMA_CAPTURE_MIB
++                    );
++                    return Err(format!(
++                        "host non-CMA memory low before CAPTURE alloc ({} MiB < {} MiB)",
++                        noncma_mib, MIN_HOST_NONCMA_CAPTURE_MIB
++                    ));
++                }
++            }
++            let want_slots = (self.min_capture + 1).min(CAPTURE_SLOTS);
 +            let mut request: bindings::v4l2_requestbuffers = zeroed();
 +            request.count = want_slots;
 +            request.type_ = CAPTURE_MPLANE;
@@ -963,7 +1070,7 @@ index 1b6918d..a76db9e 100644
          let mut request: bindings::v4l2_requestbuffers = zeroed();
          request.count = CAPTURE_SLOTS;
          request.type_ = CAPTURE_MPLANE;
-@@ -633,11 +948,14 @@ impl Stream {
+@@ -633,11 +1042,14 @@ impl Stream {
                      len
                  );
              }
@@ -978,7 +1085,7 @@ index 1b6918d..a76db9e 100644
              // Access units that never make a frame (parameter sets alone, frames the decoder
              // drops) would leave their entry behind: keep only the most recent few hundred.
              if self.timestamps.len() > 1024 {
-@@ -665,7 +983,7 @@ impl Stream {
+@@ -665,7 +1077,7 @@ impl Stream {
  
      /// The guest buffers lent since, once the queue exists; streaming from the minimum on.
      fn queue_capture(&mut self) -> Result<(), String> {
@@ -987,7 +1094,7 @@ index 1b6918d..a76db9e 100644
              return Ok(());
          }
          while let Some((index, fd, len)) = self.pending_capture.pop_front() {
-@@ -717,29 +1035,192 @@ impl Stream {
+@@ -717,29 +1129,192 @@ impl Stream {
                  Err(libc::EPIPE) => return Ok(()),
                  Err(e) => return Err(format!("DQBUF(CAPTURE): errno {}", e)),
              }
@@ -1189,7 +1296,7 @@ index 1b6918d..a76db9e 100644
      commands: mpsc::Sender<Command>,
      wake: OwnedFd,
      events: Arc<Mutex<Vec<DecoderEvent>>>,
-@@ -753,6 +1234,26 @@ impl VidcSession {
+@@ -753,6 +1328,26 @@ impl VidcSession {
          coded: PixelFormat,
          size: (u32, u32),
          display_delay: Option<u32>,
@@ -1216,7 +1323,7 @@ index 1b6918d..a76db9e 100644
      ) -> Result<Self, String> {
          // SAFETY: eventfd takes no pointers; checked before it is owned.
          let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-@@ -769,7 +1270,16 @@ impl VidcSession {
+@@ -769,7 +1364,16 @@ impl VidcSession {
          let thread = std::thread::Builder::new()
              .name(format!("vidc_dec_{}", id))
              .spawn(move || {
@@ -1234,7 +1341,7 @@ index 1b6918d..a76db9e 100644
                      Ok(stream) => {
                          let _ = opened.send(Ok(()));
                          stream.run(receiver);
-@@ -795,6 +1305,21 @@ impl VidcSession {
+@@ -795,6 +1399,21 @@ impl VidcSession {
          }
      }
  
@@ -1260,6 +1367,23 @@ diff --git a/src/crosvm/sys/linux/device_helpers.rs b/src/crosvm/sys/linux/devic
 index a8e67df..ab84a5f 100644
 --- a/src/crosvm/sys/linux/device_helpers.rs
 +++ b/src/crosvm/sys/linux/device_helpers.rs
+@@ -596,13 +596,13 @@ pub fn create_virtio_snd_device(
+     use virtio::snd::parameters::StreamSourceBackend as Backend;
+ 
+     let policy = match backend {
+-        Backend::NULL | Backend::FILE => "snd_null_device",
++        Backend::NULL
++        | Backend::FILE
++        | Backend::Sys(virtio::snd::sys::StreamSourceBackend::SOCKET) => "snd_null_device",
+         #[cfg(feature = "audio_aaudio")]
+         Backend::Sys(virtio::snd::sys::StreamSourceBackend::AAUDIO) => "snd_aaudio_device",
+         #[cfg(feature = "audio_cras")]
+         Backend::Sys(virtio::snd::sys::StreamSourceBackend::CRAS) => "snd_cras_device",
+-        #[cfg(not(any(feature = "audio_cras", feature = "audio_aaudio")))]
+-        _ => unreachable!(),
+     };
+ 
+     let jail = if let Some(jail_config) = jail_config {
 @@ -1504,6 +1504,23 @@ pub fn create_virtio_media_device(
              )
          }
@@ -1283,4 +1407,28 @@ index a8e67df..ab84a5f 100644
 +            #[cfg(not(target_os = "android"))]
              bail!(
                  "--virtio-media kind=decoder needs uid=<app uid>: the decoder device runs in a \
+                  helper process under the app's uid, because the codec services resolve the \
+@@ -1512,6 +1529,23 @@ pub fn create_virtio_media_device(
+             )
+         }
+         MediaDeviceKind::Encoder => {
++            #[cfg(target_os = "android")]
++            if matches!(
++                config.decoder_backend(),
++                devices::virtio::media::DecoderBackendKind::MsmVidc
++                    | devices::virtio::media::DecoderBackendKind::Auto
++            ) {
++                devices::virtio::media::create_virtio_media_direct_encoder_device(
++                    features,
++                    config.card.as_deref().unwrap_or("droidvm encoder"),
++                    pool,
++                )?
++            } else {
++                bail!(
++                    "--virtio-media kind=encoder needs uid=<app uid> (or backend=msm-vidc for HAL-free direct /dev/video33)"
++                )
++            }
++            #[cfg(not(target_os = "android"))]
+             bail!(
+                 "--virtio-media kind=encoder needs uid=<app uid>: the encoder device runs in a \
                   helper process under the app's uid, because the codec services resolve the \

@@ -13,6 +13,7 @@ mod audio;
 mod buttons;
 mod motion;
 
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
 use std::io;
@@ -22,6 +23,7 @@ use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use onebridges::battery::{self, Battery};
 use onebridges::brightness::{self, AlsSample, Bright};
@@ -108,12 +110,175 @@ impl Sender {
 
 fn hci_state_message(state: HciState) -> Vec<u8> {
     let mut m = ObHciState { state: state as u32, ..Default::default() };
-    if state == HciState::On {
-        if let Some(a) = hci::bt_address(BT_ADDRESS_PATH) {
-            m.bd_addr = a;
-        }
+    if let Some(a) = hci::bt_address(BT_ADDRESS_PATH) {
+        m.bd_addr = a;
     }
     m.to_bytes()
+}
+
+/// Software filter accompanying our Apple Continuity `Filter_Duplicates = 0` bypass on WCN7851:
+/// iOS `bluetoothd` in VM mode (`chipset=6000`) lacks Broadcom's hardware `0xfce2` Apple Continuity
+/// filter, so WCN7851's hardware duplicate filter suppresses updated AirPods lid-open / close-RSSI
+/// Proximity Pairing (`0x004C` type `0x07`) adverts. We clear `Filter_Duplicates` at the controller
+/// so all Apple `0x004C` adverts arrive live, while software-deduplicating unchanged non-Apple BLE
+/// beacons for 1.5 s so idle CPU stays flat.
+struct BleContinuityFilter {
+    seen_non_apple: HashMap<[u8; 6], (u64, Instant)>,
+    last_prox_log: Option<Instant>,
+    last_scan_log: Option<Instant>,
+}
+
+impl BleContinuityFilter {
+    fn new() -> Self {
+        Self {
+            seen_non_apple: HashMap::new(),
+            last_prox_log: None,
+            last_scan_log: None,
+        }
+    }
+
+    fn ad_find_apple_continuity(ad: &[u8]) -> (bool, Option<(u8, u16, u8)>) {
+        let mut is_apple = false;
+        let mut prox: Option<(u8, u16, u8)> = None;
+        let mut i = 0usize;
+        while i < ad.len() {
+            let l = ad[i] as usize;
+            if l == 0 || i + 1 + l > ad.len() {
+                break;
+            }
+            let ad_type = ad[i + 1];
+            let body = &ad[i + 2..i + 1 + l];
+            if ad_type == 0xff && body.len() >= 3 && body[0] == 0x4c && body[1] == 0x00 {
+                is_apple = true;
+                // Walk Apple Continuity TLVs inside 0x004C manufacturer data
+                let mut j = 2usize;
+                while j + 2 <= body.len() {
+                    let ctype = body[j];
+                    let clen = body[j + 1] as usize;
+                    if j + 2 + clen > body.len() {
+                        break;
+                    }
+                    let cval = &body[j + 2..j + 2 + clen];
+                    if ctype == 0x07 && cval.len() >= 4 {
+                        // Proximity Pairing (AirPods / Beats): [prefix, model_hi, model_lo, status, ...]
+                        let model = u16::from_be_bytes([cval[1], cval[2]]);
+                        prox = Some((cval[0], model, cval[3]));
+                    }
+                    j += 2 + clen;
+                }
+            }
+            i += 1 + l;
+        }
+        (is_apple, prox)
+    }
+
+    /// Returns `true` if this HCI event packet should be forwarded to iOS.
+    fn filter_rx_event(&mut self, kind: u8, pkt: &[u8]) -> bool {
+        if kind != hci::H4_EVENT || pkt.len() < 4 || pkt[0] != 0x3e {
+            return true;
+        }
+        let sub = pkt[2];
+        let num = pkt[3] as usize;
+        if num != 1 {
+            return true;
+        }
+        let (addr, rssi, ad) = if sub == 0x0d {
+            // LE Extended Advertising Report: 24-byte fixed header per report
+            if pkt.len() < 4 + 24 {
+                return true;
+            }
+            let r = &pkt[4..];
+            let dlen = r[23] as usize;
+            if 24 + dlen > r.len() {
+                return true;
+            }
+            let mut a = [0u8; 6];
+            a.copy_from_slice(&r[3..9]);
+            (a, r[13] as i8, &r[24..24 + dlen])
+        } else if sub == 0x02 {
+            // Legacy LE Advertising Report
+            if pkt.len() < 4 + 10 {
+                return true;
+            }
+            let r = &pkt[4..];
+            let dlen = r[9] as usize;
+            if 10 + dlen + 1 > r.len() {
+                return true;
+            }
+            let mut a = [0u8; 6];
+            a.copy_from_slice(&r[2..8]);
+            (a, r[10 + dlen] as i8, &r[10..10 + dlen])
+        } else {
+            return true;
+        };
+
+        let (is_apple, prox) = Self::ad_find_apple_continuity(ad);
+        if let Some((prefix, model, status)) = prox {
+            let now = Instant::now();
+            if self.last_prox_log.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2)) {
+                self.last_prox_log = Some(now);
+                eprintln!(
+                    "[hw-bt] Apple Proximity Pairing (0x07): addr={:02x}:{:02x}:.. rssi={} dBm prefix={:#04x} model={:#06x} status={:#04x} ad_len={}",
+                    addr[5], addr[4], rssi, prefix, model, status, ad.len()
+                );
+            }
+            return true;
+        }
+        if is_apple {
+            return true;
+        }
+
+        // Software-deduplicate unchanged non-Apple beacons for 1.5 s to avoid waking bluetoothd
+        // when we clear Filter_Duplicates at WCN7851.
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in ad {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let now = Instant::now();
+        if self.seen_non_apple.len() > 256 {
+            self.seen_non_apple.retain(|_, (_, t)| now.duration_since(*t) < Duration::from_secs(5));
+        }
+        if let Some((prev_h, prev_t)) = self.seen_non_apple.get_mut(&addr) {
+            if *prev_h == h && now.duration_since(*prev_t) < Duration::from_millis(1500) {
+                return false;
+            }
+            *prev_h = h;
+            *prev_t = now;
+        } else {
+            self.seen_non_apple.insert(addr, (h, now));
+        }
+        true
+    }
+
+    fn rewrite_scan_enable(&mut self, payload: &[u8]) -> Option<Vec<u8>> {
+        if payload.len() < 5 {
+            return None;
+        }
+        let op = u16::from_le_bytes([payload[0], payload[1]]);
+        let is_ext = op == 0x2042 && payload[2] == 6;
+        let is_leg = op == 0x200c && payload[2] == 2;
+        if !is_ext && !is_leg {
+            return None;
+        }
+        let enable = payload[3];
+        let dup = payload[4];
+        let now = Instant::now();
+        if self.last_scan_log.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5)) {
+            self.last_scan_log = Some(now);
+            eprintln!(
+                "[hw-bt] LE Scan Enable op={:#06x} enable={enable} filter_dup={dup}{}",
+                op,
+                if enable == 1 && dup != 0 { " -> 0 (Apple Continuity bypass)" } else { "" }
+            );
+        }
+        if enable == 1 && dup != 0 {
+            let mut out = payload.to_vec();
+            out[4] = 0;
+            return Some(out);
+        }
+        None
+    }
 }
 
 fn battery_message(b: &battery::Sample) -> Vec<u8> {
@@ -249,6 +414,7 @@ struct Bridges {
     haptic: Option<Haptic>,
     bt_available: bool,
     hci: Mutex<Option<Arc<Hci>>>,
+    ble_filter: Arc<Mutex<BleContinuityFilter>>,
 }
 
 impl Bridges {
@@ -298,7 +464,15 @@ impl Bridges {
                         let hci = match existing {
                             None => {
                                 let tx_rx = Arc::clone(tx);
+                                let flt_rx = Arc::clone(&self.ble_filter);
                                 let rx: RxFn = Box::new(move |kind, packet: &[u8]| {
+                                    if kind == hci::H4_EVENT {
+                                        if let Ok(mut f) = flt_rx.lock() {
+                                            if !f.filter_rx_event(kind, packet) {
+                                                return;
+                                            }
+                                        }
+                                    }
                                     tx_rx.send_reliable(OB_CH_HCI, u16::from(kind), packet);
                                 });
                                 let tx_st = Arc::clone(tx);
@@ -350,9 +524,26 @@ impl Bridges {
                             hci.close();
                         }
                     }
+                    OB_HCI_STATE => {
+                        let cur = self
+                            .hci
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|h| h.state()))
+                            .unwrap_or(HciState::Off);
+                        let msg = hci_state_message(cur);
+                        eprintln!("[hw-bt] BD_ADDR state query answered (state={cur:?})");
+                        tx.send_reliable(OB_CH_HCI, OB_HCI_STATE, &msg);
+                    }
                     OB_HCI_COMMAND..=OB_HCI_ISO => {
                         if let Some(hci) = self.hci.lock().ok().and_then(|g| g.clone()) {
-                            let _ = hci.send(h.kind as u8, payload);
+                            let rewritten = if h.kind == OB_HCI_COMMAND {
+                                self.ble_filter.lock().ok().and_then(|mut f| f.rewrite_scan_enable(payload))
+                            } else {
+                                None
+                            };
+                            let pkt = rewritten.as_deref().unwrap_or(payload);
+                            let _ = hci.send(h.kind as u8, pkt);
                         }
                     }
                     _ => {}
@@ -793,6 +984,7 @@ fn main() {
         haptic,
         bt_available,
         hci: Mutex::new(None),
+        ble_filter: Arc::new(Mutex::new(BleContinuityFilter::new())),
     });
     let mask = bridges.channel_mask();
     eprintln!(
