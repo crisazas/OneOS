@@ -1367,23 +1367,6 @@ diff --git a/src/crosvm/sys/linux/device_helpers.rs b/src/crosvm/sys/linux/devic
 index a8e67df..ab84a5f 100644
 --- a/src/crosvm/sys/linux/device_helpers.rs
 +++ b/src/crosvm/sys/linux/device_helpers.rs
-@@ -596,13 +596,13 @@ pub fn create_virtio_snd_device(
-     use virtio::snd::parameters::StreamSourceBackend as Backend;
- 
-     let policy = match backend {
--        Backend::NULL | Backend::FILE => "snd_null_device",
-+        Backend::NULL
-+        | Backend::FILE
-+        | Backend::Sys(virtio::snd::sys::StreamSourceBackend::SOCKET) => "snd_null_device",
-         #[cfg(feature = "audio_aaudio")]
-         Backend::Sys(virtio::snd::sys::StreamSourceBackend::AAUDIO) => "snd_aaudio_device",
-         #[cfg(feature = "audio_cras")]
-         Backend::Sys(virtio::snd::sys::StreamSourceBackend::CRAS) => "snd_cras_device",
--        #[cfg(not(any(feature = "audio_cras", feature = "audio_aaudio")))]
--        _ => unreachable!(),
-     };
- 
-     let jail = if let Some(jail_config) = jail_config {
 @@ -1504,6 +1504,23 @@ pub fn create_virtio_media_device(
              )
          }

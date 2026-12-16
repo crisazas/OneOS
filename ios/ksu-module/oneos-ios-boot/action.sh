@@ -21,7 +21,7 @@ fi
 # Show current status
 echo "Auto-boot on KSU start : ${AUTO_BOOT_IOS} (0=manual, 1=auto)"
 echo "Return to One UI mode  : ${RETURN_MODE:-reboot} (reboot | soft-reboot | fast)"
-echo "Coalesced RAM tail     : ${COALESCE_MB:-320} MiB"
+echo "Coalesced RAM tail     : ${COALESCE_MB:-1024} MiB"
 Z_SZ="$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)"
 Z_BK="$(cat /sys/block/zram0/backing_dev 2>/dev/null || echo none)"
 echo "Host zram0 / RAM Plus  : $(awk -v b="${Z_SZ:-0}" 'BEGIN{printf "%d", b/1048576}') MiB (backing=${Z_BK})"
