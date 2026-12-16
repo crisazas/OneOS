@@ -16,7 +16,7 @@ index f7fad4d..4526f8a 100644
  ../../../../external/UniXNU-droidvm/ipados27/patches/xnu-12377/droidvm-amp.patch
  ../../../../external/UniXNU-droidvm/ipados27/patches/xnu-12377/droidvm-native4k-once.patch
  ../../../../external/UniXNU-droidvm/ipados27/patches/xnu-12377/droidvm-pressure-pageable.patch
-@@ -32,5 +36,14 @@
+@@ -32,5 +36,15 @@
  #
  # 3. OneiOS's own (this directory).
  oneios-stock-clang-ptrauth.patch
@@ -31,3 +31,4 @@ index f7fad4d..4526f8a 100644
 +oneos-gunyah-bootstrap-34p.patch
 +oneos-gunyah-malloc-reclaim.patch
 +oneos-gunyah-display-power-request.patch
++oneos-gunyah-rotation-pref.patch
