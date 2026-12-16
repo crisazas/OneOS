@@ -132,6 +132,9 @@ stage_fetch() {
     # Reset tracked files and copy/apply all Gunyah patches idempotently
     git -C "${WORK}" checkout -- .
     cp -f "${REPO}/ios/patches/oneios"/oneos-gunyah-*.patch "${WORK}/kernel/device/patches/xnu-12377/"
+    mkdir -p "${WORK}/kernel/patches/armcpu"
+    rm -f "${WORK}/kernel/patches/armcpu"/*.patch
+    cp -f "${REPO}/ios/patches/droid-vm-unixnu"/*.patch "${WORK}/kernel/patches/armcpu/" 2>/dev/null || true
     for p in "${REPO}/ios/patches/oneios"/0*.patch; do
         [ -f "${p}" ] || continue
         echo "    applying $(basename "${p}")"
@@ -186,8 +189,12 @@ stage_kernel() {
     ensure_oneios_tool
     (
         cd "${WORK}"
-        # Ensure all OneiOS + Gunyah + UniXNU-droidvm patches are applied idempotently on repeat builds
+        # Ensure all OneiOS + Gunyah + ArmCpu + UniXNU-droidvm patches are applied cleanly on repeat builds
+        git -C "${WORK}" checkout -- .
         cp -f "${REPO}/ios/patches/oneios"/oneos-gunyah-*.patch "${WORK}/kernel/device/patches/xnu-12377/"
+        mkdir -p "${WORK}/kernel/patches/armcpu"
+        rm -f "${WORK}/kernel/patches/armcpu"/*.patch
+        cp -f "${REPO}/ios/patches/droid-vm-unixnu"/*.patch "${WORK}/kernel/patches/armcpu/" 2>/dev/null || true
         for p in "${REPO}/ios/patches/oneios"/0*.patch; do
             [ -f "${p}" ] || continue
             if ! patch -d "${WORK}" -sfRp1 --dry-run < "${p}" >/dev/null 2>&1; then
@@ -196,7 +203,9 @@ stage_kernel() {
             fi
         done
         # Reset Droid-VM-UniXNU so OneiOS stage_sources patches apply cleanly on repeat builds
-        [ -d "${WORK}/external/Droid-VM-UniXNU/.git" ] && git -C "${WORK}/external/Droid-VM-UniXNU" checkout -- .
+        if [ -d "${WORK}/external/Droid-VM-UniXNU/.git" ]; then
+            git -C "${WORK}/external/Droid-VM-UniXNU" checkout -- .
+        fi
         if [ -d "${WORK}/external/UniXNU-droidvm/.git" ]; then
             for p in "${REPO}/ios/patches/unixnu-droidvm"/*.patch; do
                 [ -f "${p}" ] || continue

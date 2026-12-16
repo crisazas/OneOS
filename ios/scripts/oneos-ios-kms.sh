@@ -28,6 +28,8 @@ PLANES="${KMS_PLANES:-single}"          # single (1080x2340 panel) | split (QHD+
 GUEST_WIDTH="${GUEST_WIDTH:-1179}"      # 1179x2556 @3x (393x852 pt, subtype 2556) hardware-scaled zero-copy onto 1080x2340 SDE panel
 GUEST_HEIGHT="${GUEST_HEIGHT:-2556}"
 ENABLE_AUDIO="${ENABLE_AUDIO:-1}"       # direct HAL-free libagm.so speaker/mic bridge (zero audioserver/audio-hal-aidl)
+ENABLE_MEDIA="${ENABLE_MEDIA:-1}"       # direct HAL-free /dev/video32+/dev/video33 msm_vidc hardware video decode+encode (zero mediacodec HALs)
+MEDIA_POOL_MB="${MEDIA_POOL_MB:-96}"    # pre-shared media_host pool (MiB, carved from --mem; 96 MiB handles 4K or 3x 1080p)
 ENABLE_CAMERA=0
 ENABLE_WIFI="${ENABLE_WIFI:-1}"         # direct wlan0 Wi-Fi bridge (AF_PACKET + nl80211 + wpa_supplicant -> virtio-mmio-net -> iOS en0)
 WIFI_IFACE="${WIFI_IFACE:-wlan0}"
@@ -58,6 +60,9 @@ Options:
   --guest-res WxH           Guest canvas resolution (default: 1179x2556 @3x, SDE hardware-scaled to 1080x2340)
   --audio                   Enable HAL-free virtio-mmio-snd via direct libagm.so (default; zero Android audio HALs)
   --no-audio                Disable virtio-mmio-snd audio bridge
+  --media                   Enable HAL-free virtio-mmio-media hardware video decode/encode via msm_vidc (default; zero Android media HALs)
+  --no-media                Disable virtio-mmio-media hardware video decode/encode
+  --media-pool-mb MiB       Pre-shared media_host pool in MiB (default: 96)
   --camera                  Keep vendor camera HAL running (default: stopped while iOS runs)
   --wifi                    Enable native iOS Wi-Fi (en0 via oneos-wifi-bridge + virtio-mmio-net; default)
   --no-wifi                 Disable native iOS Wi-Fi bridge
@@ -89,6 +94,9 @@ while [ $# -gt 0 ]; do
         --guest-res)  GUEST_WIDTH="${2%x*}"; GUEST_HEIGHT="${2#*x}"; shift 2 ;;
         --audio)      ENABLE_AUDIO=1; shift ;;
         --no-audio)   ENABLE_AUDIO=0; shift ;;
+        --media)      ENABLE_MEDIA=1; shift ;;
+        --no-media)   ENABLE_MEDIA=0; shift ;;
+        --media-pool-mb) MEDIA_POOL_MB="$2"; shift 2 ;;
         --camera)     ENABLE_CAMERA=1; shift ;;
         --wifi)       ENABLE_WIFI=1; shift ;;
         --no-wifi)    ENABLE_WIFI=0; shift ;;
@@ -192,15 +200,15 @@ if [ "${PUSH}" = "1" ]; then
     done
     echo "==> Staging zero-copy KMS stack (crosvm, udmabuf msm_prime, sentinel, wifi/hw bridges, boot disk)..."
     adb shell "mkdir -p ${STAGE}/mods ${STAGE}/logs"
-    adb push "${CROSVM}" "${STAGE}/crosvm" >/dev/null
-    adb push "${SENTINEL_BIN}" "${STAGE}/oneos-ios-drm" >/dev/null
+    adb push "${CROSVM}" "${STAGE}/crosvm.new" >/dev/null
+    adb push "${SENTINEL_BIN}" "${STAGE}/oneos-ios-drm.new" >/dev/null
     if [ -f "${WIFI_BRIDGE_BIN}" ]; then
-        adb push "${WIFI_BRIDGE_BIN}" "${STAGE}/oneos-wifi-bridge" >/dev/null
-        adb shell "chmod 755 ${STAGE}/oneos-wifi-bridge"
+        adb push "${WIFI_BRIDGE_BIN}" "${STAGE}/oneos-wifi-bridge.new" >/dev/null
+        adb shell "su -c 'chmod 755 ${STAGE}/oneos-wifi-bridge.new && mv -f ${STAGE}/oneos-wifi-bridge.new ${STAGE}/oneos-wifi-bridge'"
     fi
     if [ -f "${HW_BRIDGE_BIN}" ]; then
-        adb push "${HW_BRIDGE_BIN}" "${STAGE}/oneos-hw-bridge" >/dev/null
-        adb shell "chmod 755 ${STAGE}/oneos-hw-bridge"
+        adb push "${HW_BRIDGE_BIN}" "${STAGE}/oneos-hw-bridge.new" >/dev/null
+        adb shell "su -c 'chmod 755 ${STAGE}/oneos-hw-bridge.new && mv -f ${STAGE}/oneos-hw-bridge.new ${STAGE}/oneos-hw-bridge'"
     fi
     if [ -f "${HW_BUTTONS_CFG}" ]; then
         adb push "${HW_BUTTONS_CFG}" "${STAGE}/buttons-input.json" >/dev/null
@@ -209,9 +217,9 @@ if [ "${PUSH}" = "1" ]; then
         adb push "${HW_MOTION_CFG}" "${STAGE}/motion-input.json" >/dev/null
     fi
     adb push "${MODS_DIR}/udmabuf-gki-6.6.ko" "${STAGE}/mods/udmabuf-gki-6.6.ko" >/dev/null
-    adb push "${BOOT_DISK}" "${STAGE}/droidvm-disk.img" >/dev/null
-    [ -f "${EDK2}" ] && adb push "${EDK2}" "${STAGE}/edk2-gunyah.fd" >/dev/null
-    adb shell "chmod 755 ${STAGE}/crosvm ${STAGE}/oneos-ios-drm"
+    adb push "${BOOT_DISK}" "${STAGE}/droidvm-disk.img.new" >/dev/null
+    [ -f "${EDK2}" ] && adb push "${EDK2}" "${STAGE}/edk2-gunyah.fd.new" >/dev/null
+    adb shell "su -c 'chmod 755 ${STAGE}/crosvm.new ${STAGE}/oneos-ios-drm.new && mv -f ${STAGE}/crosvm.new ${STAGE}/crosvm && mv -f ${STAGE}/oneos-ios-drm.new ${STAGE}/oneos-ios-drm && mv -f ${STAGE}/droidvm-disk.img.new ${STAGE}/droidvm-disk.img && { [ ! -f ${STAGE}/edk2-gunyah.fd.new ] || mv -f ${STAGE}/edk2-gunyah.fd.new ${STAGE}/edk2-gunyah.fd; }'"
 fi
 
 SESSION_SCRIPT="$(mktemp)"
@@ -261,6 +269,8 @@ PLANES="${PLANES}"
 GUEST_WIDTH="${GUEST_WIDTH}"
 GUEST_HEIGHT="${GUEST_HEIGHT}"
 ENABLE_AUDIO="${ENABLE_AUDIO}"
+ENABLE_MEDIA="${ENABLE_MEDIA}"
+MEDIA_POOL_MB="${MEDIA_POOL_MB}"
 ENABLE_CAMERA="${ENABLE_CAMERA}"
 ENABLE_WIFI="${ENABLE_WIFI}"
 WIFI_IFACE="${WIFI_IFACE}"
@@ -1186,6 +1196,18 @@ if [ -x "\${STAGE}/oneos-hw-bridge" ]; then
         echo "    WARNING: Hardware bridge did not become ready (see \${STAGE}/logs/hw-bridge.log); continuing without it"
     fi
 fi
+EXTRA_MEDIA=""
+PRE_ALLOC_ARG="drm-host-mb=8"
+if [ "\${ENABLE_MEDIA:-1}" = "1" ]; then
+    MEDIA_DEVS=""
+    [ -c /dev/video32 ] && MEDIA_DEVS="\${MEDIA_DEVS} --virtio-media kind=decoder,backend=msm-vidc"
+    [ -c /dev/video33 ] && MEDIA_DEVS="\${MEDIA_DEVS} --virtio-media kind=encoder,backend=msm-vidc"
+    if [ -n "\${MEDIA_DEVS}" ]; then
+        PRE_ALLOC_ARG="\${PRE_ALLOC_ARG},media-host-mb=\${MEDIA_POOL_MB}"
+        EXTRA_MEDIA="--virtio-mmio-media\${MEDIA_DEVS}"
+        echo "==> Direct HAL-free hardware video codec enabled (msm_vidc /dev/video32+/dev/video33, media-host-mb=\${MEDIA_POOL_MB} MiB)"
+    fi
+fi
 EXTRA_AFF=""
 [ -n "\${CPU_AFFINITY}" ] && [ "\${CPU_AFFINITY}" != "none" ] && EXTRA_AFF="--cpu-affinity \${CPU_AFFINITY}"
 
@@ -1230,11 +1252,12 @@ DRM2KGSL_PWR_CONSTRAINT_MIN_RATE="\${DRM2KGSL_PWR_MIN_RATE}" \
     --simplefb width="\${GUEST_WIDTH}",height="\${GUEST_HEIGHT}" \
     --virtio-mmio-gpu \
     --gpu backend=virglrenderer,context-types=drm,udmabuf=true,displays=[[mode=windowed[\${GUEST_WIDTH},\${GUEST_HEIGHT}],refresh-rate=120]] \
-    --pre-alloc drm-host-mb=8 \
+    --pre-alloc "\${PRE_ALLOC_ARG}" \
     --kms-display card=/dev/dri/card0,screen=gpu-0,takeover=external,planes="\${PLANES}" \
     --virtio-mmio-input \${EXTRA_INPUT} \
     \${EXTRA_NET} \
     \${EXTRA_AUDIO} \
+    \${EXTRA_MEDIA} \
     \${EXTRA_BRIDGE} \
     --dump-device-tree-blob "\${STAGE}/logs/guest-fdt.dtb" \
     --serial type=file,path="\${STAGE}/logs/console.log",hardware=serial,num=1,console=true \
