@@ -25,11 +25,15 @@ use std::sync::{Arc, Mutex};
 
 use onebridges::battery::{self, Battery};
 use onebridges::brightness::{self, AlsSample, Bright};
+use onebridges::bt::hci::{self, Hci, HciState, RxFn, StateFn};
+use onebridges::bt::hci_hidl;
 use onebridges::haptics::Haptic;
 use onebridges::hw::Backend;
 use onebridges::proto::*;
 use onebridges::sensors::{self, Kind as SensorKind};
 use onebridges::thermal::{self, Thermal};
+
+const BT_ADDRESS_PATH: &str = "/mnt/vendor/efs/bluetooth/bt_addr";
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -53,6 +57,14 @@ impl Sender {
     }
 
     fn send(&self, channel: u16, kind: u16, payload: &[u8]) {
+        self.send_inner(channel, kind, payload, false);
+    }
+
+    fn send_reliable(&self, channel: u16, kind: u16, payload: &[u8]) {
+        self.send_inner(channel, kind, payload, true);
+    }
+
+    fn send_inner(&self, channel: u16, kind: u16, payload: &[u8], reliable: bool) {
         if payload.len() > OB_MAX_PAYLOAD as usize {
             return;
         }
@@ -65,7 +77,9 @@ impl Sender {
             Ok(g) => *g,
             Err(_) => None,
         };
-        if let Some(fd) = fd {
+        let Some(fd) = fd else { return };
+        let max_tries = if reliable { 8 } else { 1 };
+        for attempt in 0..max_tries {
             let ret = unsafe {
                 libc::send(
                     fd,
@@ -74,14 +88,32 @@ impl Sender {
                     libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
                 )
             };
-            if ret < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() != io::ErrorKind::WouldBlock && err.kind() != io::ErrorKind::BrokenPipe {
-                    eprintln!("[hw-bridge] send ch={channel} kind={kind} failed: {err}");
-                }
+            if ret >= 0 {
+                return;
             }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock && reliable && attempt + 1 < max_tries {
+                let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+                let _ = unsafe { libc::poll(&mut pfd, 1, 25) };
+                continue;
+            }
+            if err.kind() != io::ErrorKind::WouldBlock && err.kind() != io::ErrorKind::BrokenPipe {
+                eprintln!("[hw-bridge] send ch={channel} kind={kind} failed: {err}");
+            }
+            return;
+        }
+        eprintln!("[hw-bridge] send_reliable ch={channel} kind={kind} dropped after EAGAIN retries");
+    }
+}
+
+fn hci_state_message(state: HciState) -> Vec<u8> {
+    let mut m = ObHciState { state: state as u32, ..Default::default() };
+    if state == HciState::On {
+        if let Some(a) = hci::bt_address(BT_ADDRESS_PATH) {
+            m.bd_addr = a;
         }
     }
+    m.to_bytes()
 }
 
 fn battery_message(b: &battery::Sample) -> Vec<u8> {
@@ -215,6 +247,8 @@ struct Bridges {
     battery: Option<Battery>,
     thermal: Option<Thermal>,
     haptic: Option<Haptic>,
+    bt_available: bool,
+    hci: Mutex<Option<Arc<Hci>>>,
 }
 
 impl Bridges {
@@ -222,6 +256,7 @@ impl Bridges {
         let bit = |on: bool, ch: u16| if on { 1u32 << ch } else { 0 };
         (1u32 << OB_CH_CONTROL)
             | bit(self.haptic.is_some(), OB_CH_HAPTIC)
+            | bit(self.bt_available, OB_CH_HCI)
             | bit(self.bright.is_some(), OB_CH_BRIGHTNESS)
             | bit(self.battery.is_some(), OB_CH_BATTERY)
             | bit(self.thermal.is_some(), OB_CH_THERMAL)
@@ -251,7 +286,77 @@ impl Bridges {
                     ObCtlHello { version: OB_PROTO_VERSION, channels }.to_bytes()
                 };
                 eprintln!("[hw-bridge] HELLO answered: channels={channels:#x}");
-                tx.send(OB_CH_CONTROL, OB_CTL_HELLO, &reply);
+                tx.send_reliable(OB_CH_CONTROL, OB_CTL_HELLO, &reply);
+            }
+            OB_CH_HCI => {
+                if !self.bt_available {
+                    return;
+                }
+                match h.kind {
+                    OB_HCI_OPEN => {
+                        let existing = self.hci.lock().ok().and_then(|g| g.clone());
+                        let hci = match existing {
+                            None => {
+                                let tx_rx = Arc::clone(tx);
+                                let rx: RxFn = Box::new(move |kind, packet: &[u8]| {
+                                    tx_rx.send_reliable(OB_CH_HCI, u16::from(kind), packet);
+                                });
+                                let tx_st = Arc::clone(tx);
+                                let state: StateFn = Box::new(move |s| {
+                                    eprintln!("[hw-bt] HCI state -> {:?}", s);
+                                    tx_st.send_reliable(
+                                        OB_CH_HCI,
+                                        OB_HCI_STATE,
+                                        &hci_state_message(s),
+                                    );
+                                });
+                                let made = hci_hidl::open_hidl(rx, state);
+                                if let Ok(mut g) = self.hci.lock() {
+                                    *g = made.clone();
+                                }
+                                made
+                            }
+                            Some(hci) => {
+                                if hci.state() == HciState::Failed {
+                                    hci.close();
+                                }
+                                Some(hci)
+                            }
+                        };
+                        match hci {
+                            Some(hci) if hci.open().is_ok() => {
+                                eprintln!("[hw-bt] HCI open requested (cur state={:?})", hci.state());
+                                if hci.state() == HciState::On {
+                                    tx.send_reliable(
+                                        OB_CH_HCI,
+                                        OB_HCI_STATE,
+                                        &hci_state_message(HciState::On),
+                                    );
+                                }
+                            }
+                            _ => {
+                                eprintln!("[hw-bt] HCI open failed");
+                                tx.send_reliable(
+                                    OB_CH_HCI,
+                                    OB_HCI_STATE,
+                                    &hci_state_message(HciState::Failed),
+                                );
+                            }
+                        }
+                    }
+                    OB_HCI_CLOSE => {
+                        if let Some(hci) = self.hci.lock().ok().and_then(|g| g.clone()) {
+                            eprintln!("[hw-bt] HCI close requested");
+                            hci.close();
+                        }
+                    }
+                    OB_HCI_COMMAND..=OB_HCI_ISO => {
+                        if let Some(hci) = self.hci.lock().ok().and_then(|g| g.clone()) {
+                            let _ = hci.send(h.kind as u8, payload);
+                        }
+                    }
+                    _ => {}
+                }
             }
             OB_CH_HAPTIC => {
                 let Some(haptic) = &self.haptic else { return };
@@ -463,6 +568,11 @@ impl Bridges {
         if let Some(t) = &self.thermal {
             t.on_report(None);
         }
+        if let Ok(mut g) = self.hci.lock() {
+            if let Some(hci) = g.take() {
+                hci.close();
+            }
+        }
     }
 
     fn shutdown(&self) {
@@ -663,6 +773,13 @@ fn main() {
 
     let haptic = Haptic::open_as(None, Backend::Samsung, None);
 
+    let bt_probe = hci_hidl::probe();
+    let bt_available = bt_probe > 0;
+    let bt_addr_str = hci::bt_address(BT_ADDRESS_PATH)
+        .map(|a| format!("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", a[0], a[1], a[2], a[3], a[4], a[5]))
+        .unwrap_or_else(|| "none".to_string());
+    eprintln!("[hw-bt] HAL probe={bt_probe} available={bt_available} bd_addr={bt_addr_str}");
+
     let dimmer = KmsDimmer::from_env();
 
     let bridges = Arc::new(Bridges {
@@ -674,15 +791,18 @@ fn main() {
         battery,
         thermal,
         haptic,
+        bt_available,
+        hci: Mutex::new(None),
     });
     let mask = bridges.channel_mask();
     eprintln!(
-        "[hw-bridge] initialized (HAL-free Samsung direct): channels={mask:#x} bright={} als={} battery={} thermal={} haptic={}",
+        "[hw-bridge] initialized (HAL-free Samsung direct): channels={mask:#x} bright={} als={} battery={} thermal={} haptic={} bt={}",
         bridges.bright.as_ref().is_some_and(|b| b.info().panel),
         bridges.bright.as_ref().is_some_and(|b| b.info().als),
         bridges.battery.is_some(),
         bridges.thermal.is_some(),
         bridges.haptic.is_some(),
+        bridges.bt_available,
     );
 
     let listener = match bind_seqpacket(&socket_path) {
@@ -693,6 +813,8 @@ fn main() {
             std::process::exit(1);
         }
     };
+
+    let tx = Arc::new(Sender::new());
 
     let btn_stop = Arc::new(AtomicBool::new(false));
     let btn_handle = if let Some(bpath) = buttons_socket {
@@ -725,7 +847,40 @@ fn main() {
             } else {
                 None
             };
-            match motion::MotionBridge::start(hub, mpath, light_cb) {
+            let pressure_cb = if hub.has(SensorKind::Pressure) && bridges.bright.is_some() {
+                let tx_baro = Arc::clone(&tx);
+                let logged = Arc::new(AtomicBool::new(false));
+                Some(Arc::new(move |pa: u32| {
+                    if !logged.swap(true, Ordering::Relaxed) {
+                        eprintln!(
+                            "[hw-motion] barometer active: first reading {:.2} hPa ({pa} Pa)",
+                            f64::from(pa) / 100.0
+                        );
+                    }
+                    let mut payload = [0u8; 16];
+                    payload[..4].copy_from_slice(&pa.to_le_bytes());
+                    tx_baro.send(OB_CH_BRIGHTNESS, OB_BRIGHT_PRESSURE, &payload);
+                }) as sensors::PressureFn)
+            } else {
+                None
+            };
+            let proximity_cb = if hub.has(SensorKind::Proximity) && bridges.bright.is_some() {
+                let tx_prox = Arc::clone(&tx);
+                let last_near = Arc::new(AtomicU32::new(u32::MAX));
+                Some(Arc::new(move |near: bool, raw: u32| {
+                    let nv = u32::from(near);
+                    if last_near.swap(nv, Ordering::Relaxed) != nv {
+                        eprintln!("[hw-motion] proximity -> near={near} raw={raw}");
+                    }
+                    let mut payload = [0u8; 16];
+                    payload[..4].copy_from_slice(&nv.to_le_bytes());
+                    payload[4..8].copy_from_slice(&raw.to_le_bytes());
+                    tx_prox.send(OB_CH_BRIGHTNESS, OB_BRIGHT_PROXIMITY, &payload);
+                }) as sensors::ProximityFn)
+            } else {
+                None
+            };
+            match motion::MotionBridge::start(hub, mpath, light_cb, pressure_cb, proximity_cb) {
                 Ok(mb) => Some(mb),
                 Err(e) => {
                     eprintln!("[hw-bridge] failed starting motion forwarder: {e}");
@@ -752,15 +907,15 @@ fn main() {
         let _ = fs::write(
             rf,
             format!(
-                "channels={mask:#x} motion={} audio={}\n",
+                "channels={mask:#x} motion={} audio={} bt={}\n",
                 if motion_bridge.is_some() { 1 } else { 0 },
-                if audio_bridge.is_some() { 1 } else { 0 }
+                if audio_bridge.is_some() { 1 } else { 0 },
+                if bridges.bt_available { 1 } else { 0 },
             ),
         );
     }
     eprintln!("[hw-bridge] listening on {}", socket_path.display());
 
-    let tx = Arc::new(Sender::new());
     let mut buf = [0u8; OB_MAX_MESSAGE as usize];
 
     while !STOP.load(Ordering::Relaxed) {
@@ -789,6 +944,23 @@ fn main() {
             continue;
         }
         let client = unsafe { OwnedFd::from_raw_fd(client_fd) };
+        let sockbuf: libc::c_int = 256 * 1024;
+        unsafe {
+            libc::setsockopt(
+                client.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                &sockbuf as *const _ as *const libc::c_void,
+                mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                client.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                &sockbuf as *const _ as *const libc::c_void,
+                mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
         eprintln!("[hw-bridge] crosvm connected (fd={})", client.as_raw_fd());
         tx.set(Some(client.as_raw_fd()));
 

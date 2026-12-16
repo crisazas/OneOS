@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 use onebridges::sensors::pb;
 use onebridges::sensors::qrtr::{self, Server};
 use onebridges::sensors::sns::{self, Sns, Suid};
-use onebridges::sensors::{self, Hub, Kind, LightFn, Listeners, Motion, MotionFn};
+use onebridges::sensors::{
+    self, Hub, Kind, LightFn, Listeners, Motion, MotionFn, PressureFn, ProximityFn,
+};
 
 const MSG_CAL_EVENT: u32 = 1022; // SNS_CAL_MSGID_SNS_CAL_EVENT
 
@@ -484,18 +486,23 @@ impl MotionBridge {
             motion: true,
             coalesce_motion: true,
             light: true,
-            pressure: false,
+            pressure: true,
+            // Disabled on SM8750 S25: subscribing to amsAG "TMD4914 Proximity" directly via raw
+            // QRTR MSG_ONCHANGE_CONFIG (without Samsung's sensors-hal display/calibration handshake)
+            // triggers remoteproc-adsp SSR ~1s later, killing all SSC streams (accel/gyro/mag/ALS/baro).
             proximity: false,
             ..sensors::Options::default()
         };
         match Hub::open(&opts) {
             Ok(hub) => {
                 eprintln!(
-                    "[hw-motion] Qualcomm SSC QRTR hub open: accel={} gyro={} mag={} front_light={} hz={}",
+                    "[hw-motion] Qualcomm SSC QRTR hub open: accel={} gyro={} mag={} front_light={} baro={} prox={} hz={}",
                     hub.has(Kind::Accel),
                     hub.has(Kind::Gyro),
                     hub.has(Kind::Mag),
                     hub.has(Kind::Light),
+                    hub.has(Kind::Pressure),
+                    hub.has(Kind::Proximity),
                     hub.hz(),
                 );
                 Some(Arc::new(hub))
@@ -511,6 +518,8 @@ impl MotionBridge {
         hub: Arc<Hub>,
         socket_path: PathBuf,
         light_cb: Option<LightFn>,
+        pressure_cb: Option<PressureFn>,
+        proximity_cb: Option<ProximityFn>,
     ) -> io::Result<Self> {
         let _ = fs::remove_file(&socket_path);
         let listener = UnixListener::bind(&socket_path)?;
@@ -667,8 +676,8 @@ impl MotionBridge {
         let ok = hub.start_with(Listeners {
             motion: motion_cb,
             light: light_cb,
-            pressure: None,
-            proximity: None,
+            pressure: pressure_cb,
+            proximity: proximity_cb,
         });
         if !ok {
             eprintln!("[hw-motion] warning: hub.start_with returned false");

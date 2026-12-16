@@ -41,6 +41,7 @@ TEMP_ZRAM_BYTES="${TEMP_ZRAM_BYTES:-10737418240}" # 10 GiB RAM-only zram0 (works
 PUSH=1
 DETACH=1
 STAGE_ONLY=0
+RESTART_IOS=0
 
 usage() {
     cat <<'EOF'
@@ -72,6 +73,7 @@ Options:
   --keep-zram               Do not touch zram0 during full-mode RAM harvest
   --no-push                 Skip pushing crosvm/udmabuf/sentinel/boot disk
   --stage-only              Push/generate on-device run-kms.sh without launching
+  --restart-ios             Fast in-place iOS VM restart (skips One UI reboot & RAM re-harvest; preserves root)
   --foreground              Keep attached to adb instead of detaching on-device
   -h, --help                Show this help
 EOF
@@ -106,6 +108,7 @@ while [ $# -gt 0 ]; do
         --keep-zram)  DISABLE_ZRAM=0; shift ;;
         --no-push)    PUSH=0; shift ;;
         --stage-only) STAGE_ONLY=1; shift ;;
+        --restart-ios) RESTART_IOS=1; shift ;;
         --foreground) DETACH=0; shift ;;
         -h|--help)    usage; exit 0 ;;
         *) echo "ERROR: unknown arg: $1" >&2; usage >&2; exit 2 ;;
@@ -282,6 +285,8 @@ TEMP_ZRAM_BYTES="${TEMP_ZRAM_BYTES}"
 KSU_BOOT_DIR="/data/adb/modules/oneos-ios-boot"
 LOCK_FILE="/data/local/tmp/crosvm-kms.lock"
 READY_FILE="\${STAGE}/kms-lock.ready"
+RESTART_ONCE="\${STAGE}/.restart-ios.once"
+echo "\$\$" > "\${STAGE}/run-kms.pid"
 FROZEN_PIDS=""
 SENTINEL_PID=""
 GUARD_PID=""
@@ -357,7 +362,28 @@ restore_oneui() {
         sleep 0.2
         kill -9 "\${GUARD_PID}" 2>/dev/null || true
     fi
-    rm -f "\${READY_FILE}" "\${STAGE}/crosvm.pid" "\${STAGE}/kms-guard.pid" "\${STAGE}/wifi-bridge.pid" "\${STAGE}/wifi.ready" "\${STAGE}/wifi.mac" "\${STAGE}/hw-bridge.pid" "\${STAGE}/hw-bridge.sock" "\${STAGE}/hw-bridge.ready" "\${STAGE}/buttons.sock" "\${STAGE}/motion.sock" "\${STAGE}/audio.sock"
+    rm -f "\${READY_FILE}" "\${STAGE}/crosvm.pid" "\${STAGE}/kms-guard.pid" "\${STAGE}/wifi-bridge.pid" "\${STAGE}/wifi.ready" "\${STAGE}/wifi.mac" "\${STAGE}/hw-bridge.pid" "\${STAGE}/hw-bridge.sock" "\${STAGE}/hw-bridge.ready" "\${STAGE}/buttons.sock" "\${STAGE}/motion.sock" "\${STAGE}/audio.sock" "\${STAGE}/run-kms.pid"
+
+    # Fast in-place iOS restart (--restart-ios): crosvm and bridges are cleanly stopped; wait
+    # until Gunyah releases VM ownership (active_vms=0 & refill worker idle), then exit WITHOUT
+    # rebooting or reviving One UI so the already-harvested hugepage pool & temp-root stay intact.
+    if [ -f "\${RESTART_ONCE}" ]; then
+        rm -f "\${RESTART_ONCE}" "\${LOCK_FILE}"
+        if [ -d /sys/module/gh_hugepage_reserve/parameters ]; then
+            w=0
+            while [ "\$w" -lt 40 ]; do
+                if grep -q '^active_vms=0\$' /sys/module/gh_hugepage_reserve/parameters/refill_stat 2>/dev/null && \
+                   grep -q '^state=idle\$' /sys/module/gh_hugepage_reserve/parameters/refill_stat 2>/dev/null; then
+                    break
+                fi
+                w=\$((w + 1)); sleep 0.25
+            done
+        fi
+        sync
+        echo "==> Fast iOS restart (.restart-ios.once): VM stopped cleanly; keeping One UI stopped & hugepage pool intact."
+        return 0
+    fi
+
     [ -w /sys/class/lcd/panel/vrr_lfd ] && echo "client=disp scope=normal fix=0" > /sys/class/lcd/panel/vrr_lfd 2>/dev/null || true
     echo "crosvm_kms" > /sys/power/wake_unlock 2>/dev/null || true
 
@@ -676,8 +702,13 @@ fi
 
 echo "==> Waking S25 display & acquiring wake_lock BEFORE stopping One UI..."
 echo "crosvm_kms" > /sys/power/wake_lock 2>/dev/null || true
-input keyevent KEYCODE_WAKEUP 2>/dev/null || true
-sleep 1
+if [ "\${ONEOS_FAST_RESTART:-0}" != "1" ] && [ "\$(getprop init.svc.zygote 2>/dev/null)" = "running" ]; then
+    input keyevent KEYCODE_WAKEUP 2>/dev/null || true
+    sleep 1
+else
+    BR_CUR="\$(cat /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || echo 0)"
+    [ "\${BR_CUR:-0}" -le 1 ] 2>/dev/null && [ -w /sys/class/backlight/panel0-backlight/brightness ] && echo 400 > /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || true
+fi
 BR="\$(cat /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || cat /sys/class/backlight/panel/brightness 2>/dev/null || echo 0)"
 echo "    panel brightness=\${BR}"
 
@@ -926,25 +957,31 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
     echo "\${GUARD_PID}" > "\${STAGE}/kms-guard.pid"
 
     # Snapshot original zram0 / RAM Plus state once, then swapoff + reset zram0 before hugepage harvest
-    # (frees UNMOVABLE zsmalloc slabs AND detaches any UFS backing_dev; works with RAM Plus ON or OFF)
+    # (frees UNMOVABLE zsmalloc slabs AND detaches any UFS backing_dev; works with RAM Plus ON or OFF).
+    # In fast-restart mode, if clean RAM-only temp zram0 is already active, keep it as-is.
     if [ "\${DISABLE_ZRAM}" = "1" ] && [ -b "\${ZRAM_DEV}" ]; then
         CUR_ZRAM_SIZE="\$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)"
-        if [ ! -f "\${STAGE}/zram.state" ] && [ "\${CUR_ZRAM_SIZE}" != "\${TEMP_ZRAM_BYTES}" ]; then
-            ORIG_ZRAM_ACTIVE=0
-            grep -q "^/dev/block/zram0" /proc/swaps 2>/dev/null && ORIG_ZRAM_ACTIVE=1
-            ORIG_ZRAM_SIZE="\${CUR_ZRAM_SIZE}"
-            ORIG_ZRAM_BACKING="\$(cat /sys/block/zram0/backing_dev 2>/dev/null || echo none)"
-            ORIG_ZRAM_ALGO="\$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' /sys/block/zram0/comp_algorithm 2>/dev/null || true)"
-            cat > "\${STAGE}/zram.state" <<ZSTATE
+        if [ "\${ONEOS_FAST_RESTART:-0}" = "1" ] && [ "\${CUR_ZRAM_SIZE}" = "\${TEMP_ZRAM_BYTES}" ] && grep -q "^/dev/block/zram0" /proc/swaps 2>/dev/null; then
+            ZRAM_TEMP_ACTIVE=1
+            echo "    Fast restart: reusing active clean RAM-only temp zram0"
+        else
+            if [ ! -f "\${STAGE}/zram.state" ] && [ "\${CUR_ZRAM_SIZE}" != "\${TEMP_ZRAM_BYTES}" ]; then
+                ORIG_ZRAM_ACTIVE=0
+                grep -q "^/dev/block/zram0" /proc/swaps 2>/dev/null && ORIG_ZRAM_ACTIVE=1
+                ORIG_ZRAM_SIZE="\${CUR_ZRAM_SIZE}"
+                ORIG_ZRAM_BACKING="\$(cat /sys/block/zram0/backing_dev 2>/dev/null || echo none)"
+                ORIG_ZRAM_ALGO="\$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' /sys/block/zram0/comp_algorithm 2>/dev/null || true)"
+                cat > "\${STAGE}/zram.state" <<ZSTATE
 ORIG_ZRAM_ACTIVE=\${ORIG_ZRAM_ACTIVE}
 ORIG_ZRAM_SIZE=\${ORIG_ZRAM_SIZE}
 ORIG_ZRAM_BACKING=\${ORIG_ZRAM_BACKING}
 ORIG_ZRAM_ALGO=\${ORIG_ZRAM_ALGO}
 ZSTATE
+            fi
+            swapoff "\${ZRAM_DEV}" 2>/dev/null || true
+            echo 1 > /sys/block/zram0/reset 2>/dev/null || true
+            echo "    Disabled & reset \${ZRAM_DEV} temporarily (freed UNMOVABLE zsmalloc slabs before hugepage harvest)"
         fi
-        swapoff "\${ZRAM_DEV}" 2>/dev/null || true
-        echo 1 > /sys/block/zram0/reset 2>/dev/null || true
-        echo "    Disabled & reset \${ZRAM_DEV} temporarily (freed UNMOVABLE zsmalloc slabs before hugepage harvest)"
     fi
 
     # Flush page/slab caches & compact RAM aggressively now that Android and zram slabs are gone
@@ -996,6 +1033,11 @@ HPROP
     GH_BOOT=0 sh "\${HP_DIR}/load.sh" || true
 fi
 if [ -d "\${HP_PARAM}" ] && [ "\${SWITCH_MODE}" = "full" ]; then
+    CUR_AVAIL="\$(cat "\${HP_PARAM}/pool_avail" 2>/dev/null || echo 0)"
+    if [ "\${ONEOS_FAST_RESTART:-0}" = "1" ] && [ "\${CUR_AVAIL}" -ge 2560 ] 2>/dev/null; then
+        echo "==> Fast restart: reusing existing hugepage pool (avail=\${CUR_AVAIL} x 2 MiB = \$((CUR_AVAIL * 2)) MiB; skipping 45s harvest)"
+        echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true
+    else
     # Wait/cancel any background boot_acquire first so pool_want update always takes effect
     echo 0 > "\${HP_PARAM}/acquire" 2>/dev/null || true
     w=0
@@ -1073,6 +1115,7 @@ if [ -d "\${HP_PARAM}" ] && [ "\${SWITCH_MODE}" = "full" ]; then
         done
     done
     echo "    refill_stat: \$(cat "\${HP_PARAM}/refill_stat" 2>/dev/null | tr '\n' ' ')"
+    fi
 fi
 
 # Fallback: ensure clean 10 GiB RAM-only zram0 is active before crosvm Phase 2 if Stage 2 didn't run
@@ -1302,8 +1345,65 @@ if [ "${STAGE_ONLY}" = "1" ]; then
     echo "==> Staged ${STAGE}/run-kms.sh (--stage-only; not launching)."
     exit 0
 fi
+FAST_RESTART_ENV=""
+if [ "${RESTART_IOS}" = "1" ]; then
+    if adb shell "su -c '[ -S ${STAGE}/crosvm.sock ]'" >/dev/null 2>&1; then
+        if ! adb shell "su -c '[ -f ${STAGE}/run-kms.pid ]'" >/dev/null 2>&1; then
+            echo "WARNING: active iOS session was started before fast-restart support; stopping VM will reboot once to One UI." >&2
+            adb shell "su -c 'timeout 5 ${STAGE}/crosvm stop ${STAGE}/crosvm.sock >/dev/null 2>&1 || true'"
+            exit 0
+        fi
+        echo "==> Fast in-place iOS restart: stopping running crosvm cleanly (keeping One UI stopped & hugepage pool intact)..."
+        adb shell "su -c '
+            touch ${STAGE}/.restart-ios.once
+            timeout 5 ${STAGE}/crosvm stop ${STAGE}/crosvm.sock >/dev/null 2>&1 || true
+            w=0; term_sent=0
+            while [ \"\$w\" -lt 80 ]; do
+                c_alive=0; r_alive=0; vms=0
+                cp=\"\"
+                if [ -f ${STAGE}/crosvm.pid ]; then
+                    cp=\$(cat ${STAGE}/crosvm.pid 2>/dev/null || true)
+                    [ -n \"\$cp\" ] && kill -0 \"\$cp\" 2>/dev/null && c_alive=1
+                fi
+                if [ -f ${STAGE}/run-kms.pid ]; then
+                    rp=\$(cat ${STAGE}/run-kms.pid 2>/dev/null || true)
+                    [ -n \"\$rp\" ] && kill -0 \"\$rp\" 2>/dev/null && r_alive=1
+                fi
+                if [ -r /sys/module/gh_hugepage_reserve/parameters/refill_stat ]; then
+                    grep -q \"^active_vms=0\$\" /sys/module/gh_hugepage_reserve/parameters/refill_stat 2>/dev/null || vms=1
+                fi
+                if [ \"\$c_alive\" = \"0\" ] && [ \"\$r_alive\" = \"0\" ] && [ \"\$vms\" = \"0\" ]; then
+                    break
+                fi
+                # If crosvm already tore down all vCPUs + KMS + virglrenderer (drm_renderer_fini)
+                # and is only stuck in post-GPU device drop futex, SIGTERM releases /dev/gunyah cleanly.
+                if [ \"\$w\" -ge 20 ] && [ \"\$term_sent\" = \"0\" ] && [ \"\$c_alive\" = \"1\" ] && [ -n \"\$cp\" ]; then
+                    if grep -q \"drm_renderer_fini\" ${STAGE}/logs/crosvm.log 2>/dev/null; then
+                        kill -TERM \"\$cp\" 2>/dev/null || true
+                        term_sent=1
+                    fi
+                fi
+                w=\$((w + 1)); sleep 0.25
+            done
+            rm -f ${STAGE}/.restart-ios.once
+            if [ \"\$c_alive\" = \"1\" ] || [ \"\$vms\" = \"1\" ]; then
+                echo \"ERROR: previous Gunyah VM did not exit cleanly (crosvm=\$c_alive active_vms=\$vms); aborting fast restart\" >&2
+                exit 1
+            fi
+        '"
+        FAST_RESTART_ENV="ONEOS_FAST_RESTART=1 "
+        echo "    Previous iOS VM exited cleanly (active_vms=0); relaunching in-place..."
+    else
+        if adb shell "su -c '[ \"\$(getprop init.svc.zygote 2>/dev/null)\" = \"stopped\" ] && [ \"\$(cat /sys/module/gh_hugepage_reserve/parameters/pool_avail 2>/dev/null || echo 0)\" -ge 2560 ]'" >/dev/null 2>&1; then
+            FAST_RESTART_ENV="ONEOS_FAST_RESTART=1 "
+            echo "==> --restart-ios: One UI already stopped with warm hugepage pool; launching fast in-place."
+        else
+            echo "==> --restart-ios: no active crosvm socket found; performing normal launch."
+        fi
+    fi
+fi
 if [ "${DETACH}" = "1" ]; then
-    adb shell "su -c 'nohup setsid sh ${STAGE}/run-kms.sh >${STAGE}/logs/kms-session.log 2>&1 </dev/null &' </dev/null >/dev/null 2>&1" </dev/null >/dev/null 2>&1
+    adb shell "su -c ': >${STAGE}/logs/kms-session.log && nohup setsid env ${FAST_RESTART_ENV}sh ${STAGE}/run-kms.sh >${STAGE}/logs/kms-session.log 2>&1 </dev/null &' </dev/null >/dev/null 2>&1" </dev/null >/dev/null 2>&1
     echo "==> Detached KMS session started on S25; waiting for RAM harvest & crosvm launch..."
     for _ in $(seq 1 40); do
         if adb shell "su -c 'grep -q \"Launching zero-copy KMS crosvm\" ${STAGE}/logs/kms-session.log 2>/dev/null'"; then
@@ -1313,5 +1413,5 @@ if [ "${DETACH}" = "1" ]; then
     done
     adb shell "su -c 'cat ${STAGE}/logs/kms-session.log'"
 else
-    adb shell "su -c 'chmod 755 ${STAGE}/run-kms.sh && sh ${STAGE}/run-kms.sh'"
+    adb shell "su -c 'chmod 755 ${STAGE}/run-kms.sh && ${FAST_RESTART_ENV}sh ${STAGE}/run-kms.sh'"
 fi
