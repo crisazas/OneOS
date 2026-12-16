@@ -34,20 +34,23 @@ for f in "${KC}" "${VROOT}" "${UNIXNU_EFI}" "${DARWIN_EFI}" "${ADT}" "${TC}" "${
     [ -f "$f" ] || { echo "ERROR: missing $f" >&2; exit 1; }
 done
 
-rm -f "${DISK}"
-truncate -s 320M "${DISK}"
-mkfs.vfat -F 32 -n UNIXNU "${DISK}" >/dev/null
-mmd -i "${DISK}" ::/EFI ::/EFI/BOOT ::/EFI/UniXNU ::/EFI/UniXNU/Payloads
-mcopy -i "${DISK}" "${UNIXNU_EFI}" ::/EFI/BOOT/BOOTAA64.EFI
-mcopy -i "${DISK}" "${TOML}" ::/EFI/UniXNU/unixnu.toml
-mcopy -i "${DISK}" "${DARWIN_EFI}" ::/EFI/UniXNU/Payloads/DarwinBoot.efi
-mcopy -i "${DISK}" "${KC}" ::/EFI/UniXNU/Payloads/kernel.kc
-mcopy -i "${DISK}" "${ADT}" ::/EFI/UniXNU/Payloads/kernel.kc.adt
-mcopy -i "${DISK}" "${TC}" ::/EFI/UniXNU/Payloads/kernel.kc.trustcache
-mcopy -i "${DISK}" "${VROOT}" ::/EFI/UniXNU/Payloads/kernel.kc.vroot
+DISK_TMP="${DISK}.tmp"
+trap 'rm -f "${DISK_TMP}"' EXIT
+rm -f "${DISK_TMP}"
+truncate -s 320M "${DISK_TMP}"
+mkfs.vfat -F 32 -n UNIXNU "${DISK_TMP}" >/dev/null
+mmd -i "${DISK_TMP}" ::/EFI ::/EFI/BOOT ::/EFI/UniXNU ::/EFI/UniXNU/Payloads
+mcopy -i "${DISK_TMP}" "${UNIXNU_EFI}" ::/EFI/BOOT/BOOTAA64.EFI
+mcopy -i "${DISK_TMP}" "${TOML}" ::/EFI/UniXNU/unixnu.toml
+mcopy -i "${DISK_TMP}" "${DARWIN_EFI}" ::/EFI/UniXNU/Payloads/DarwinBoot.efi
+mcopy -i "${DISK_TMP}" "${KC}" ::/EFI/UniXNU/Payloads/kernel.kc
+mcopy -i "${DISK_TMP}" "${ADT}" ::/EFI/UniXNU/Payloads/kernel.kc.adt
+mcopy -i "${DISK_TMP}" "${TC}" ::/EFI/UniXNU/Payloads/kernel.kc.trustcache
+mcopy -i "${DISK_TMP}" "${VROOT}" ::/EFI/UniXNU/Payloads/kernel.kc.vroot
 GPUADDON="${EFI_DIR}/kernel.kc.gpuaddon"
 if [ -f "${GPUADDON}" ]; then
-    mcopy -i "${DISK}" "${GPUADDON}" ::/EFI/UniXNU/Payloads/kernel.kc.gpuaddon
+    mcopy -i "${DISK_TMP}" "${GPUADDON}" ::/EFI/UniXNU/Payloads/kernel.kc.gpuaddon
 fi
+mv -f "${DISK_TMP}" "${DISK}"
 mdir -i "${DISK}" ::/EFI/UniXNU/Payloads
 ls -lh "${DISK}"

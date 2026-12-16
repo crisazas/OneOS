@@ -186,6 +186,15 @@ stage_kernel() {
     ensure_oneios_tool
     (
         cd "${WORK}"
+        # Ensure all OneiOS + Gunyah + UniXNU-droidvm patches are applied idempotently on repeat builds
+        cp -f "${REPO}/ios/patches/oneios"/oneos-gunyah-*.patch "${WORK}/kernel/device/patches/xnu-12377/"
+        for p in "${REPO}/ios/patches/oneios"/0*.patch; do
+            [ -f "${p}" ] || continue
+            if ! patch -d "${WORK}" -sfRp1 --dry-run < "${p}" >/dev/null 2>&1; then
+                echo "    applying $(basename "${p}")"
+                patch -d "${WORK}" -tNp1 < "${p}"
+            fi
+        done
         # Reset Droid-VM-UniXNU so OneiOS stage_sources patches apply cleanly on repeat builds
         [ -d "${WORK}/external/Droid-VM-UniXNU/.git" ] && git -C "${WORK}/external/Droid-VM-UniXNU" checkout -- .
         if [ -d "${WORK}/external/UniXNU-droidvm/.git" ]; then
@@ -219,6 +228,7 @@ stage_prelink() {
         KERNEL="${xnu_macho}" \
         OUT="${WORK}/out/kernel-native-vm/${BUILD_ID}" \
         bash kernel/prelink/build.sh
+        chmod 644 "${WORK}/out/kernel-native-vm/${BUILD_ID}/kernel.kc"
     )
 }
 
