@@ -207,12 +207,11 @@ stage_kernel() {
             git -C "${WORK}/external/Droid-VM-UniXNU" checkout -- .
         fi
         if [ -d "${WORK}/external/UniXNU-droidvm/.git" ]; then
+            git -C "${WORK}/external/UniXNU-droidvm" checkout -- .
             for p in "${REPO}/ios/patches/unixnu-droidvm"/*.patch; do
                 [ -f "${p}" ] || continue
-                if ! patch -d "${WORK}/external/UniXNU-droidvm" -sfRp1 --dry-run < "${p}" >/dev/null 2>&1; then
-                    echo "    applying unixnu-droidvm/$(basename "${p}")"
-                    patch -d "${WORK}/external/UniXNU-droidvm" -tNp1 < "${p}"
-                fi
+                echo "    applying unixnu-droidvm/$(basename "${p}")"
+                patch -d "${WORK}/external/UniXNU-droidvm" -tNp1 < "${p}"
             done
         fi
         # Prepare toolchain first so /usr/bin shims exist inside the container

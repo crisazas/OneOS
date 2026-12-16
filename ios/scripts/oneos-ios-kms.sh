@@ -1169,7 +1169,9 @@ if [ -x "\${STAGE}/oneos-hw-bridge" ]; then
     [ -f "\${STAGE}/buttons-input.json" ] && HW_EXTRA_ARGS="\${HW_EXTRA_ARGS} --buttons-socket \${STAGE}/buttons.sock"
     [ -f "\${STAGE}/motion-input.json" ] && HW_EXTRA_ARGS="\${HW_EXTRA_ARGS} --motion-socket \${STAGE}/motion.sock"
     [ "\${ENABLE_AUDIO}" = "1" ] && HW_EXTRA_ARGS="\${HW_EXTRA_ARGS} --audio-socket \${STAGE}/audio.sock"
-    LD_LIBRARY_PATH="/system/lib64:/vendor/lib64" "\${STAGE}/oneos-hw-bridge" \
+    LD_LIBRARY_PATH="/system/lib64:/vendor/lib64" \
+    ONEOS_KMS_DIM_SOCK="\${STAGE}/kms-dim.sock" \
+    "\${STAGE}/oneos-hw-bridge" \
         --socket "\${STAGE}/hw-bridge.sock" \
         \${HW_EXTRA_ARGS} \
         --ready-file "\${STAGE}/hw-bridge.ready" \
@@ -1230,6 +1232,7 @@ NCTX_PWR_HOLD_MS="\${NCTX_PWR_HOLD_MS}" \
 DRM2KGSL_PWR_HOLD_MS="\${NCTX_PWR_HOLD_MS}" \
 DRM2KGSL_VCPU_UCLAMP_MIN="\${DRM2KGSL_UCLAMP_MIN}" \
 DRM2KGSL_PWR_CONSTRAINT_MIN_RATE="\${DRM2KGSL_PWR_MIN_RATE}" \
+ONEOS_KMS_DIM_SOCK="\${STAGE}/kms-dim.sock" \
 "\${STAGE}/crosvm" run \
     --hypervisor gunyah \
     --disable-sandbox \

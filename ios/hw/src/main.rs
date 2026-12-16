@@ -18,8 +18,9 @@ use std::fs;
 use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use onebridges::battery::{self, Battery};
@@ -120,13 +121,80 @@ fn thermal_message(t: &thermal::State) -> Vec<u8> {
     .to_bytes()
 }
 
-fn send_bright_state(tx: &Sender, b: &Bright) {
+/// Hardware digital dimming bridge to `crosvm` Qualcomm SDE KMS (`ONEOS_KMS_DIM_SOCK`).
+/// Below Samsung S25's 1CD (1.0 nit) OLED backlight floor, smoothly modulates SDE plane `alpha`
+/// (`0..=65535`) with `blend_op = coverage` over the black CRTC background, matching Apple's DCP
+/// digital dimming so iOS lock-off and wake-on fades dissolve smoothly all the way to 0.000 nits.
+struct KmsDimmer {
+    sock: UnixDatagram,
+    path: PathBuf,
+    last_alpha: AtomicU32,
+}
+
+impl KmsDimmer {
+    fn from_env() -> Option<Arc<Self>> {
+        let path = PathBuf::from(std::env::var_os("ONEOS_KMS_DIM_SOCK")?);
+        if path.as_os_str().is_empty() {
+            return None;
+        }
+        let sock = UnixDatagram::unbound().ok()?;
+        let _ = sock.set_nonblocking(true);
+        eprintln!(
+            "[hw-bridge] Qualcomm SDE hardware digital dimming enabled -> {}",
+            path.display()
+        );
+        Some(Arc::new(Self {
+            sock,
+            path,
+            last_alpha: AtomicU32::new(65535),
+        }))
+    }
+
+    fn current_alpha(&self) -> u32 {
+        self.last_alpha.load(Ordering::Acquire)
+    }
+
+    fn send_alpha(&self, alpha: u32) {
+        let a = alpha.min(65535);
+        if self.last_alpha.swap(a, Ordering::AcqRel) != a {
+            let _ = self.sock.send_to(&a.to_le_bytes(), &self.path);
+        }
+    }
+
+    fn alpha_for_level(level: u32, linear: bool, max_nits: u32) -> u32 {
+        let lin = if linear {
+            level.min(65535)
+        } else {
+            let l = u64::from(level.min(65535));
+            ((l * l + 32767) / 65535) as u32
+        };
+        if lin == 0 {
+            return 0;
+        }
+        // Samsung SM-S931B SDE_0 panel bottoms out at 1CD (1.0 nit ≈ 65535 / max_nits).
+        let floor_lin = (65535u32 / max_nits.max(1)).max(115);
+        if lin >= floor_lin {
+            return 65535;
+        }
+        let frac = f64::from(lin) / f64::from(floor_lin);
+        // Convert linear light fraction into sRGB-encoded plane alpha (L ∝ V^2.2).
+        let srgb = frac.powf(1.0 / 2.2);
+        (srgb * 65535.0).round().clamp(1.0, 65535.0) as u32
+    }
+}
+
+fn send_bright_state(tx: &Sender, b: &Bright, has_dimmer: bool) {
     let info = b.info();
-    let min_millinits = if info.ceiling != 0 {
+    let mut min_millinits = if info.ceiling != 0 {
         u64::from(info.max_nits) * 1000 * u64::from(info.floor) / u64::from(info.ceiling)
     } else {
         0
     };
+    if has_dimmer && min_millinits < 200 {
+        // 0.2 nit (~48% sRGB over 1CD): keeps Control Center slider 0% readable while giving
+        // CoreBrightness smooth sub-1-nit steps into SDE hardware digital dimming.
+        min_millinits = 200;
+    }
     let flags = if info.panel { OB_BRIGHT_HAS_PANEL } else { 0 }
         | if info.als { OB_BRIGHT_HAS_ALS } else { 0 };
     let state = ObBrightState {
@@ -140,6 +208,7 @@ fn send_bright_state(tx: &Sender, b: &Bright) {
 
 struct Bridges {
     bright: Option<Bright>,
+    dimmer: Option<Arc<KmsDimmer>>,
     bright_gen: Arc<AtomicU64>,
     panel_blanked: Arc<AtomicBool>,
     last_lit: Mutex<(u32, bool)>,
@@ -216,6 +285,14 @@ impl Bridges {
                                     *last = (set.level, linear);
                                 }
                                 let was_blanked = self.panel_blanked.swap(false, Ordering::AcqRel);
+                                if let Some(dim) = &self.dimmer {
+                                    let alpha = KmsDimmer::alpha_for_level(
+                                        set.level,
+                                        linear,
+                                        b.info().max_nits,
+                                    );
+                                    dim.send_alpha(alpha);
+                                }
                                 b.set(set.level, linear, set.fade_ms);
                                 if was_blanked && b.info().panel && !b.info().node.is_empty() {
                                     let mapped = brightness::map(
@@ -230,13 +307,34 @@ impl Bridges {
                                 }
                             } else {
                                 b.set(0, linear, set.fade_ms);
-                                // CoreBrightness sends brightness-nits <= 0 (level=0, LINEAR) at
-                                // the end of the lock fade (~250-300 ms), ~0.8-1 s before
-                                // backboardd sends request_power_change(0). Blank the OLED as soon
-                                // as that fade finishes (without touching touch IC or SSC sensors,
-                                // which OB_BRIGHT_POWER owns) so the screen turns off in sync with
-                                // lock instead of lingering dimly lit.
-                                if linear && b.info().panel && !b.info().node.is_empty() {
+                                if let Some(dim) = &self.dimmer {
+                                    // Smoothly finish the final sub-0.2-nit tail into pure 0.000-nit
+                                    // OLED black (#000000) over 4 hardware frames (~64 ms) while
+                                    // staying cancellable if the display wakes.
+                                    let dim_ref = Arc::clone(dim);
+                                    let gen_ref = Arc::clone(&self.bright_gen);
+                                    let start = dim_ref.current_alpha();
+                                    let wait_ms = u64::from(set.fade_ms.min(500));
+                                    std::thread::spawn(move || {
+                                        if wait_ms > 0 {
+                                            std::thread::sleep(std::time::Duration::from_millis(
+                                                wait_ms,
+                                            ));
+                                        }
+                                        for num in [70u32, 42, 18, 0] {
+                                            if gen_ref.load(Ordering::SeqCst) != gen {
+                                                return;
+                                            }
+                                            let a = (u64::from(start) * u64::from(num) / 100) as u32;
+                                            dim_ref.send_alpha(a);
+                                            if num > 0 {
+                                                std::thread::sleep(
+                                                    std::time::Duration::from_millis(16),
+                                                );
+                                            }
+                                        }
+                                    });
+                                } else if linear && b.info().panel && !b.info().node.is_empty() {
                                     let node = b.info().node.clone();
                                     let gen_ref = Arc::clone(&self.bright_gen);
                                     let blanked = Arc::clone(&self.panel_blanked);
@@ -265,35 +363,60 @@ impl Bridges {
                             b.display(on, Some(why));
                             sensors::display(on);
                             if on {
+                                let (lvl, lin) = self
+                                    .last_lit
+                                    .lock()
+                                    .map(|g| *g)
+                                    .unwrap_or((32768, false));
                                 if self.panel_blanked.swap(false, Ordering::AcqRel) {
-                                    let (lvl, lin) = self
-                                        .last_lit
-                                        .lock()
-                                        .map(|g| *g)
-                                        .unwrap_or((32768, false));
                                     if b.level() == 0 && lvl > 0 {
                                         b.set(lvl, lin, 0);
                                     }
                                 }
-                            } else if b.info().panel && !b.info().node.is_empty() {
-                                let node = b.info().node.clone();
-                                let gen_ref = Arc::clone(&self.bright_gen);
-                                let blanked = Arc::clone(&self.panel_blanked);
-                                std::thread::spawn(move || {
-                                    std::thread::sleep(std::time::Duration::from_millis(25));
-                                    if gen_ref.load(Ordering::SeqCst) == gen
-                                        && !brightness::display_on()
-                                    {
-                                        if fs::write(&node, b"0\n").is_ok() {
-                                            blanked.store(true, Ordering::Release);
+                                if let Some(dim) = &self.dimmer {
+                                    // Let CoreBrightness's wake fade-in drive alpha smoothly from 0;
+                                    // if no OB_BRIGHT_SET arrives within 50 ms (instant wake), restore
+                                    // alpha to match the lit level so the screen never stays dark.
+                                    let dim_ref = Arc::clone(dim);
+                                    let gen_ref = Arc::clone(&self.bright_gen);
+                                    let target = KmsDimmer::alpha_for_level(
+                                        lvl,
+                                        lin,
+                                        b.info().max_nits,
+                                    );
+                                    std::thread::spawn(move || {
+                                        std::thread::sleep(std::time::Duration::from_millis(50));
+                                        if gen_ref.load(Ordering::SeqCst) == gen
+                                            && brightness::display_on()
+                                        {
+                                            dim_ref.send_alpha(target);
                                         }
-                                    }
-                                });
+                                    });
+                                }
+                            } else {
+                                if let Some(dim) = &self.dimmer {
+                                    dim.send_alpha(0);
+                                }
+                                if b.info().panel && !b.info().node.is_empty() {
+                                    let node = b.info().node.clone();
+                                    let gen_ref = Arc::clone(&self.bright_gen);
+                                    let blanked = Arc::clone(&self.panel_blanked);
+                                    std::thread::spawn(move || {
+                                        std::thread::sleep(std::time::Duration::from_millis(25));
+                                        if gen_ref.load(Ordering::SeqCst) == gen
+                                            && !brightness::display_on()
+                                        {
+                                            if fs::write(&node, b"0\n").is_ok() {
+                                                blanked.store(true, Ordering::Release);
+                                            }
+                                        }
+                                    });
+                                }
                             }
                         }
                     }
                     OB_BRIGHT_QUERY => {
-                        send_bright_state(tx, b);
+                        send_bright_state(tx, b, self.dimmer.is_some());
                         let tx_cb = Arc::clone(tx);
                         b.listen(Some(Arc::new(move |s: &AlsSample| {
                             let als = ObBrightAls {
@@ -540,8 +663,11 @@ fn main() {
 
     let haptic = Haptic::open_as(None, Backend::Samsung, None);
 
+    let dimmer = KmsDimmer::from_env();
+
     let bridges = Arc::new(Bridges {
         bright,
+        dimmer,
         bright_gen: Arc::new(AtomicU64::new(0)),
         panel_blanked: Arc::new(AtomicBool::new(false)),
         last_lit: Mutex::new((32768, false)),
