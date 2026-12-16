@@ -415,6 +415,7 @@ struct Bridges {
     bt_available: bool,
     hci: Mutex<Option<Arc<Hci>>>,
     ble_filter: Arc<Mutex<BleContinuityFilter>>,
+    guest_ready: Arc<AtomicBool>,
 }
 
 impl Bridges {
@@ -453,6 +454,7 @@ impl Bridges {
                 };
                 eprintln!("[hw-bridge] HELLO answered: channels={channels:#x}");
                 tx.send_reliable(OB_CH_CONTROL, OB_CTL_HELLO, &reply);
+                self.guest_ready.store(true, Ordering::Release);
             }
             OB_CH_HCI => {
                 if !self.bt_available {
@@ -973,6 +975,7 @@ fn main() {
 
     let dimmer = KmsDimmer::from_env();
 
+    let guest_ready = Arc::new(AtomicBool::new(false));
     let bridges = Arc::new(Bridges {
         bright,
         dimmer,
@@ -985,6 +988,7 @@ fn main() {
         bt_available,
         hci: Mutex::new(None),
         ble_filter: Arc::new(Mutex::new(BleContinuityFilter::new())),
+        guest_ready: Arc::clone(&guest_ready),
     });
     let mask = bridges.channel_mask();
     eprintln!(
@@ -1056,7 +1060,7 @@ fn main() {
             } else {
                 None
             };
-            let proximity_cb = if hub.has(SensorKind::Proximity) && bridges.bright.is_some() {
+            let proximity_cb = if bridges.bright.is_some() {
                 let tx_prox = Arc::clone(&tx);
                 let last_near = Arc::new(AtomicU32::new(u32::MAX));
                 Some(Arc::new(move |near: bool, raw: u32| {
@@ -1067,12 +1071,19 @@ fn main() {
                     let mut payload = [0u8; 16];
                     payload[..4].copy_from_slice(&nv.to_le_bytes());
                     payload[4..8].copy_from_slice(&raw.to_le_bytes());
-                    tx_prox.send(OB_CH_BRIGHTNESS, OB_BRIGHT_PROXIMITY, &payload);
+                    tx_prox.send_reliable(OB_CH_BRIGHTNESS, OB_BRIGHT_PROXIMITY, &payload);
                 }) as sensors::ProximityFn)
             } else {
                 None
             };
-            match motion::MotionBridge::start(hub, mpath, light_cb, pressure_cb, proximity_cb) {
+            match motion::MotionBridge::start(
+                hub,
+                mpath,
+                light_cb,
+                pressure_cb,
+                proximity_cb,
+                Arc::clone(&guest_ready),
+            ) {
                 Ok(mb) => Some(mb),
                 Err(e) => {
                     eprintln!("[hw-bridge] failed starting motion forwarder: {e}");

@@ -22,6 +22,163 @@ use onebridges::sensors::{
 
 const MSG_CAL_EVENT: u32 = 1022; // SNS_CAL_MSGID_SNS_CAL_EVENT
 
+fn parse_prox_std_event(p: &[u8]) -> Option<(bool, u32)> {
+    let mut floats = Vec::new();
+    for f in pb::fields(p)? {
+        if f.num == 1 && matches!(f.wire, pb::FIXED32 | pb::LEN) {
+            pb::floats(&f, &mut floats, 24);
+        }
+    }
+    let code = floats.first()?.round() as i32;
+    let raw = floats
+        .get(2)
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0)
+        .round() as u32;
+    // Samsung TMD4914 Proximity (verified in sensors.qsh.so proximity::handle_sns_std_sensor_event):
+    //   1 => NEAR (0 cm)
+    //   2 => FAR (maxRange - 1 = 8 cm)
+    //   3 => FAR (initial baseline state, maxRange = 9 cm)
+    //   4 => FAR (mid/alert 4 cm)
+    //   5 => calibration/debug heartbeat (-1.0, ignored by Samsung HAL)
+    match code {
+        1 => Some((true, raw)),
+        2 | 3 | 4 => Some((false, raw)),
+        _ => None,
+    }
+}
+
+fn parse_prox_qcom_event(p: &[u8]) -> Option<(bool, u32)> {
+    let mut ptype: Option<u64> = None;
+    let mut raw: u32 = 0;
+    for f in pb::fields(p)? {
+        if f.wire == pb::VARINT {
+            match f.num {
+                1 => ptype = Some(f.v),
+                2 => raw = f.v as u32,
+                _ => {}
+            }
+        }
+    }
+    ptype.map(|t| (t == u64::from(sns::PROX_NEAR), raw))
+}
+
+/// Dedicated Qualcomm SSC QRTR client subscribing to `"proximity"` (`TMD4914 Proximity`) using
+/// `DELIVERY_NO_WAKEUP` + `MSG_ONCHANGE_CONFIG` (zero ADSP SSR, zero idle wakeups, and stays armed
+/// while the display is blanked so `FAR` always wakes iOS back up).
+fn spawn_prox_thread(
+    prox_cb: ProximityFn,
+    guest_ready: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+) -> Option<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("hw-prox".to_string())
+        .spawn(move || {
+            // Defer TMD4914 Proximity subscription until iOS XNU has booted and answered
+            // OB_CTL_HELLO (well past crosvm's Gunyah hugepage-share & drop_caches burst).
+            // Subscribing during Gunyah memory-share stalls triggers a Hexagon sns_tmd4914
+            // real-time exception (SNS_SEE_H_0_4 / SNS_SEE_H_1_4 SSR).
+            while !guest_ready.load(Ordering::Acquire) {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            for _ in 0..20 {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            let timeout = Duration::from_millis(1500);
+            let sock = match qrtr::Socket::open() {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("[hw-motion] proximity QRTR socket failed: {e}");
+                    return;
+                }
+            };
+            let svc = match sock.lookup(sns::SERVICE, timeout) {
+                Ok(v) if !v.is_empty() => v[0],
+                Ok(_) => {
+                    eprintln!("[hw-motion] proximity: no QRTR SNS service 400");
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("[hw-motion] proximity QRTR lookup failed: {e}");
+                    return;
+                }
+            };
+            let mut txn = 1u16;
+            let lookup = sns::suid_req("proximity", false, true);
+            if let Err(e) = send_sns_req(&sock, &svc, &mut txn, &sns::SUID_LOOKUP, sns::MSG_SUID_REQ, &lookup) {
+                eprintln!("[hw-motion] proximity SUID req failed: {e}");
+                return;
+            }
+            let mut buf = [0u8; 4096];
+            let deadline = Instant::now() + timeout;
+            let mut prox_suid: Option<Suid> = None;
+            while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+                let rem = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(200));
+                if let Ok(Some(pkt)) = sock.recv(&mut buf, Some(rem)) {
+                    if let Some(Sns::Report { payload, .. }) = sns::parse(&buf[..pkt.len]) {
+                        if let Some((_, evs)) = sns::events(payload) {
+                            for ev in evs {
+                                if ev.msg_id == sns::MSG_SUID_EVENT {
+                                    if let Some((dt, suids)) = sns::suid_event(ev.payload) {
+                                        if dt == "proximity" && !suids.is_empty() {
+                                            prox_suid = Some(suids[0]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if prox_suid.is_some() {
+                    break;
+                }
+            }
+            let Some(suid) = prox_suid else {
+                eprintln!("[hw-motion] proximity: SUID not found on SSC");
+                return;
+            };
+            if let Err(e) = send_sns_req(&sock, &svc, &mut txn, &suid, sns::MSG_ONCHANGE_CONFIG, &[]) {
+                eprintln!("[hw-motion] proximity enable failed: {e}");
+                return;
+            }
+            eprintln!("[hw-motion] proximity: subscribed to SSC SUID {suid} (on-change, NO_WAKEUP)");
+            let mut last_near: Option<bool> = None;
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok(Some(pkt)) = sock.recv(&mut buf, Some(Duration::from_millis(500))) {
+                    if let Some(Sns::Report { payload, .. }) = sns::parse(&buf[..pkt.len]) {
+                        if let Some((ev_suid, evs)) = sns::events(payload) {
+                            if ev_suid != suid {
+                                continue;
+                            }
+                            for ev in evs {
+                                let parsed = match ev.msg_id {
+                                    sns::MSG_SENSOR_EVENT => parse_prox_std_event(ev.payload),
+                                    sns::MSG_PROXIMITY_EVENT => parse_prox_qcom_event(ev.payload),
+                                    _ => None,
+                                };
+                                if let Some((near, raw)) = parsed {
+                                    if last_near != Some(near) {
+                                        last_near = Some(near);
+                                        prox_cb(near, raw);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = send_sns_req(&sock, &svc, &mut txn, &suid, sns::MSG_DISABLE, &[]);
+        })
+        .ok()
+}
+
 #[derive(Clone, Copy, Debug)]
 struct MagCal {
     bias: [f32; 3],
@@ -476,6 +633,7 @@ pub struct MotionBridge {
     stop: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
     mag_cal_thread: Option<JoinHandle<()>>,
+    prox_thread: Option<JoinHandle<()>>,
     socket_path: PathBuf,
 }
 
@@ -487,9 +645,9 @@ impl MotionBridge {
             coalesce_motion: true,
             light: true,
             pressure: true,
-            // Disabled on SM8750 S25: subscribing to amsAG "TMD4914 Proximity" directly via raw
-            // QRTR MSG_ONCHANGE_CONFIG (without Samsung's sensors-hal display/calibration handshake)
-            // triggers remoteproc-adsp SSR ~1s later, killing all SSC streams (accel/gyro/mag/ALS/baro).
+            // Proximity is handled on its own dedicated QRTR NO_WAKEUP thread (spawn_prox_thread)
+            // so Samsung TMD4914's 20-float state enum decodes accurately with zero ADSP SSR and
+            // stays armed while the display is blanked so FAR wakes iOS back up.
             proximity: false,
             ..sensors::Options::default()
         };
@@ -520,6 +678,7 @@ impl MotionBridge {
         light_cb: Option<LightFn>,
         pressure_cb: Option<PressureFn>,
         proximity_cb: Option<ProximityFn>,
+        guest_ready: Arc<AtomicBool>,
     ) -> io::Result<Self> {
         let _ = fs::remove_file(&socket_path);
         let listener = UnixListener::bind(&socket_path)?;
@@ -566,6 +725,8 @@ impl MotionBridge {
         } else {
             None
         };
+        let prox_thread = proximity_cb
+            .and_then(|cb| spawn_prox_thread(cb, guest_ready, Arc::clone(&stop)));
 
         let motion_cb: Option<MotionFn> = if hub.has(Kind::Accel) {
             let tx_client = Arc::clone(&client);
@@ -677,7 +838,7 @@ impl MotionBridge {
             motion: motion_cb,
             light: light_cb,
             pressure: pressure_cb,
-            proximity: proximity_cb,
+            proximity: None,
         });
         if !ok {
             eprintln!("[hw-motion] warning: hub.start_with returned false");
@@ -688,6 +849,7 @@ impl MotionBridge {
             stop,
             accept_thread: Some(accept_thread),
             mag_cal_thread,
+            prox_thread,
             socket_path,
         })
     }
@@ -699,6 +861,9 @@ impl MotionBridge {
             let _ = h.join();
         }
         if let Some(h) = self.mag_cal_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.prox_thread.take() {
             let _ = h.join();
         }
         let _ = fs::remove_file(&self.socket_path);
