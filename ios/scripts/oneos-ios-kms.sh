@@ -27,7 +27,7 @@ THERMAL="${THERMAL:-auto}"              # auto (100% + virt-cpufreq CLPC) | cool
 PLANES="${KMS_PLANES:-single}"          # single (1080x2340 panel) | split (QHD+)
 GUEST_WIDTH="${GUEST_WIDTH:-1179}"      # 1179x2556 @3x (393x852 pt, subtype 2556) hardware-scaled zero-copy onto 1080x2340 SDE panel
 GUEST_HEIGHT="${GUEST_HEIGHT:-2556}"
-ENABLE_AUDIO=0
+ENABLE_AUDIO="${ENABLE_AUDIO:-1}"       # direct HAL-free libagm.so speaker/mic bridge (zero audioserver/audio-hal-aidl)
 ENABLE_CAMERA=0
 ENABLE_WIFI="${ENABLE_WIFI:-1}"         # direct wlan0 Wi-Fi bridge (AF_PACKET + nl80211 + wpa_supplicant -> virtio-mmio-net -> iOS en0)
 WIFI_IFACE="${WIFI_IFACE:-wlan0}"
@@ -56,7 +56,8 @@ Options:
   --thermal auto|cool|max   CPU/GPU profile (default: auto = 100% clocks + XNU CLPC virt-cpufreq)
   --planes single|split     SDE KMS plane mode (default: single for 1080x2340)
   --guest-res WxH           Guest canvas resolution (default: 1179x2556 @3x, SDE hardware-scaled to 1080x2340)
-  --audio                   Enable virtio-mmio-snd (AAudio) and keep audio HAL running
+  --audio                   Enable HAL-free virtio-mmio-snd via direct libagm.so (default; zero Android audio HALs)
+  --no-audio                Disable virtio-mmio-snd audio bridge
   --camera                  Keep vendor camera HAL running (default: stopped while iOS runs)
   --wifi                    Enable native iOS Wi-Fi (en0 via oneos-wifi-bridge + virtio-mmio-net; default)
   --no-wifi                 Disable native iOS Wi-Fi bridge
@@ -87,6 +88,7 @@ while [ $# -gt 0 ]; do
         --planes)     PLANES="$2"; shift 2 ;;
         --guest-res)  GUEST_WIDTH="${2%x*}"; GUEST_HEIGHT="${2#*x}"; shift 2 ;;
         --audio)      ENABLE_AUDIO=1; shift ;;
+        --no-audio)   ENABLE_AUDIO=0; shift ;;
         --camera)     ENABLE_CAMERA=1; shift ;;
         --wifi)       ENABLE_WIFI=1; shift ;;
         --no-wifi)    ENABLE_WIFI=0; shift ;;
@@ -313,7 +315,7 @@ restore_oneui() {
         echo "    Exit reason: \$(cat "\${STAGE}/logs/last-exit-reason.txt" 2>/dev/null)"
     fi
     if [ -S "\${STAGE}/crosvm.sock" ]; then
-        "\${STAGE}/crosvm" stop "\${STAGE}/crosvm.sock" >/dev/null 2>&1 || true
+        timeout 3 "\${STAGE}/crosvm" stop "\${STAGE}/crosvm.sock" >/dev/null 2>&1 || true
     fi
     if [ -n "\${CROSVM_PID}" ]; then
         n=0
@@ -345,7 +347,7 @@ restore_oneui() {
         sleep 0.2
         kill -9 "\${GUARD_PID}" 2>/dev/null || true
     fi
-    rm -f "\${READY_FILE}" "\${STAGE}/crosvm.pid" "\${STAGE}/kms-guard.pid" "\${STAGE}/wifi-bridge.pid" "\${STAGE}/wifi.ready" "\${STAGE}/wifi.mac" "\${STAGE}/hw-bridge.pid" "\${STAGE}/hw-bridge.sock" "\${STAGE}/hw-bridge.ready" "\${STAGE}/buttons.sock" "\${STAGE}/motion.sock"
+    rm -f "\${READY_FILE}" "\${STAGE}/crosvm.pid" "\${STAGE}/kms-guard.pid" "\${STAGE}/wifi-bridge.pid" "\${STAGE}/wifi.ready" "\${STAGE}/wifi.mac" "\${STAGE}/hw-bridge.pid" "\${STAGE}/hw-bridge.sock" "\${STAGE}/hw-bridge.ready" "\${STAGE}/buttons.sock" "\${STAGE}/motion.sock" "\${STAGE}/audio.sock"
     [ -w /sys/class/lcd/panel/vrr_lfd ] && echo "client=disp scope=normal fix=0" > /sys/class/lcd/panel/vrr_lfd 2>/dev/null || true
     echo "crosvm_kms" > /sys/power/wake_unlock 2>/dev/null || true
 
@@ -618,7 +620,7 @@ trap restore_oneui EXIT INT TERM
 
 echo "==> Stopping any previous iOS VM cleanly..."
 if [ -S "\${STAGE}/crosvm.sock" ]; then
-    "\${STAGE}/crosvm" stop "\${STAGE}/crosvm.sock" >/dev/null 2>&1 || true
+    timeout 3 "\${STAGE}/crosvm" stop "\${STAGE}/crosvm.sock" >/dev/null 2>&1 || true
     sleep 2
 fi
 if [ -f "\${STAGE}/crosvm.pid" ]; then
@@ -779,10 +781,10 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
         echo "    Softdog: persist.vendor.softdog=off set for session"
     fi
 
-    # Stop optional framework daemons not needed by iOS KMS (restarted cleanly on return)
-    OPT_SVCS="media mediaextractor mediametrics media.swcodec update_engine statsd traced perfmond perfservice perfsdkserver"
+    # Stop optional framework daemons not needed by iOS KMS (restarted cleanly on return).
+    # Audio is served HAL-free via in-process /vendor/lib64/libagm.so (zero audioserver/audio-hal-aidl).
+    OPT_SVCS="audioserver media mediaextractor mediametrics media.swcodec update_engine statsd traced perfmond perfservice perfsdkserver"
     [ "\${ENABLE_CAMERA}" = "0" ] && OPT_SVCS="cameraserver \$OPT_SVCS"
-    [ "\${ENABLE_AUDIO}" = "0" ] && OPT_SVCS="audioserver \$OPT_SVCS"
     for s in \$OPT_SVCS; do
         if [ "\$(getprop init.svc.\$s 2>/dev/null)" = "running" ]; then
             setprop ctl.stop "\$s" 2>/dev/null || true
@@ -790,10 +792,9 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
         fi
     done
 
-    # Modular vendor HAL stop (only unused HALs; never touches vold/servicemanager/adbd/lmkd/keystore2/netd/thermal/sscrpcd)
-    HAL_PAT='media[.-]c2|media[.-]codec|biometrics[.-]face|biometrics[.-]fingerprint|fingerprint-default|sensors[.-]hal[.-]multihal|sensors[.-]multihal|qti\.hardware\.perf|perf2-hal|perf-hal|vendor\.perfservice'
+    # Modular vendor HAL stop (only unused HALs; never touches vold/servicemanager/adbd/lmkd/keystore2/netd/thermal/sscrpcd/audioadsprpcd)
+    HAL_PAT='media[.-]c2|media[.-]codec|biometrics[.-]face|biometrics[.-]fingerprint|fingerprint-default|sensors[.-]hal[.-]multihal|sensors[.-]multihal|qti\.hardware\.perf|perf2-hal|perf-hal|vendor\.perfservice|audio-hal|audiohalservice|secaudiohal'
     [ "\${ENABLE_CAMERA}" = "0" ] && HAL_PAT="\${HAL_PAT}|camera[.-]provider"
-    [ "\${ENABLE_AUDIO}" = "0" ] && HAL_PAT="\${HAL_PAT}|audio-hal|audiohalservice|secaudiohal"
     for s in \$(getprop | sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[running\]\$/\1/p' | grep -E "\${HAL_PAT}" || true); do
         setprop ctl.stop "\$s" 2>/dev/null || true
         STOPPED_HAL_SVCS="\${STOPPED_HAL_SVCS} \$s"
@@ -888,7 +889,7 @@ if [ "\${SWITCH_MODE}" = "full" ]; then
                     echo "\$(date '+%F %T') \${msg}" >> "\${THERMAL_LOG}" 2>/dev/null || true
                     printf '%s\n' "\${msg}" > "\${EXIT_REASON_FILE}" 2>/dev/null || true
                     log -p w -t oneos-ios "\${msg}" 2>/dev/null || true
-                    "\${STAGE}/crosvm" stop "\${STAGE}/crosvm.sock" >/dev/null 2>&1 || true
+                    timeout 3 "\${STAGE}/crosvm" stop "\${STAGE}/crosvm.sock" >/dev/null 2>&1 || true
                     break
                 elif [ "\$bt" -ge "\${BATT_L3_MC}" ] 2>/dev/null; then
                     [ "\$tlevel" -ne 3 ] && apply_tlevel 3 "\$bt"
@@ -1114,7 +1115,7 @@ echo "==> Starting KMS sentinel (lock=\${LOCK_FILE}; Vol+ + Vol- 1.5s returns to
     --lock "\${LOCK_FILE}" \
     --ready-file "\${READY_FILE}" \
     --pid-file "\${STAGE}/crosvm.pid" \
-    --stop-cmd "\${STAGE}/crosvm stop \${STAGE}/crosvm.sock" &
+    --stop-cmd "timeout 5 \${STAGE}/crosvm stop \${STAGE}/crosvm.sock" &
 SENTINEL_PID=\$!
 
 n=0
@@ -1150,15 +1151,15 @@ if [ "\${ENABLE_WIFI:-1}" = "1" ] && [ -x "\${STAGE}/oneos-wifi-bridge" ]; then
     fi
 fi
 EXTRA_AUDIO=""
-[ "\${ENABLE_AUDIO}" = "1" ] && EXTRA_AUDIO="--virtio-mmio-snd --virtio-snd backend=aaudio"
 EXTRA_BRIDGE=""
 if [ -x "\${STAGE}/oneos-hw-bridge" ]; then
-    rm -f "\${STAGE}/hw-bridge.sock" "\${STAGE}/hw-bridge.ready" "\${STAGE}/buttons.sock" "\${STAGE}/motion.sock" "\${STAGE}/logs/hw-bridge.log"
-    echo "==> Starting HAL-free hardware bridge (brightness/ALS/battery/thermal/haptics + buttons + QRTR SSC sensors)..."
+    rm -f "\${STAGE}/hw-bridge.sock" "\${STAGE}/hw-bridge.ready" "\${STAGE}/buttons.sock" "\${STAGE}/motion.sock" "\${STAGE}/audio.sock" "\${STAGE}/logs/hw-bridge.log"
+    echo "==> Starting HAL-free hardware bridge (brightness/ALS/battery/thermal/haptics + buttons + QRTR SSC sensors + direct libagm audio)..."
     HW_EXTRA_ARGS=""
     [ -f "\${STAGE}/buttons-input.json" ] && HW_EXTRA_ARGS="\${HW_EXTRA_ARGS} --buttons-socket \${STAGE}/buttons.sock"
     [ -f "\${STAGE}/motion-input.json" ] && HW_EXTRA_ARGS="\${HW_EXTRA_ARGS} --motion-socket \${STAGE}/motion.sock"
-    "\${STAGE}/oneos-hw-bridge" \
+    [ "\${ENABLE_AUDIO}" = "1" ] && HW_EXTRA_ARGS="\${HW_EXTRA_ARGS} --audio-socket \${STAGE}/audio.sock"
+    LD_LIBRARY_PATH="/system/lib64:/vendor/lib64" "\${STAGE}/oneos-hw-bridge" \
         --socket "\${STAGE}/hw-bridge.sock" \
         \${HW_EXTRA_ARGS} \
         --ready-file "\${STAGE}/hw-bridge.ready" \
@@ -1177,7 +1178,10 @@ if [ -x "\${STAGE}/oneos-hw-bridge" ]; then
         if [ -S "\${STAGE}/motion.sock" ] && [ -f "\${STAGE}/motion-input.json" ]; then
             EXTRA_INPUT="\${EXTRA_INPUT} --input custom[path=\${STAGE}/motion.sock,config-path=\${STAGE}/motion-input.json]"
         fi
-        echo "    Hardware bridge ready: \$(tr -d '\r\n' < "\${STAGE}/hw-bridge.ready") (buttons=\$([ -S "\${STAGE}/buttons.sock" ] && echo on || echo off), motion=\$([ -S "\${STAGE}/motion.sock" ] && echo on || echo off))"
+        if [ "\${ENABLE_AUDIO}" = "1" ] && [ -S "\${STAGE}/audio.sock" ]; then
+            EXTRA_AUDIO="--virtio-mmio-snd --virtio-snd backend=socket,playback_path=\${STAGE}/audio.sock,capture=true"
+        fi
+        echo "    Hardware bridge ready: \$(tr -d '\r\n' < "\${STAGE}/hw-bridge.ready") (buttons=\$([ -S "\${STAGE}/buttons.sock" ] && echo on || echo off), motion=\$([ -S "\${STAGE}/motion.sock" ] && echo on || echo off), audio=\$([ -S "\${STAGE}/audio.sock" ] && echo on || echo off))"
     else
         echo "    WARNING: Hardware bridge did not become ready (see \${STAGE}/logs/hw-bridge.log); continuing without it"
     fi
@@ -1266,8 +1270,8 @@ echo "\${CROSVM_PID}" > "\${STAGE}/crosvm.pid"
 wait "\${SENTINEL_PID}" || true
 EOF
 
-adb push "${SESSION_SCRIPT}" "${STAGE}/run-kms.sh" >/dev/null
-adb shell "su -c 'chmod 755 ${STAGE}/run-kms.sh'"
+adb push "${SESSION_SCRIPT}" "${STAGE}/run-kms.sh.new" >/dev/null
+adb shell "su -c 'chmod 755 ${STAGE}/run-kms.sh.new && mv -f ${STAGE}/run-kms.sh.new ${STAGE}/run-kms.sh'"
 if [ "${STAGE_ONLY}" = "1" ]; then
     echo "==> Staged ${STAGE}/run-kms.sh (--stage-only; not launching)."
     exit 0

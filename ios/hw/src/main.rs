@@ -9,6 +9,7 @@
 //!   - Thermal:                   `/sys/class/thermal/thermal_zone*` (read-only reporting)
 //!   - Haptics / Taptic Engine:   `/dev/input/event*` (`sec_vibrator_inputff`, `EVIOCSFF`)
 
+mod audio;
 mod buttons;
 mod motion;
 
@@ -407,7 +408,7 @@ fn poll_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
 
 fn usage() {
     eprintln!(
-        "Usage: oneos-hw-bridge --socket PATH [--buttons-socket PATH] [--motion-socket PATH] [--ready-file PATH] [--no-touch-off]"
+        "Usage: oneos-hw-bridge --socket PATH [--buttons-socket PATH] [--motion-socket PATH] [--audio-socket PATH] [--ready-file PATH] [--no-touch-off]"
     );
 }
 
@@ -415,6 +416,7 @@ fn main() {
     let mut socket_path: Option<PathBuf> = None;
     let mut buttons_socket: Option<PathBuf> = None;
     let mut motion_socket: Option<PathBuf> = None;
+    let mut audio_socket: Option<PathBuf> = None;
     let mut ready_file: Option<PathBuf> = None;
     let mut no_touch_off = false;
     let mut probe_sensors = false;
@@ -425,6 +427,7 @@ fn main() {
             "--socket" => socket_path = args.next().map(PathBuf::from),
             "--buttons-socket" => buttons_socket = args.next().map(PathBuf::from),
             "--motion-socket" => motion_socket = args.next().map(PathBuf::from),
+            "--audio-socket" => audio_socket = args.next().map(PathBuf::from),
             "--ready-file" => ready_file = args.next().map(PathBuf::from),
             "--no-touch-off" => no_touch_off = true,
             "--probe-sensors" => probe_sensors = true,
@@ -607,12 +610,25 @@ fn main() {
         _ => None,
     };
 
+    let audio_bridge = if let Some(apath) = audio_socket {
+        match audio::AudioBridge::start(apath) {
+            Ok(ab) => Some(ab),
+            Err(e) => {
+                eprintln!("[hw-bridge] failed starting HAL-free audio bridge: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     if let Some(rf) = &ready_file {
         let _ = fs::write(
             rf,
             format!(
-                "channels={mask:#x} motion={}\n",
-                if motion_bridge.is_some() { 1 } else { 0 }
+                "channels={mask:#x} motion={} audio={}\n",
+                if motion_bridge.is_some() { 1 } else { 0 },
+                if audio_bridge.is_some() { 1 } else { 0 }
             ),
         );
     }
@@ -687,6 +703,9 @@ fn main() {
     }
 
     eprintln!("[hw-bridge] shutting down cleanly...");
+    if let Some(ab) = audio_bridge {
+        ab.shutdown();
+    }
     if let Some(mb) = motion_bridge {
         mb.shutdown();
     }
